@@ -1,6 +1,13 @@
 # trace 回放实现规格 —— noc-trace-4x6 → gem5 NULL_AIGCIC_NOC
 
-> **分支说明(trace-replay-segmented)**:本分支在 F10/F12 之上实现**分段模式**
+> **分支说明(trace-replay-after-only)**:本分支实现 **[A3] after-only 回放语义**
+> ——依据 trace 提供者澄清 + 四窗口数据审计(2025-11-07):记录只按 after 发,
+> seq 不是约束;同消息上一跳为流水边(数据一到即转发),其余为整份送达边。
+> F3(规则 a)/F4(规则 b)在规范路径上**废止**,降级为可选诊断模式
+> `--trace-discipline=burst-group`(默认 off)。网内机制(hook/REWRITE/EJECT/
+> tap/leg,§5)不变。审计证据与语义精化见 §1.5 与修正案 [A3](§7)。
+>
+> **前序分支说明(trace-replay-segmented)**:该分支在 F10/F12 之上实现**分段模式**
 > 作为实验替代:任何"弯"(方向改变/折返)都把包断开——到达流 EJECT 到本地 dir,
 > 延续由本 router 的 tester 以新包重注入(leg);网内改写只发生在**同方向直行**上。
 > 因此任何包在网内**从不换轴**,列上/列下/行东/行西四个方向的信道集互不相交且
@@ -22,9 +29,11 @@
 
 ## 0. 变更控制
 
-**冻结决策(F = Frozen,不得擅改):** 见 §4 的 F1–F13。
+**冻结决策(F = Frozen,不得擅改):** 见 §4 的 F1–F13、F15、F16。
 **已否决的备选(不得擅自复活):** 见 §0.1。
-**已批准的修正案:** §7 的 A1、A2(用户 2025-11-06 确认;与讨论稿的差异以修正案为准)。
+**已批准的修正案:** §7 的 A1、A2(用户 2025-11-06 确认)与 **A3(after-only 回放
+语义,本分支章程)**;与讨论稿的差异以修正案为准。A3 修正 F3/F4 的规范地位
+(废止)并精化 after 边的交付点语义。
 **已修复的缺陷:** §5.1 的 [M1](2025-11-06 修复)。
 
 规格未覆盖之处:取与 AGENTS.md 冻结设计一致的最小附加改动;仍不确定时,**停下来问用户**。
@@ -38,8 +47,10 @@
 | 开环预排程(after 图 + 标定单跳延迟) | 被闭环到达驱动模型取代;时序应由 NoC 涌现 |
 | 复用 PUTX+WB_ACK 作为完成信号 | 响应流量不在 trace 里(反向链路污染);完成事件落在发送方而非接收方。→ 无响应,完成 = 到达回调 |
 | fwd/rec 参与注入串行化链 | relay 不占注入引擎(网内直通);会让到达触发的中继被无关 send 卡住,并消灭 router 内多流 VC 并发 |
-| 规则 b 只等"紧邻上一条" | 双向多播源同 msg 两条 send 并行时漏等;必须等**所有在途** |
+| 规则 b 只等"紧邻上一条" | 双向多播源同 msg 两条 send 并行时漏等;必须等**所有在途**(仅在诊断模式 burst-group 下相关;[A3] 后规范模式无规则 b,见下条) |
+| 以 seq/规则 b 作为**语义正确性**依据 | [A3] 审计证明 trace 语义只依赖 after(提供者澄清 + 四窗口验证);seq 只是发送次序记录,规则 a/b 是引擎自加的串行化,实测使中位等待 +35~105 cyc(§1.5) |
 | 汇聚点享受同 msg 流水线豁免 | 汇聚是真实数据汇合,必须等全部分支 |
+| after 边按**消息**粒度解释("等整条消息") | 双流重复投递的多播(t001658/t001659 型)下,消费者只引用其中一条流;per-message 等待会重复/漏等,必须 per-record |
 | 让 tester 提前把 held rec 递给 NI | 破坏 ni_src IDLE/XFER/BUSY 语义;hold 必须在 tester 状态机内 |
 
 ---
@@ -59,6 +70,63 @@
 6. 不改变既有模式(`uniform_random`/`table`)的任何行为;trace 模式全部参数门控;
    `README-NOC.md` §6 基线不受影响。
 
+## 1.5 trace 语义(提供者澄清 + 四窗口审计,[A3] 的依据)
+
+> 来源:trace 提供者 2025-11-07 澄清 + 本仓库四窗口数据审计。本节是
+> **语义权威**;与旧表述冲突处以本节为准。
+
+**语义模型(提供者原文精化):**
+
+1. **after 包含全部依赖(数据+同步),依赖图无环;所有记录只按 after 发、
+   完全不看 seq 是合法的回放方式。** seq 只是各 router 的一种发送先后记录,
+   不是约束;不用时,同一 router 上同时就绪的记录由 NoC 仲裁决定先后。
+2. **边分类(唯一判定规则,逐条边、逐记录):**
+   - **流水边**:`ref.msg == rec.msg && ref.next == rec.router`
+     (同消息上一跳到达本 router)——数据一到即转发(head 级,cut-through);
+   - **整份送达边**:其余全部——被引用记录的流**完整到达其 next router**
+     (ARRIVAL_DONE,F2)才解除阻塞。
+   判定依据只落在**边**上,不落在消息上。
+3. **fwd**:只由 router 转发(单播拐弯、多播分叉、全归约回程),不经 PE。
+4. **reduce / reduce-root**:router 把上游部分与本地部分和相加后直接发出,
+   上游的和不经 PE;`joins` 列出在这一跳交部分和的 core(`@next` = 在下一跳交)。
+   树首跳只有本核部分(无流水边);其余跳两者兼有。
+5. **send**:本地 PE 注入一条新消息(因此 send **不得**有同 msg 上游引用)。
+6. **同一条消息内没有 PE 中转跳**;eject + 重注入只发生在消息之间——
+   多播双首跳(源级分叉)在 trace 里已经是两条无上游记录,回放不需要在
+   消息中间插入 eject。
+
+**审计精化(字面表述的两处修正,均有数据实证):**
+
+- **交付点 ≠ 本 PE**:跨消息 after 边的落点分两类——(a) 数据依赖:交付点在
+  本 PE **或 join router**(`@next`,例 t002189:门 = m00412 送达 r1c5,
+  而 reduce 在 r0c5);(b) **纯同步边**:被引用消息**根本不到达本 router**
+  (例 t001026 的 55 条 after 中 31 条,消息只到 row 0/r3c0 等)。同步边的
+  门 = 被引用记录送达(任何位置)。**若按“等消息送进本 PE”字面实现会死锁。**
+- **源级分叉 = PE 发多条流**:157/153/256/252 条消息(四窗口)在源 router
+  有 2 条无同 msg 上游的记录(send+fwd 或 send+send 兄弟,如 t001592/
+  t001593)。“一条消息”可以有多个头;这是 PE 在源头复制,不是 router 转发,
+  与“消息内无 PE 中转”不冲突。
+
+**审计验证结果(四窗口全部通过):**
+
+| 检查项 | s1-a / s1-b / s4-a / s4-b |
+|---|---|
+| after 图无环 / 悬空引用 | 0 / 0(四窗口) |
+| send 带同 msg 上游 | **0**(四窗口,语义第 5 条成立) |
+| 单播拐弯跳:after 仅含流水边 | 85/85、53/53、169/169、137/137(零例外) |
+| router 级多播分叉(一上游→多 fwd) | 94 / 68 / 223 / 197 |
+| reduce:流水跳 / 首跳 | 716+524 / 710+518 / 2734+1966 / 2728+1960;首跳数 == @next joins 数(逐窗口相等) |
+| 源级多流消息(>1 个无上游记录) | 157 / 153 / 256 / 252(均 ≤2 流) |
+| 消费者引用重复流的一条 | t002189→t002080、t002190→t002079 交替(per-record 语义实证) |
+
+**对引擎的推论(规范性):**
+
+- 等待门逐边生效:流水边由网内 hook 实现(head 到达即续),整份送达边与
+  同步边统一由 `ARRIVAL_DONE`(F2)驱动调度器计数——**无需新机制**;
+- T/R 记录的发出只受自身外部 after(整份送达/同步边)约束;同 router
+  同时就绪的多条记录可并发注入,先后由 NoC 仲裁(规则 a/b 废止,
+  见 §5.3 诊断模式);
+
 ## 2. 数据事实(设计依据,已用四窗口数据验证)
 
 | 事实 | 数值(s1-layer-a;其余窗口同量级) | 用途 |
@@ -69,7 +137,9 @@
 | send rec 的 after 引用 | 100% 跨消息 | tester 的 WAIT_AFTER 纯由调度器驱动 |
 | branch fanout(一到达的延续数) | {1:2742, 2:50, 3:44},≤3 | 第一分支 rewrite + 其余 leg 即可 |
 | merge 组大小(ups+absorbed) | {2:116, 3:80};吸收腿 120 | 汇聚释放组的规模有界 |
-| 注入引擎占用(规则 b 串行化) | 最忙 router ~30% | 规则 b 不会成为人为吞吐瓶颈 |
+| 注入引擎占用(规则 b 串行化) | 最忙 router ~30% | 规则 b 不会成为人为吞吐瓶颈([A3] 后仅诊断模式存在) |
+| **[A3] 规则 b 实际阻塞** | READY 即被异 msg 在途组压住的 head:1548/1349/4792/4666,等待中位 35/52/100/105 cyc,p90 246/263/276/276 | 废止规则 a/b 的量化依据(§1.5) |
+| **[A3] 跨消息 after 边落点** | t001026:55 条中仅 12 条交付本 PE,31 条消息永不到本 router | 同步边语义;字面“送进本 PE”会死锁 |
 | tap(rec 的 owner ∈ dst) | 1297 | 虚拟投递 [A2] |
 
 **router 编号**:trace `r行c列` → fabric id = `行×8 + 列`(FABRIC_COLS=8);
@@ -113,11 +183,17 @@ compile_trace_plan.py ──► <window>/_plan/plan.txt (只读,运行时加载)
 - **F2 完成定义(唯一)**:`ARRIVAL_DONE` = 该 rec 的 burst 在其 `next` router 的
   InputUnit **计满(tail flit 到达,逐 flit 计数)**。sequencer 本地完成、末 flit 离开
   本地 NI、整条消息端到端送达,都**不是**完成事件。
-- **F3 规则 a**:注入串行化链**只覆盖 send rec**(T/R);relay 不参与。
-- **F4 规则 b(对外名称:整组串行注入纪律)**:READY 的 send rec 准出条件 =
-  本 router **所有在途 send rec 已 ARRIVAL_DONE**,同 msg 豁免(在途集合全为
-  同 msg 时可放行)。不变式:在途集合恒为单一 msg 的"burst 组";换 msg 必须
-  整组落地。
+- **F3 规则 a([A3] 后废止)**:注入串行化链原只覆盖 send rec(T/R),relay 不参与。
+  规范模式中 **seq 不再是准出条件**;仅诊断模式 `--trace-discipline=burst-group`
+  保留(按 per-router seq 推进 `m_trace_head`)。
+- **F4 规则 b([A3] 后废止)**:原为准出条件 = 本 router 所有在途 send rec 已
+  ARRIVAL_DONE(同 msg 豁免)。审计(§1.5)证明 trace 语义不要求此纪律,
+  且实测它造成大量非语义等待(中位 35~105 cyc)。规范模式删除;仅诊断模式保留,
+  保留时必须等**所有在途**(不得只等紧邻上一条)。
+- **F4b([A3] 新准出规则)**:READY(T/R rec)的准出条件 = 该 rec 的每条外部
+  after 边解除:整份送达边/同步边 → 被引用记录 ARRIVAL_DONE;流水边对 T/R
+  不出现(由编译器检查,流水边只存在于 F rec 的 ups 中)。就绪记录的注入
+  先后由 NoC 仲裁,不引入任何额外串行化。
 - **F5 规则 c**:汇聚点**不享受**同 msg 豁免——多成员组须等**全部成员 burst 计满**
   (每个成员的 ARRIVAL_DONE)且延续的外部 after 清零,延续**恰好实现一次**。
 - **F6 head 改写的准许**:仅限"单成员组且外部 after 已清零";带外部依赖的单成员、
@@ -136,6 +212,9 @@ compile_trace_plan.py ──► <window>/_plan/plan.txt (只读,运行时加载)
   限制该跳 VA 的候选 VC 子集(`send_allowed` 按需求类等待、`vc_allocate` 按类选择);
   tester 注入流(含 leg)起始类恒为 class0,首个 hook 处升至 plan 类——沿路径
   类单调不降,死锁论证不受影响(环需类下降,不存在)。
+  **注([A3]):**规则 a/b 废止后 tester 可并发注入多条流,注入侧不再有
+  "在途组恒单 msg"的天然隔离;F10 的类单调性与 F14 的 DATA_VNET 深缓冲
+  不变,死锁论证不依赖注入纪律,不受影响。
 - **F14 vnet 类型统一 DATA_VNET(2025-11-06 用户批准)**:AIGCIC_NOC 四个 vnet
   全部标注 `vnet_type="response"`(cache.sm/dir.sm 共 6 处),使它们全部解析为
   DATA_VNET_(`buffers_per_data_vc=4` flit 深缓冲)。原因:上游默认把 "request"
@@ -147,6 +226,13 @@ compile_trace_plan.py ──► <window>/_plan/plan.txt (只读,运行时加载)
   `--buffers-per-data-vc`,均未暴露 CLI);§6 基线需重测(默认配置行为已变)。
 - **F11 窗口重复**:每遍独立实例化依赖 DAG(`rep_base` 命名空间);rep k+1 的启动
   条件 = rep k **全部 rec ARRIVAL_DONE** + 可选 `--inter-layer-cycles` 间隙。
+- **F15 after-only 语义([A3],冻结)**:记录的准出只由其外部 after 边决定
+  (流水边/整份送达边/同步边,分类规则见 §1.5);seq 不是语义约束;消息可
+  有多个头(源级分叉);等待门逐边逐记录生效,禁止任何 per-message 或
+  在途组级别的额外门。
+- **F16 边分类规则(冻结)**:流水边 ⇔ `ref.msg == rec.msg &&
+  ref.next == rec.router`;其余(含同步边)一律 ARRIVAL_DONE 解除。
+  编译器必须静态检查:F rec 的 ups 全为流水边;send 无流水边;违反即 fatal。
 - **F12 死锁防线**:单类 CDG 有环(已验证),因此 dateline 类机制是**必需品**;
   换任何新 trace 必须重跑编译器的 class-CDG 检查(强制 fatal 门),不得绕过。
 - **F13 既有约束**:AGENTS.md 全部冻结设计继续适用(vnet 排序、`data_msg_size ≤
@@ -213,18 +299,23 @@ arrivals_remaining == 0 且 afters_ok 且 !fired
 热路径 = 按 trace_id 查表 + 计数器,无跨对象同步调用;事件一律投递到
 TraceScheduler 的事件队列异步处理。
 
-### 5.3 tester 状态机(每 router 一个,只管自己的 T/R rec)
+### 5.3 tester 状态机(每 router 一个,只管自己的 T/R rec;[A3] 后规范形态)
 
 ```
-WAIT ──(调度器 AFTER_SATISFIED: pending 归零)──► READY
-READY ──(规则 b:在途组空 ∨ 在途组全同 msg)──► FLIGHT(发 RELAY_PUTX,L1 本地完成)
-FLIGHT ──(自己的 ARRIVAL_DONE → SELF_DONE)──► DONE
+WAIT ──(调度器 AFTER_SATISFIED: 外部 after 全部解除,F4b)──► READY
+READY ──(端口可发;无任何额外串行化)──► FLIGHT(发 RELAY_PUTX,L1 本地完成)
+FLIGHT ──(自己的 ARRIVAL_DONE → SELF_DONE)──► DONE(规则 b 的 in-flight 记账不再存在)
 ```
-- seq 顺序推进(`m_trace_head`),规则 b 由 `{m_trace_inflight, m_trace_inflight_msg}`
-  实现(在途组恒单 msg,见 F4 不变式);
-- 动态 leg 队列(`m_trace_legs`):调度器 relayLeg 的延续/分支腿,**不受规则 b 阻塞**
-  (它们是网络回调的直接后果,立即注入),按延续 rec 的 cls/bytes/next 发包;
-- retry 分 HEAD/LEG 两种(端口拒绝时保留队头,leg 保序);
+- **规范模式无 seq 纪律、无在途组记账**:同时就绪的多条记录按 NoC 仲裁
+  并发注入(§1.5);同 router 同拍多记录就绪时按 plan seq 排序仅为
+  **确定性**(可复现),不是等待条件;
+- **诊断模式 `--trace-discipline=burst-group`**(默认 off):保留旧 F3/F4
+  (seq 顺序推进 + 在途组单 msg 纪律),用于与旧结果对照/归因 rule-b 代价;
+  该模式下在途组恒单 msg 的不变式重新生效;
+- 动态 leg 队列(`m_trace_legs`):调度器 relayLeg 的延续/分支腿,直接注入,
+  不受任何 discipline 阻塞(它们是网络回调的直接后果),按延续 rec 的
+  cls/bytes/next 发包;
+- retry:端口拒绝时保留队头,leg 保序(两模式相同);
 - 每窗口重复时重置(pending0 重装、状态归 WAIT)。
 
 ### 5.4 调度器事件协议(TraceScheduler,唯一状态权威)
@@ -263,7 +354,7 @@ held rec 永不出 tester 门(F4/§0.1),因此——
 
 | 状态 | 含义 |
 |---|---|
-| IDLE | 模型规定的静默:WAIT_AFTER、WAIT_SEQ(规则 b 在途等待)、burst 已注入但未到达完成 |
+| IDLE | 模型规定的静默:WAIT_AFTER(外部 after 未全解除)、burst 已注入但未到达完成([A3]:WAIT_SEQ 已随规则 a/b 废止) |
 | XFER | burst 正在注入 |
 | BUSY | 门上 out-VC credit 耗尽 = **真网络反压**(饱和探针语义保持) |
 
@@ -291,11 +382,16 @@ InputUnit 尾 flit 处检查,panic);merge 计数恰清零且延续单次;cls 单
 **msg 粒度对账工具**:`tools/trace_plan/reconcile_event_log.py <events.txt>
 <window>`——逐条对照 records.csv/messages.csv 检查(A)每 rec 恰好一次
 ARRIVE;(B)每 F rec 恰好实现一次、每 T/R 恰好一次 ISSUE;(C)因果:
-start(rec) ≥ ARRIVE(dep) ∀ 外部 after,汇聚成员按 F5 检查(单成员改写为
-F1/F4 豁许的 cut-through,不检查);(D)每 router 的 ISSUE 严格按 seq 递增、
-换 msg 等前组落地(规则 a/b 的正面验证);(E)每 msg 记录集合完备;(F)
-每 msg 字节(= messages.csv 每跳字节数 × 记录数)与 makespan 表。全部 ✓ 才
-算 PASS,换任何新 trace 直接复用。
+start(rec) ≥ gate(dep) ∀ 外部 after——gate 按边分类(§1.5/F16):整份送达边
+与同步边 gate = ARRIVE(dep);流水边只存在于 F rec 的 ups(由 hook 实现,
+不产生 tester 等待,不在此检查);汇聚成员按 F5 检查(单成员改写为
+F1/F6 豁许的 cut-through,不检查);(D)**after 因果完备性([A3] 新口径)**:
+每条 T/R 的 ISSUE ≥ 其全部整份送达/同步边的 gate;同 router 并发就绪
+不要求 seq 序(仅要求确定性可复现时才用 seq 排序);(E)每 msg 记录集合
+完备;(F)每 msg 字节(= messages.csv 每跳字节数 × 记录数)与 makespan 表。
+全部 ✓ 才算 PASS,换任何新 trace 直接复用。
+**旧口径(D_seq/D_ruleb:ISSUE 严格按 seq 递增、换 msg 等前组落地)仅在
+诊断模式 burst-group 下检查。**
 
 **分析器**:trace 模式链路 flit 直接取 garnet 原始统计(单类消息混尺寸,两尺寸模型
 失效);逐链路对账 links.csv;消息延迟首次 = NI-to-NI 单包延迟,可直接测;对照
@@ -310,6 +406,32 @@ F1/F4 豁许的 cut-through,不检查);(D)每 router 的 ISSUE 严格按 seq 递
 - **[A2] tap = 虚拟投递**(调度器事件 + 计数),不向本地口发副本 flit(真实 tap
   副本方案已弃用)。理由:保持 inter-router 精确的同时消除 dir 侧负载;代价:本地口
   入向比真实系统少一份 sink 流量(低估远优于此前讨论的 4–9× 高估)。
+- **[A3] after-only 回放语义(本分支章程,2025-11-07)**
+
+  **动机**:trace 提供者澄清——after 含全部依赖(数据+同步),图无环,
+  只按 after 发、完全不看 seq 是合法回放方式;seq 只是发送次序记录。
+  审计(§1.5)证实:单播拐弯/多播分叉/reduce 流水跳均为纯流水边;
+  send 无同 msg 上游;同时实测旧规则 a/b 在四窗口造成大量**非语义等待**
+  (READY 即被异 msg 在途组压住的 head:1548/1349/4792/4666,
+  等待中位 35/52/100/105 cyc,p90 246~276 cyc)。
+
+  **内容**:
+  1. 规范语义 = §1.5(逐边逐记录;流水边/整份送达边/同步边三分,
+     分类规则 F16);F3/F4 废止为诊断模式 `--trace-discipline=burst-group`
+     (默认 off);新增 F4b 准出规则;新增冻结规则 F15/F16。
+  2. **交付点精化**:"别的消息先整份送达"的门 = 被引用记录 ARRIVAL_DONE,
+     交付点可以是本 PE、join router(@next)或网络中任意位置(纯同步边,
+     例 t001026:31/55 条 after 的消息永不到本 router)。
+     **按“送进本 PE”字面实现会死锁。**
+  3. **源级分叉**:消息可有多个头(源 PE 发 2 条流,157/153/256/252 条
+     消息);trace 已表达为两条无上游记录,引擎按普通 T/R 处理,
+     禁止在消息中间插入 eject(消息内无 PE 中转跳,提供者确认)。
+  4. **per-record 严格性**:重复投递的多播双流下,消费者只引用其中一条
+     (t002189→t002080 / t002190→t002079 交替);禁止把边升级为
+     per-message 粒度。
+  5. 对账:D 项改为 after 因果完备性(§6);D_seq/D_ruleb 仅诊断模式。
+
+  **验收**:§8 新增步骤 6。
 
 ## 8. 实施顺序与验收门
 
@@ -329,6 +451,17 @@ F1/F4 豁许的 cut-through,不检查);(D)每 router 的 ISSUE 严格按 seq 递
    F14(DATA_VNET)生效后重跑:链路对账仍逐条零差异(时序变、流量不变),
    msg 对账八项 PASS。
 5. **全量**:四窗口 × `--trace-repeat` 扫描 + 报告(对照 §6 基线,写回 README-NOC 新章节)。
+6. **[A3] 语义切换验收(本分支新增)**:
+   - 编译器新增静态检查(F16):F rec 的 ups 全为流水边、send 无流水边,
+     四窗口全过;
+   - 规范模式(默认)冒烟 + 四窗口 repeat=1/2:全部 rec ARRIVAL_DONE、
+     WINDOW_DONE 自终止、断言零触发、链路对账仍逐条零差异
+     (时序变、流量不变——**这是硬验收**:废止规则 a/b 不得改变链路负载);
+   - 对账 D 项按新口径(§6)重写并 PASS;
+   - 归因对照:同窗口旧纪律(诊断模式)vs after-only 的 makespan/中位延迟
+     差异写入报告(预期:规则 b 等待消失,中位等待 -35~105 cyc 量级);
+   - ni_src IDLE/XFER/BUSY 三态口径复核:WAIT_AFTER/WAIT_SEQ 的 IDLE 语义
+     按 §6 更新(SEQ 等待已不存在)。
 
 ## 9. 禁止事项
 
@@ -336,7 +469,10 @@ F1/F4 豁许的 cut-through,不检查);(D)每 router 的 ISSUE 严格按 seq 递
 - 不得改变 `uniform_random`/`table` 模式的任何行为或既有统计口径。
 - 不得为 trace 模式引入写响应、DRAM 往返、GETX/DATA。
 - 不得绕过编译器的 CDG 检查或对账检查换用任何新 trace。
-- 不得让 held/READY rec 提前出 tester 门(破坏 ni_src IDLE 语义)。
+- 不得让 held/READY rec 提前出 tester 门(破坏 ni_src IDLE 语义;
+  [A3] 后“提前”的定义 = 外部 after 未全解除,见 F4b)。
+- 不得在规范模式重新引入 seq/在途组等待(语义级串行化);诊断模式
+  `--trace-discipline=burst-group` 仅限对照实验,不得作为默认。
 - 不得手编 plan.txt;不得在热路径(router wakeup / 钩子)做跨 SimObject 同步调用。
 
 ## 10. 命令参考
@@ -348,12 +484,15 @@ python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6/s1-la
 # 构建
 scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>
 
-# 冒烟 / 运行
+# 冒烟 / 运行(规范模式:after-only,无 seq/在途组纪律)
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/trace/<scenario> \
     configs/example/aigcic_noc_synth_traffic.py \
     --synthetic=trace \
     --trace-plan=traffic/trace/noc-trace-4x6/s1-layer-a/_plan/plan.txt \
     --trace-repeat=1 --sim-cycles=20000000
+
+# 对照实验(旧纪律:seq 顺序 + 整组串行注入;仅用于归因 rule-b 代价)
+#   追加 --trace-discipline=burst-group
 
 # 分析
 python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/trace/<scenario>/stats.txt
