@@ -85,6 +85,19 @@ Everything outside the network is intentionally ideal or minimal:
   4 msgs/access — older baselines are historical).
 * The legacy `garnet_synth_traffic.py` stays untouched; AIGCIC_NOC has
   its own driver (see below).
+* **Trace replay: the DEFAULT trace is `traffic/trace/noc-trace-4x6-xy/`**
+  (global row-then-col / XY ordering). Use it for every new trace-replay
+  run, reference number and spec/engine change. **`traffic/trace/noc-trace-4x6/`
+  (the col-first legacy trace) must NOT be used any more, except when a
+  historical number has to be reproduced/compaired** — and then say so
+  explicitly in the log/commit (e.g. `--require-xy=off` + a `legacy` tag in
+  the scenario name). Never copy legacy-trace shapes (col-first turns,
+  duplicated parallel streams) into a new trace or into a default config.
+  Frozen consequence: the compiler enforces the XY premise by default
+  (`compile_trace_plan.py --require-xy=on`): any COL->ROW turn or same-axis
+  U-turn **fails the plan compilation** (F17); a single-class channel
+  dependency graph must be acyclic (`vcs_per_vnet=1`, no dateline VC
+  classes — see `traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md`).
 
 ## 3. Key files
 
@@ -97,6 +110,9 @@ Everything outside the network is intentionally ideal or minimal:
 | `src/mem/ruby/network/garnet/` | instrumented stats (router residence, flit lifetime, network-part quantiles; src-NI door states `ni_src_{idle,xfer,busy}_cycles` + `ni_src_backlog_msgs` per (NI, vnet) — BUSY = no free out VC = credit backpressure, the saturation-at-the-door probe; idle+xfer+busy = run cycles ±1; analyzed FIRST in the report as per-router XFER/BUSY/IDLE matrices (one per vnet × controller kind, active-door aggregate + top-BUSY/backlog lists follow) |
 | `src/mem/ruby/network/Network.cc` | flit-sizing rule (see above) |
 | `perf_analysis/analyze_mesh_bw.py` | `stats.txt` → per-router bandwidth/latency report |
+| `traffic/trace/noc-trace-4x6-xy/` | **default trace for trace replay** (`--synthetic=trace`): global row-then-col (XY) windows `s{1,4}-layer-{a,b}` + compiled `_plan/`; authoritative spec + baseline in `trace-replay-spec.md` (frozen premise: F17) |
+| `traffic/trace/noc-trace-4x6/` | **legacy (col-first) trace — historical comparison only** (see the frozen rule in §2); its `trace-replay-spec.md` documents the legacy windows and stays the reference for reproducing them |
+| `tools/trace_plan/compile_trace_plan.py` | plan compiler: EXACT reconciliation vs `links.csv`/`summary.json`, F16 edge classification, **F17 XY gate (default on)**, dateline/single-class CDG checks |
 | `traffic_tables/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
 | `extras/aigcic_sc/` | SystemC/TLM demo master IP (`sc_master.hh/cc`, `AigcicScMaster.py`); build with `EXTRAS=extras/aigcic_sc` |
 | `configs/example/aigcic_sc_demo.py` | Pattern-A SystemC demo: SC master → `TlmToGem5Bridge` → RubySequencer → NoC |
@@ -118,6 +134,22 @@ scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>
 
 # analyze (single or batch; writes perf.txt next to stats.txt)
 python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/mesh_4x6/<scenario>/stats.txt
+
+# trace replay (DEFAULT trace = noc-trace-4x6-xy; plan must be compiled first,
+# CDG / reconciliation / F17 all fatal on failure)
+python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1-layer-a
+./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/trace/xy_s1-layer-a \
+    configs/example/aigcic_noc_synth_traffic.py \
+    --synthetic=trace \
+    --trace-plan=traffic/trace/noc-trace-4x6-xy/s1-layer-a/_plan/plan.txt \
+    --trace-repeat=1 --sim-cycles=8000000 \
+    --trace-event-log log/aigcic_noc/trace/xy_s1-layer-a/events.txt
+python3 tools/trace_plan/reconcile_event_log.py \
+    log/aigcic_noc/trace/xy_s1-layer-a/events.txt \
+    traffic/trace/noc-trace-4x6-xy/s1-layer-a
+
+# legacy comparison ONLY (explicitly tagged; never a default)
+# python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6/s1-layer-a --require-xy=off
 ```
 
 **`--sim-cycles` is compared against the raw tick counter** (1 GHz →
@@ -145,6 +177,21 @@ million.
 * The analyzer prints `MEAN` (not "total" — it is an average), splits
   lifetime into network part vs NI-queueing part, and handles idle-vnet
   `nan` entries as `-`.
+* Trace replay rules (frozen; full spec: `traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md`):
+  * **Only the default trace `noc-trace-4x6-xy` may be used** (§2). A run
+    that touches the legacy `noc-trace-4x6` must be labelled as a historical
+    comparison in the log dir name and the commit message.
+  * Never compile a plan with `--require-xy=off` for an `-xy` window, and
+    never hand-edit `plan.txt` — the compiler's gates (EXACT reconciliation,
+    F16 edge classification, F17 XY ordering, CDG acyclicity) are the
+    correctness proof, not decoration.
+  * After any `.sm` / C++ / plan change, a trace run must be validated by
+    `tools/trace_plan/reconcile_event_log.py` (A–F all PASS) **and** by
+    per-link flit counts vs `links.csv` (EXACT; aggregate stats are not
+    enough). `WINDOW_DONE` + zero assertion panics are the smoke gate.
+  * `--sim-cycles` for trace runs must be ≥10× the compiled window estimate
+    (`plan_report.txt`), otherwise the run ends mid-window and the
+    reconciliation will report missing ARRIVEs.
 * SystemC/TLM co-simulation gotchas (see `configs/example/aigcic_sc_demo.py`):
   * The in-tree `TlmToGem5Bridge` only reaches the *timing* NoC through
     the 4-phase AT path (`nb_transport_fw`); the blocking `b_transport`
@@ -233,6 +280,19 @@ around columns 1-3 plus the funnel dir's single response-injection port
 (vnet3 queueing explodes to ~1100 cycles at 50% while vnet1 stays at
 ~180). Pure-NoC latency stays at 10-13 cycle medians throughout.
 
+**Trace-replay baseline (default trace `noc-trace-4x6-xy`, repeat=1,
+XY turn mode — the current reference; legacy numbers are historical only):**
+
+| window | rewrites | EJECT (all reduce merges) | drains | branch legs | makespan (ticks) |
+|---|---|---|---|---|---|
+| s1-layer-a | 2622 | 355 | 175 | 149 | 2 333 000 |
+| s1-layer-b | 2069 | 355 | 175 | 125 | 1 983 000 |
+| s4-layer-a | 6055 | 1418 | 698 | 353 | 6 926 000 |
+
+multicast / unicast EJECT = 0 (all their turns are rewritten in-network);
+per-window compile gates: F17 `0 violation`, single-class CDG acyclic
+(76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
+
 ## 7. Planned next steps
 
 * Cross-die vnet1/vnet3 activation is DONE (address-based die
@@ -242,3 +302,11 @@ around columns 1-3 plus the funnel dir's single response-injection port
   AIGCIC_NOC-dir.sm).
 * Possibly an exposure of `max_outstanding_requests` as a driver CLI
   option (currently hardcoded 256 in `configs/ruby/AIGCIC_NOC.py`).
+* Trace replay (default trace `noc-trace-4x6-xy`): the only remaining
+  message-internal `EJECT + tester re-inject` source is the reduce
+  merge / after-hold point ([A1] approximation). Removing it needs a
+  router-internal combine buffer — evaluated but **not approved** (see
+  `traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md` §11: temp buffer on
+  the output side, credit ownership, pool sizing 18 432 B ≈ 144 flits
+  worst-case per router, CDG graph extension). Do not implement it
+  without explicit user approval.

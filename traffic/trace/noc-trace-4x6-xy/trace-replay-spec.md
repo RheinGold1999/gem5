@@ -22,7 +22,7 @@
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
 **在评估、未批准:** router 内 temp buffer(multicast 复制 / reduce 暂存),
-见 `../noc-trace-4x6/trace-replay-spec.md` §7.5;不得据此实现。
+见本文件 §11;不得据此实现。
 
 规格未覆盖处:取与 `AGENTS.md` 冻结设计一致的最小附加改动;仍不确定时**停下来问用户**。
 
@@ -330,7 +330,7 @@ repeat=1 冒烟全部 WINDOW_DONE、断言零触发;`reconcile_event_log.py`
 | 拐弯中继 | EJECT + 重注入(分段模式) | **网内 REWRITE**(X1) |
 | VC 类 | 需要(dateline,2 类) | **不需要**(X2:单类 CDG 无环) |
 | multicast EJECT | 200/165/455 | **0** |
-| reduce 汇聚/after-hold | EJECT + 重注入 | 相同([A1],待 §7.5 评估) |
+| reduce 汇聚/after-hold | EJECT + 重注入 | 相同([A1],待 §11 评估) |
 | 编译门禁 | `--require-xy=off` | `--require-xy=on`(默认) |
 
 ---
@@ -360,3 +360,77 @@ python3 tools/trace_plan/reconcile_event_log.py \
 # 对照实验(仅归因旧规则 a/b 代价;不得作为默认)
 #   追加 --trace-discipline=burst-group
 ```
+
+---
+
+## 11. [P] 候选机制评估:router 内 temp buffer(multicast 复制 / reduce 暂存)
+
+> 状态:**讨论稿,未批准、未实现**。本节记录 2025-11-07 对用户提案的评估
+> 结论与实测数据,供后续立项参考。任何实现都需用户批准并升级为本节的新
+> 修正案。
+
+### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
+
+| 场景 | 处置 | s1-a | s1-b | s4-a |
+|---|---|---|---|---|
+| multicast 全部中继(含转弯/分叉) | **REWRITE(网内)** | EJECT = **0** | 0 | 0 |
+| unicast 拐弯 | **REWRITE(网内)** | EJECT = 0 | 0 | 0 |
+| **merge 成员流**(多成员汇聚) | **EJECT + tester 重注入** | **304** | 304 | **1216** |
+| **after-hold 单成员**(head 到达时外部 after 未清) | **EJECT + tester 重注入** | **51** | 51 | **202** |
+| branch 兄弟腿 | 不 eject 到达流;兄弟流由 tester 注入 | legs 149 | 125 | 353 |
+| 两阶段 allreduce root 重启(F16 衔接边) | 不 eject;tester 注入下行流 | 2 | 2 | 4 |
+
+结论:**消息内 eject 的唯一来源是 reduce 汇聚([A1] 近似)**。multicast/unicast
+已经零 eject,只剩“兄弟腿注入走本地口”这一非 eject 开销。
+
+### 11.1 用户提案(2025-11-07,五点)
+
+1. 每个 router 在 output unit 侧增加 temp flit buffer,存 multicast 兄弟腿
+   副本或 reduce 的暂存成员流;
+2. 用 mux 把 crossbar 出口与 temp buffer 接入 output unit;
+3. multicast 多腿时兄弟腿复制源 flit **同步**外发,temp buffer 与 input VC
+   缓冲同大小即可;一路 pending 则源端 input VC 也 pending;
+4. reduce 多流异步到达 → 缓冲收集齐 + 出路可发后,下发 reduce 后的 flit
+   (**只模拟链路行为,不做实际运算**);
+5. temp buffer 不满足发送条件时,mux 接通 crossbar 出口。
+
+### 11.2 评估结论(逐条)
+
+| 提案 | 结论 | 必须补充/修正的点 |
+|---|---|---|
+| ① temp buffer 放 output 侧 | **可行,方向正确** | 必须解决 **credit 归属**:gem5 的 outvc 在 SA 阶段分配并扣 credit;若 temp 队列不记账,等于多出一级不受 credit 管理的缓冲,破坏基于 credit 的死锁证明。**推荐做法:temp buffer 不新建无主队列,而是预留若干输出 VC**(每 port 若干)专供 temp 路径,flit 进入 temp 时即扣减下游信用,mux 只做数据通路选择 |
+| ② mux(crossbar / temp → OutputUnit) | **可行** | 需明确 **LT 阶段与链路调度照旧**(否则 `per-link flits` 对账口径会漂);temp 侧 flit 也必须走 `OutputUnit` 的链路调度,不能直插链路 |
+| ③ multicast lockstep(同步复制、源 VC 随最慢腿 pending) | **死锁上安全,性能上有代价** | ①**死锁**:F17 保证「行轴到达 → 腿只能是 row 或 col;列轴到达 → 腿只能是 col」,hold-set 只可能是 `{row}`/`{col}`/`{row,col}`,永不出现 col→row 边;且 garnet 的 E/W、N/S 是物理互不相交的有向 link,同行反方向不共享资源 → 依赖图仍无环。需加**编译期断言**(每 fork 的腿或同向、或 row→col)+**运行时断言**(腿里出现 col→row 即 panic)。②**性能**:lockstep 的队头耦合会把不同维度的拥塞绑在一起(混轴腿:`row+col` 分叉 s1-a **69** 处、s4-a **81** 处),一路慢则另一路信用/链路空转;同轴双腿(如同一列上向北+向南)同样互相拖累 |
+| ④ reduce 暂存(收集齐 → 下发,不做运算) | **可行,收益最大** | ①**链路字节不变**(成员各自 hop + 延续 hop 都已在 links.csv,下发延续流即 `cont.bytes`);②成员 flit 进 merge buffer 时应**立即向上游归还 credit**(buffer 是输入 VC 的扩展);③**池容量**:按 lclock 重叠的并发峰值估算,最忙 router 需要 **18 432 B = 144 flits = 12 组并发**(r2c1;s4-a 同),次之 12 288 B(r2c4/r1c4)——远大于 `buffers_per_data_vc=4`,必须参数化(`--merge-buffer-flits`);④**CDG 扩图**:merge buffer 作为额外缓冲级,需把 `(成员链路) → merge buffer → 延续链路` 加入编译器的类 CDG 检查;⑤**新能力**:当前 router 不造包(只有 tester/NI 造),router 内下发延续流需合成 flit(packet id/vnet/route.trace_id/msg_ptr);**替代方案**:merge buffer 仅作“等待场所”,fire 后仍由 tester 注入(改动小、语义等价、不需要造包) |
+| ⑤ mux 在 temp 不可发时接 crossbar | **需改写规则** | 不能用“有货但发不出就永久让位”(会造成 temp 饥饿);应为**每周期 work-conserving 公平仲裁**(round-robin 或 per-port 独立),“暂不可发”仅指资源条件(credit/链路),**不得**包含“等同伴腿”这类协议条件,否则 lockstep 退化为取消 |
+
+### 11.3 关键更正记录(避免按错误前提设计)
+
+初评曾判断「同向双腿(如 `col+col`)落在同一输出 port,lockstep 需
+`vcs_per_vnet ≥ 2`」——**该判断错误,已用数据推翻**:
+
+- 「同向」指**同一条轴**,不等于**同一个 port**。示例 **m00180**(A14,
+  multicast,354 B,源 r2c2):`t000862` 沿第 2 行西行到 r2c0 后,腿为
+  `t000901 r2c0→r1c0`(North 口)+ `t000902 r2c0→r3c0`(South 口)——
+  两腿同为 col 轴但**不同 port**,各有独立 outvc/credit,lockstep 可同时授予;
+- 同一 router 同一方向只通向唯一邻居,因此「同 port 双腿」等价于
+  「同 msg 同链路重复流」;`-xy` trace 的重复流为 **0**,实测分叉中
+  同 port 冲突组数 = **0**(s1-a 119 个分叉全部不同 port,s4-a 251 个全部不同 port)。
+- 因此 **P2 不需要提高 `vcs_per_vnet`**;只有旧 trace 的重复双流
+  (t001658/t001659 型)才会撞同一 port。
+
+### 11.4 建议的实施顺序(待批准)
+
+| 阶段 | 内容 | 收益 | 风险 |
+|---|---|---|---|
+| **P1** | reduce merge buffer(唯一剩余 eject 来源),先采用“buffer 只作等待场所、fire 后仍由 tester 注入” | 消除全部消息内 eject;省 2 次本地口穿越 + 1 次 dir pop + tester 唤醒 | 中:容量参数、上游 credit、CDG 扩图 |
+| **P2** | multicast lockstep temp buffer | 仅省兄弟腿的本地口往返(multicast 已零 eject) | 中:队头耦合、mux 公平仲裁、可选 router 造包 |
+| P3 | 真做加法(格式/精度)或网内 1→k 复制 | 结构保真度 | 很高:需改 trace 模型与对账口径 |
+
+### 11.5 待拍板的问题(实现前必须确认)
+
+1. **credit 归属**:temp buffer 用“预留输出 VC”(推荐)还是独立池自建 credit?
+2. **reduce 延续由谁发出**:tester 注入(推荐,改动小)还是 router 造包(更保真)?
+3. **merge 池容量**:按 144 flit/port 峰值上界预留,还是取更小值并接受吞吐上限?
+4. **mux 仲裁**:轮转 / 优先级 / per-port 独立?
+5. **P2 是否立项**:multicast 已零 eject,仅剩注入路径的延迟收益。
