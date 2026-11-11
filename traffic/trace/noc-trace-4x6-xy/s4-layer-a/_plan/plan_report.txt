@@ -1,0 +1,12 @@
+trace-replay plan report: s4-layer-a
+  records=10196 messages=1652 flit_bytes=128 routers=24
+  plan kinds: T(send)=1510 R(root)=1580 F(relay)=7106
+  dateline: max class=1  CDG nodes=112 edges=134 cycles=0 OK
+  class histogram: cls0=8625 cls1=1571
+  branch fanout per arrival: {1: 7222, 2: 149, 3: 102}
+  merge group sizes (ups + absorbed legs): {2: 272, 3: 224}
+  absorbed legs (chained merge members, drained in-network): 0
+  taps (relay recs whose owner is a msg dst): 2385
+  reconciliation: links.csv + summary.json rebuilt EXACTLY
+  window estimate: 5880 cycles (392 lclock waves x 15); worst injection-engine occupancy (rule b): r0c5=61.7%, r0c0=60.7%, r3c5=53.0%
+  plan written: traffic/trace/noc-trace-4x6-xy/s4-layer-a/_plan/plan.txt

@@ -47,6 +47,10 @@ def fatal(msg):
     sys.exit(1)
 
 
+def warn(msg):
+    print("WARN:", msg)
+
+
 def rc(name):
     """'r2c3' -> (2, 3)"""
     return int(name[1]), int(name[3])
@@ -66,12 +70,15 @@ class Rec:
         "idx", "rid", "router", "router_name", "pkind", "mkind", "role",
         "seq", "next", "next_name", "bytes", "dst", "msg", "lclock",
         "stage", "op", "ups", "afters_ext", "cls", "tap", "afters_raw",
+        "turns_ext",
         "absorb", "absorbed_by", "group",
     )
 
     def __init__(self):
         self.ups = []         # rec indices: same-msg upstream arrivals (listed)
         self.afters_ext = []  # rec indices: external after deps
+        self.turns_ext = []   # [A3] F16: same-msg handoff edges (hop reversal),
+                              # full-delivery deps (subset of afters_ext)
         self.afters_raw = []
         self.cls = 0
         self.tap = 0
@@ -156,13 +163,33 @@ def classify(recs, by_id):
     classify: F = relay (hook), T = tester send, R = tester root injection.
     Records the analysis model labels fwd/reduce but that lack a same-msg
     upstream arrival are tester roots (verified: second source branches of
-    two-level multicast trees)."""
+    two-level multicast trees).
+
+    [A3] F16 精化:流水边额外要求方向连续(同轴且不反向)。同 msg 的
+    两阶段 allreduce(reduce 上行到 root + fwd 下行)在 root 处的衔接边
+    (child=fwd, parent=reduce/reduce-root, hop 方向反向)是**整份送达边**
+    (root 算完才能广播下行),不得当作 head-到即转发的流水边,否则
+    reduce-root 的计算语义被破坏。非同轴 hop(对角)一律 fatal。"""
     for r in recs:
         refs = [by_id[t] for t in r.afters_raw]
-        ups = [a for a in refs if a.msg == r.msg and a.next == r.router]
+        ups, turns = [], []
+        for a in refs:
+            if a.msg != r.msg or a.next != r.router:
+                continue
+            if hop_is_reverse(a, r):
+                turns.append(a)   # 两阶段 allreduce 衔接:整份送达边
+            else:
+                ups.append(a)     # 流水边
+        if turns:
+            # [A3] F16: 同 msg 衔接边不得作为流水边;降级为外部 after(整份送达)
+            for a in turns:
+                warn("rec %s: same-msg handoff edge from %s (hop reversal) "
+                     "gated as full-delivery dep, not pipeline edge"
+                     % (r.rid, a.rid))
         r.ups = sorted(a.idx for a in ups)
         up_set = set(r.ups)
-        r.afters_ext = sorted(a.idx for a in refs if a.idx not in up_set)
+        r.turns_ext = sorted(a.idx for a in turns)
+        r.afters_ext = sorted(set(a.idx for a in refs if a.idx not in up_set))
         if r.ups:
             r.pkind = "F"
             for ai in r.ups:
@@ -261,6 +288,21 @@ def detect_absorbed(recs, msgs):
 def dir_of(r):
     a, b = rc(r.router_name), rc(r.next_name)
     return (b[0] - a[0], b[1] - a[1])
+
+
+def hop_is_reverse(a, b):
+    """True if hop a (a.router_name -> a.next_name) and hop b
+    (b.router_name -> b.next_name) traverse the SAME axis in OPPOSITE
+    directions (a reversal: N after S, E after W, ...).  [A3] F16: such
+    same-msg after edges are two-phase allreduce handoffs at the root --
+    full-delivery deps, never pipeline edges."""
+    da, db = dir_of(a), dir_of(b)
+    # dir = (row_delta, col_delta); axis index = the nonzero component
+    axis_a = 0 if da[0] != 0 else 1
+    axis_b = 0 if db[0] != 0 else 1
+    if axis_a != axis_b:
+        return False
+    return da[axis_a] * db[axis_b] < 0
 
 
 def assign_classes(recs):
