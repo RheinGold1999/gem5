@@ -365,9 +365,13 @@ python3 tools/trace_plan/reconcile_event_log.py \
 
 ## 11. [P] 候选机制评估:router 内 temp buffer(multicast 复制 / reduce 暂存)
 
-> 状态:**讨论稿,未批准、未实现**。本节记录 2025-11-07 对用户提案的评估
-> 结论与实测数据,供后续立项参考。任何实现都需用户批准并升级为本节的新
-> 修正案。
+> 状态:**部分已实现(2025-11-07)**,见 §11.6:
+> - **multicast 网内复制**已实现为 `--trace-mcast-replication={off,serial,parallel}`,
+>   但**受同轴约束**(跨维扇出仍走 eject + tester leg)——实测跨维复制会死锁;
+> - **reduce 暂存**(router 内合并缓冲)**仍为讨论稿,未实现**,不得据此写代码。
+>
+> 本节 §11.0–§11.5 保留最初的评估记录(供追溯),§11.6 是最终落地形态与
+> 实测结论。
 
 ### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
 
@@ -434,3 +438,50 @@ python3 tools/trace_plan/reconcile_event_log.py \
 3. **merge 池容量**:按 144 flit/port 峰值上界预留,还是取更小值并接受吞吐上限?
 4. **mux 仲裁**:轮转 / 优先级 / per-port 独立?
 5. **P2 是否立项**:multicast 已零 eject,仅剩注入路径的延迟收益。
+
+### 11.6 落地记录(2025-11-07):multicast 网内复制已实现,受同轴约束
+
+**实现形态(不是 temp buffer + mux,而是上游原地复制)**:
+
+| 部件 | 改动 |
+|---|---|
+| `GarnetNetwork` | `trace_mcast_replication` Param(`off`/`serial`/`parallel`,默认 `off`)→ `traceMcastMode()` 0/1/2 与 `maxCopiesPerInport()`(off/serial=1, parallel=4) |
+| `TraceReplay` | `HookResult::copies`;`ArrivalEntry::replicate` 在 `loadPlan` 预计算;**只有同轴扇出才复制**,混轴扇出保留 `relayLeg` 回退;stats `trace_mcast_copies`;事件日志新增 `act=COPY cont=<tid>` |
+| `InputUnit` | `TraceVc::copies[]`(每腿 outport/dest/net_dest/outvc)+ `copy_pos` + `primary_sent`;每腿 outvc 在头部授予时分配、活满整个包 |
+| `SwitchAllocator` | 请求结构从单值 `m_port_requests` 改为 per-inport `(outport,invc,leg)` 列表;SA-I 按 mode 产生 1 或 k 条腿请求(parallel = 跨 port 全或无预检);SA-II 按 outport 独立仲裁同一 inport 的多腿请求;新增 `grantLeg()`;**所有腿发完才 pop 输入 VC** |
+| `CrossbarSwitch` | 每 inport 每拍 pop 上限 = `maxCopiesPerInport()` |
+| `flit` | `clone()` / `clone(MsgPtr)`——每副本必须有自己的 flit 对象**和自己的 Message 对象**(Message 的 last-enqueue time 是每消息字段,共享会触发 `MessageBuffer ... dequeued early` 断言) |
+
+**关键实测结论(推翻 §11.2 的“死锁上安全”判断)**:允许**跨维**(row+col)扇出
+在 router 内复制时,`s4-layer-a` / `s4-layer-b` 在 serial 与 parallel 下**均死锁**
+(`netifs03: possible network deadlock in vnet 0`,50000 cycle 阈值)。原因:一条消息
+同时占用行与列资源 → 两阶段保留后形成 “col 等 row / row 等 col” 闭环,而
+X2 的“row→col 单向”论证只覆盖**单条**流,不覆盖一条流同时跨两维的情形。
+**修复**:网内复制仅用于**同轴扇出**(所有腿同一轴),混轴扇出继续 eject +
+tester leg。修复后 12/12 运行正常。
+
+**数据(四窗口,repeat=1)**:
+
+| 窗口 | 同轴分叉(网内复制) | 混轴分叉(仍 tester leg) | `trace_mcast_copies` | `branch_legs` off→serial/parallel |
+|---|---|---|---|---|
+| s1-layer-a | 20 | 99 | 20 | 149 → 129 |
+| s1-layer-b | 20 | 75 | 20 | 125 → 105 |
+| s4-layer-a | 68 | 183 | 68 | 353 → 285 |
+| s4-layer-b | 68 | 159 | 68 | 329 → 261 |
+
+**验收(s4/s1 四窗口 × 3 模式)**:
+
+- 12/12 运行 `trace replay complete`,无 panic/断言;
+- **逐链路 flit vs `links.csv`:76 条链路零差异**(总量 13633/11920/47636/42904
+  三模式完全相同);
+- `reconcile_event_log.py` **A–F 全 PASS(12/12)**;
+- `off` 模式与改动前**逐位一致**(`branch_legs`/`relay_*` 统计完全相同);
+- makespan(s1-a 2333k → 2329k/2330k,s4-a 6926k → 6933k/6907k)。
+
+**后续若要提升覆盖率**(当前同轴扇出仅占 17%–27%),三条可选路线——都**未立项**:
+
+1. 让**混轴扇出也走复制**但给两维独立 VC(dateline 类回归)→ 破坏现状
+   `vcs_per_vnet=1` 基线,需重做死锁论证与基线;
+2. 每腿**整流拷贝缓冲**(复制点不再与另一维耦合)→ 新增缓冲级,必须把缓冲
+   纳入 CDG 扩图检查,且容量 = 包长×腿数(最坏 1536 B/扇出);
+3. 维持现状(混轴回退 tester leg)。

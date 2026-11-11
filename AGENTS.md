@@ -136,7 +136,9 @@ scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>
 python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/mesh_4x6/<scenario>/stats.txt
 
 # trace replay (DEFAULT trace = noc-trace-4x6-xy; plan must be compiled first,
-# CDG / reconciliation / F17 all fatal on failure)
+# CDG / reconciliation / F17 all fatal on failure).  Optional in-router
+# multicast replication: --trace-mcast-replication={off,serial,parallel}
+# (default off; only same-axis fan-outs are replicated -- see the spec §11.6)
 python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1-layer-a
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/trace/xy_s1-layer-a \
     configs/example/aigcic_noc_synth_traffic.py \
@@ -289,7 +291,14 @@ XY turn mode — the current reference; legacy numbers are historical only):**
 | s1-layer-b | 2069 | 355 | 175 | 125 | 1 983 000 |
 | s4-layer-a | 6055 | 1418 | 698 | 353 | 6 926 000 |
 
-multicast / unicast EJECT = 0 (all their turns are rewritten in-network);
+multicast / unicast EJECT = 0 (all their turns are rewritten in-network).
+In-router multicast replication exists as an opt-in
+(`--trace-mcast-replication=serial|parallel`, default `off`) and is limited to
+**same-axis fan-outs** (20/20/68/68 forks per window; mixed-axis forks keep the
+tester-leg path). Cross-dimension replication deadlocks (measured on
+s4-layer-a/b) — do not extend it without a new deadlock argument and VC
+separation. Verified for all 4 windows × 3 modes: per-link flits identical to
+`links.csv`, reconcile A–F PASS, `off` byte-identical to the previous build.
 per-window compile gates: F17 `0 violation`, single-class CDG acyclic
 (76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
 
