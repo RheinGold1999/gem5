@@ -13,7 +13,10 @@
  *       - single continuation -> REWRITE: the head flit's destination is
  *         rewritten to the continuation's next hop and the stream identity
  *         becomes the continuation's record (cut-through at head arrival,
- *         body/tail flits follow the input VC);
+ *         body/tail flits follow the input VC).  [A3] XY turn mode: the
+ *         continuation may turn ROW->COL in-network (chains never turn
+ *         COL->ROW, never U-turn -- the one-way row->col dependency keeps
+ *         the channel graph acyclic with vcs_per_vnet == 1);
  *       - held continuation (external after deps not yet cleared, or a
  *         merge waiting for members) -> HOLD: the stream buffers in its
  *         input VC without route computation; release is driven by
@@ -172,10 +175,14 @@ class TraceReplay
     // What a given arriving record triggers at its next router.
     struct ArrivalEntry
     {
-        // SEGMENTED MODE: the continuation (if any) whose hop continues in
-        // the arrival's own direction -- the only one eligible for an
-        // in-network rewrite.  Every other continuation is a bend and must
-        // split the packet (EJECT + re-inject leg); -1 = none straight.
+        // [A3] XY TURN MODE: the continuation (if any) eligible for an
+        // in-network rewrite -- straight OR a single ROW->COL turn (the
+        // compiler's dateline check guarantees chains never turn
+        // COL->ROW and never U-turn, so the row->col one-way dependency
+        // keeps the channel graph acyclic with vcs_per_vnet == 1, no VC
+        // classes).  Other continuations (COL->ROW / U-turn, shouldn't
+        // exist in an XY plan) split the packet (EJECT + re-inject leg);
+        // -1 = none eligible.
         int straight_cont = -1;
         std::vector<TraceCont> conts;  // empty = terminal (normal eject)
         bool tap = false;              // arriving router is a msg dst
@@ -196,6 +203,25 @@ class TraceReplay
 
     void maybeFire(int cont);
     int outportForHop(int router_id, int next_router) const;
+    // [A3] XY turn mode: in-network rewrite eligibility.  (dr,dc) =
+    // arrival hop delta, (cr,cc2) = continuation hop delta.  Delta
+    // convention (dir_of / fabric row,col): dc != 0 = ROW segment
+    // (E/W), dr != 0 = COL segment (N/S).  Allowed: straight (same
+    // delta) and a single ROW->COL turn ((dr==0, dc!=0) -> (cr!=0,
+    // cc2==0)).  Forbidden: COL->ROW, same-axis reversal (U-turn),
+    // diagonal hops.
+    static bool turn_allowed(int dr, int dc, int cr, int cc2)
+    {
+        if (dr == 0 && dc == 0) return false;
+        if (cr == 0 && cc2 == 0) return false;
+        if (dr != 0 && dc != 0) return false;   // diagonal arrival
+        if (cr != 0 && cc2 != 0) return false;  // diagonal continuation
+        if (dr == cr && dc == cc2) return true;            // straight
+        // row->col turn: arrival on the ROW axis (dc!=0, dr==0),
+        // continuation on the COL axis (cr!=0, cc2==0)
+        if (dr == 0 && dc != 0 && cr != 0 && cc2 == 0) return true;
+        return false;   // col->row / U-turn: never rewrite in-network
+    }
 
     bool m_enabled = false;
     int m_fabric_cols = 8;

@@ -146,13 +146,14 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             m_arrival[a].tap = m_arrival[a].tap || rec.tap;
         }
     }
-    // SEGMENTED MODE: pre-compute each arrival's straight continuation.
-    // The arriving hop's direction is rec.next - rec.router; a
-    // continuation is straight iff its own hop has the same direction.
-    // In-network rewrites are only ever straight (a bend splits the
-    // packet), so every in-network run is single-axis monotone and the
-    // per-direction channel DAGs alone guarantee deadlock freedom -- no
-    // VC classes needed (vcs_per_vnet == 1 suffices).
+    // [A3] XY TURN MODE: pre-compute each arrival's rewrite-eligible
+    // continuation.  The plan guarantees chains turn at most once,
+    // ROW->COL only (never COL->ROW, never U-turn) -- the compiler's
+    // dateline/CDG check enforces this.  An in-network run may therefore
+    // be (row-only) or (row-then-col): the single XY turn happens
+    // in-network, since channel dependencies only ever flow ROW->COL
+    // (one-way), the channel graph stays acyclic with vcs_per_vnet == 1
+    // (no VC classes).  turn_allowed() rejects COL->ROW and U-turns.
     for (size_t a = 0; a < m_arrival.size(); a++) {
         ArrivalEntry &e = m_arrival[a];
         if (e.conts.empty()) {
@@ -165,8 +166,14 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             const TraceRec &cc = m_recs[c.rec];
             int cr = cc.next / m_fabric_cols - cc.owner / m_fabric_cols;
             int cc2 = cc.next % m_fabric_cols - cc.owner % m_fabric_cols;
-            if (cr == dr && cc2 == dc) {
+            if (!turn_allowed(dr, dc, cr, cc2)) {
+                continue;
+            }
+            // prefer the straight continuation if several qualify
+            if (e.straight_cont < 0 || (cr == dr && cc2 == dc)) {
                 e.straight_cont = c.rec;
+            }
+            if (cr == dr && cc2 == dc) {
                 break;
             }
         }
@@ -282,20 +289,19 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
         DPRINTF(RubyNetwork, "trace hook router %d rec %d single cont %d "
                 "size %d rem %d afters_ok %d\n", router->get_id(), rec,
                 g.cont, g.group_size, g.arrivals_remaining, g.afters_ok);
-        // SEGMENTED MODE: a bend (direction change) between the arriving
-        // hop and the continuation splits the packet -- the arriving
-        // stream ejects and the continuation is re-injected as a fresh
-        // leg by this router's tester.  In-network rewrites are only
-        // ever straight, so no packet changes axis in-flight and the
-        // per-direction channel DAGs alone make vcs_per_vnet == 1
-        // deadlock-free (no VC classes).
+        // [A3] XY TURN MODE: the continuation may turn ROW->COL in-network
+        // (the plan's chains are row-then-col; channel deps stay one-way
+        // row->col, so vcs_per_vnet == 1 remains deadlock-free).  Only a
+        // COL->ROW turn or a same-axis reversal (U-turn -- must not exist
+        // in an XY plan; turn_allowed() is the runtime guard) splits the
+        // packet.
         const TraceRec &arr_rec = m_recs[rec];
-        bool bend = ((cont.next / m_fabric_cols - cont.owner / m_fabric_cols)
-                     != (arr_rec.next / m_fabric_cols
-                         - arr_rec.owner / m_fabric_cols))
-                 || ((cont.next % m_fabric_cols - cont.owner % m_fabric_cols)
-                     != (arr_rec.next % m_fabric_cols
-                         - arr_rec.owner % m_fabric_cols));
+        int dr = arr_rec.next / m_fabric_cols - arr_rec.owner / m_fabric_cols;
+        int dc = arr_rec.next % m_fabric_cols
+                 - arr_rec.owner % m_fabric_cols;
+        int cr = cont.next / m_fabric_cols - cont.owner / m_fabric_cols;
+        int cc = cont.next % m_fabric_cols - cont.owner % m_fabric_cols;
+        bool bend = !turn_allowed(dr, dc, cr, cc);
         if (g.group_size == 1 && g.afters_ok && !bend) {
             hr.action = HOOK_REWRITE;
             hr.outport = router->traceOutportForNext(cont.next);
@@ -335,11 +341,12 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
         return hr;
     }
 
-    // branch arrival (k > 1 continuations).  SEGMENTED MODE: only a
-    // straight continuation may be realized by the cut-through rewrite
-    // (pre-computed in straight_cont); all other continuations -- and the
-    // whole arrival when nothing is straight -- are re-injected as legs
-    // by their owning testers when this burst completes.
+    // branch arrival (k > 1 continuations).  [A3] XY TURN MODE: any
+    // rewrite-eligible continuation (straight or row->col turn) may be
+    // realized by the cut-through rewrite -- e.straight_cont holds the
+    // preferred one (straight preferred over turn); all other
+    // continuations are re-injected as legs by their owning testers when
+    // this burst completes.
     for (auto &c : e.conts) {
         m_groups[m_rec_group[c.rec]].fired = true;
     }
