@@ -100,6 +100,17 @@ parser.add_argument(
          "(tools/trace_plan/reconcile_event_log.py).",
 )
 parser.add_argument(
+    "--trace-mcast-replication",
+    choices=["off", "serial", "parallel"],
+    default="off",
+    help="In-router multicast replication for --synthetic=trace.  "
+         "'off': fan-out legs are re-injected by the owning tester "
+         "(pre-existing behaviour).  'serial': the router replicates the "
+         "stream itself, one leg granted per cycle.  'parallel': all legs "
+         "of a fan-out are granted and forwarded in the same cycle.  Only "
+         "affects traces whose plan has branch fan-out.",
+)
+parser.add_argument(
     "--trace-repeat",
     type=int,
     default=1,
@@ -706,6 +717,7 @@ system.ruby.network.data_msg_size = args.data_msg_size
 # scheduler (created after the network so its init() sees the loaded plan).
 if args.synthetic == "trace":
     system.ruby.network.trace_plan_file = args.trace_plan
+    system.ruby.network.trace_mcast_replication = args.trace_mcast_replication
     system.trace_scheduler = TraceScheduler(
         plan_file=args.trace_plan,
         network=system.ruby.network,

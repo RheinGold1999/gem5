@@ -64,6 +64,15 @@ class GarnetNetwork(RubyNetwork):
         "tools/trace_plan/compile_trace_plan.py). Non-empty enables the "
         "in-network trace replay hook; requires trace_scheduler.",
     )
+    trace_mcast_replication = Param.String(
+        "off",
+        "Trace-replay multicast replication mode: 'off' (legs are "
+        "re-injected by the owning tester, the pre-existing behaviour), "
+        "'serial' (in-router replication, one leg granted per cycle), "
+        "'parallel' (in-router replication, all legs of a fan-out granted "
+        "in the same cycle).  Only affects --synthetic=trace runs whose "
+        "plan has branch fan-out; everything else is byte-identical.",
+    )
     fault_model = Param.FaultModel(NULL, "network fault model")
     garnet_deadlock_threshold = Param.UInt32(
         50000, "network-level deadlock threshold"

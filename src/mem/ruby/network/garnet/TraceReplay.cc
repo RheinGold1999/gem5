@@ -179,6 +179,33 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         }
     }
 
+    // In-router replication eligibility: every continuation of the arrival
+    // must be on the SAME axis.  Then one packet never spans both dimensions
+    // and the row->col-only channel argument still holds; a mixed-axis fork
+    // (row leg + col leg) that replication would have to wait for both
+    // dimensions at once -- which deadlocks (measured on s4-layer-a/b) --
+    // keeps the tester-leg fallback.
+    if (m_mcast_mode != 0) {
+        for (auto &e : m_arrival) {
+            if (e.conts.size() < 2) {
+                continue;
+            }
+            const TraceRec &c0 = m_recs[e.conts[0].rec];
+            const int dr0 = c0.next / m_fabric_cols - c0.owner / m_fabric_cols;
+            bool same_axis = true;
+            for (auto &c : e.conts) {
+                const TraceRec &cc = m_recs[c.rec];
+                const int cr = cc.next / m_fabric_cols
+                               - cc.owner / m_fabric_cols;
+                if ((dr0 != 0) != (cr != 0)) {
+                    same_axis = false;
+                    break;
+                }
+            }
+            e.replicate = same_axis;
+        }
+    }
+
     for (const auto &rec : m_recs) {
         panic_if(rec.term_dest.getSize() == 0,
                  "TraceReplay: rec %s term_dest empty (rs %p)",
@@ -350,15 +377,47 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
     for (auto &c : e.conts) {
         m_groups[m_rec_group[c.rec]].fired = true;
     }
-    if (e.straight_cont >= 0) {
-        const TraceRec &cont = m_recs[e.straight_cont];
+    // which continuation is realized by the in-network rewrite here
+    int primary = e.straight_cont;
+    if (primary < 0 && e.replicate) {
+        // replication needs a primary stream to carry the arriving burst;
+        // any rewrite-eligible continuation works (turn_allowed is checked by
+        // the compiler's F17 gate)
+        primary = e.conts[0].rec;
+    }
+    if (primary >= 0) {
+        const TraceRec &cont = m_recs[primary];
         hr.action = HOOK_REWRITE;
         hr.outport = router->traceOutportForNext(cont.next);
         hr.next = cont.next;
-        hr.cont = m_rep_base + e.straight_cont;
+        hr.cont = m_rep_base + primary;
         hr.cls = -1;              // segmented: no VC classes
         hr.net_dest = cont.term_dest;
         m_relayRewrites++;
+        if (e.replicate) {
+            // In-router replication: the arriving burst is also copied to
+            // every other continuation's output port (each copy keeps its
+            // own record id, so the scheduler's arrival bookkeeping is
+            // unchanged).  onArrival() does NOT dispatch tester legs here.
+            for (auto &c : e.conts) {
+                if (c.rec == primary) {
+                    continue;
+                }
+                const TraceRec &cp = m_recs[c.rec];
+                CopyInfo ci;
+                ci.cont = m_rep_base + c.rec;
+                ci.next = cp.next;
+                ci.net_dest = cp.term_dest;
+                hr.copies.push_back(ci);
+                m_mcastCopies++;
+                if (m_scheduler->logging()) {
+                    m_scheduler->event("RELAY", m_rep_base + rec,
+                                       router->get_id(),
+                                       "act=COPY cont=" +
+                                       std::to_string(ci.cont));
+                }
+            }
+        }
         if (m_scheduler->logging()) {
             m_scheduler->event("RELAY", m_rep_base + rec, router->get_id(),
                                "act=BRANCH cont=" + std::to_string(hr.cont));
@@ -417,7 +476,7 @@ TraceReplay::onArrival(int router_id, int inport, int vc, int trace_id,
         m_tapDeliveredBytes += m_recs[rec].bytes;
         m_scheduler->tapDelivered(m_rep_base + rec, m_recs[rec].bytes);
     }
-    if (e.conts.size() > 1) {
+    if (e.conts.size() > 1 && !e.replicate) {
         // branch: every continuation except the straight one (realized by
         // the hook's rewrite) is re-injected by its owning tester
         for (size_t i = 0; i < e.conts.size(); i++) {
@@ -508,7 +567,13 @@ TraceReplay::regStats(const std::string &prefix)
         ;
     m_branchLegs
         .name(prefix + ".trace_branch_legs")
-        .desc("trace replay: branch legs re-injected by testers")
+        .desc("trace replay: branch legs re-injected by testers "
+              "(trace_mcast_replication=off, and mixed-axis forks)")
+        ;
+    m_mcastCopies
+        .name(prefix + ".trace_mcast_copies")
+        .desc("trace replay: same-axis fan-out copies emitted in-router "
+              "(trace_mcast_replication=serial|parallel)")
         ;
 }
 

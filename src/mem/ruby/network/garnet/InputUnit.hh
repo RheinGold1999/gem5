@@ -167,9 +167,55 @@ class InputUnit : public Consumer
         int cls = -1;      // required dateline VC class (-1 unconstrained)
         int dest = -1;     // the departure destination router
         int flits = 0;     // flits of this stream seen at this input unit
+
+        // ---- in-router multicast replication ----
+        // Additional fan-out copies of this stream (trace_mcast_replication
+        // = serial|parallel).  The PRIMARY copy keeps riding rec/dest (the
+        // fields above); these are sent *before* the primary, so the primary
+        // is always the send that pops the flit.  copy_pos advances as each
+        // copy is granted; empty => the VC behaves exactly as before.
+        struct Copy
+        {
+            int rec = -1;        // global tid of the copy's record
+            int outport = -1;    // output port toward it at this router
+            int outvc = -1;      // allocated output VC (once the head won SA)
+            int dest = -1;       // its next router (one hop from here)
+            NetDest net_dest;    // routing-table destination for that hop
+        };
+        std::vector<Copy> copies;
+        std::size_t copy_pos = 0;   // number of copies already sent
+        bool primary_sent = false;  // the primary leg was sent for this flit
+
+        bool replicating() const { return !copies.empty(); }
+        // sends still required for the flit at the VC head
+        std::size_t pendingSends() const
+        { return (copies.size() - copy_pos) + (primary_sent ? 0u : 1u); }
+        // next leg to send (copies first, then the primary == copies.size())
+        int nextLeg() const
+        {
+            if (copy_pos < copies.size())
+                return (int)copy_pos;
+            return primary_sent ? -1 : (int)copies.size();
+        }
+        // every leg of the flit at the VC head has been sent
+        bool flitDone() const
+        { return copy_pos >= copies.size() && primary_sent; }
     };
 
     TraceVc &traceVc(int vc) { return m_trace_vc[vc]; }
+
+    // (Re)initialise a VC's trace state; clears any pending fan-out copies.
+    void resetTraceVc(int vc, int rec, int cls, int dest, int flits)
+    {
+        TraceVc &t = m_trace_vc[vc];
+        t.rec = rec;
+        t.cls = cls;
+        t.dest = dest;
+        t.flits = flits;
+        t.copies.clear();
+        t.copy_pos = 0;
+        t.primary_sent = false;
+    }
 
   private:
     Router *m_router;

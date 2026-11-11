@@ -99,8 +99,20 @@ GarnetNetwork::GarnetNetwork(const Params &p)
     // trace replay: enabled when a plan file is configured; the global
     // scheduler attaches itself during its own init()
     m_trace_plan_file = p.trace_plan_file;
+    // In-router multicast replication mode (trace replay only).
+    if (p.trace_mcast_replication == "off") {
+        m_trace_mcast_mode = 0;
+    } else if (p.trace_mcast_replication == "serial") {
+        m_trace_mcast_mode = 1;
+    } else if (p.trace_mcast_replication == "parallel") {
+        m_trace_mcast_mode = 2;
+    } else {
+        fatal("trace_mcast_replication='%s': expected off|serial|parallel",
+              p.trace_mcast_replication);
+    }
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
+        m_trace_replay->setMcastMode(m_trace_mcast_mode);
     }
 
     m_vnet_type.resize(m_virtual_networks);

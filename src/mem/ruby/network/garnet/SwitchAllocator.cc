@@ -65,13 +65,11 @@ SwitchAllocator::init()
     m_switch_arbiter = m_router->get_net_ptr()->getSwitchArbiter();
     m_round_robin_inport.resize(m_num_outports);
     m_round_robin_invc.resize(m_num_inports);
-    m_port_requests.resize(m_num_inports);
-    m_vc_winners.resize(m_num_inports);
+    m_requests.resize(m_num_inports);
 
     for (int i = 0; i < m_num_inports; i++) {
         m_round_robin_invc[i] = 0;
-        m_port_requests[i] = -1;
-        m_vc_winners[i] = -1;
+        m_requests[i].clear();
     }
 
     for (int i = 0; i < m_num_outports; i++) {
@@ -117,11 +115,33 @@ SwitchAllocator::wakeup()
  * Places a request for the output port from this input VC.
  */
 
+int
+SwitchAllocator::legOutport(int inport, int invc, int leg)
+{
+    auto &tvc = m_router->getInputUnit(inport)->traceVc(invc);
+    if (leg < (int)tvc.copies.size())
+        return tvc.copies[leg].outport;
+    return m_router->getInputUnit(inport)->get_outport(invc);
+}
+
+int
+SwitchAllocator::legOutvc(int inport, int invc, int leg)
+{
+    auto &tvc = m_router->getInputUnit(inport)->traceVc(invc);
+    if (leg < (int)tvc.copies.size())
+        return tvc.copies[leg].outvc;
+    return m_router->getInputUnit(inport)->get_outvc(invc);
+}
+
 void
 SwitchAllocator::arbitrate_inports()
 {
-    // Select a VC from each input port
-    // Independent arbiter at each input port
+    // Select a VC from each input port (and, with in-router multicast
+    // replication in "parallel" mode, several legs of that VC's fan-out).
+    // Non-replicating traffic produces exactly one request per input port,
+    // i.e. the pre-existing behaviour.
+    const int mcast_mode = m_router->get_net_ptr()->traceMcastMode();
+
     for (int inport = 0; inport < m_num_inports; inport++) {
         auto input_unit = m_router->getInputUnit(inport);
         int start = m_round_robin_invc[inport];
@@ -137,16 +157,22 @@ SwitchAllocator::arbitrate_inports()
             if (!input_unit->need_stage(invc, SA_, curTick()))
                 continue;
 
-            // This flit is in SA stage
-            int outport = input_unit->get_outport(invc);
-            int outvc = input_unit->get_outvc(invc);
+            // the next send this VC needs: its pending fan-out copy first,
+            // then the primary stream (leg == copies.size(); the only leg
+            // of a non-replicating stream, i.e. the pre-existing case)
+            auto &tvc = input_unit->traceVc(invc);
+            int next_leg = tvc.nextLeg();
+            if (next_leg < 0)
+                continue;   // every leg of this flit already went out
+
+            int outport = legOutport(inport, invc, next_leg);
+            int outvc = legOutvc(inport, invc, next_leg);
 
             // check if the flit in this InputVC is allowed to be sent
             // send_allowed conditions described in that function.
             // (the required out-VC class for trace-relay streams rides
             //  along so a bend waits for its exact class)
-            if (!send_allowed(inport, invc, outport, outvc,
-                              input_unit->traceVc(invc).cls))
+            if (!send_allowed(inport, invc, outport, outvc, tvc.cls))
                 continue;
 
             if (m_switch_arbiter != ROUND_ROBIN_) {
@@ -168,10 +194,49 @@ SwitchAllocator::arbitrate_inports()
             }
         }
 
-        if (winner != -1) {
+        if (winner == -1)
+            continue;
+
+        auto &tvc = input_unit->traceVc(winner);
+        const int ncopies = (int)tvc.copies.size();
+        const int base_leg = tvc.nextLeg();
+        const int last_leg = ncopies + (tvc.primary_sent ? 0 : 1);
+
+        if (mcast_mode == 2 && ncopies > 0 && base_leg < ncopies) {
+            // "parallel": request every remaining leg of this fan-out in the
+            // same cycle -- all-or-nothing, so a fan-out is never split
+            // across cycles.  Legs sharing an output port are left for the
+            // next cycle (they cannot be granted together anyway).
+            std::vector<PortRequest> reqs;
+            std::vector<int> used_ports;
+            bool ok = true;
+            for (int leg = base_leg; leg < last_leg; leg++) {
+                int op = legOutport(inport, winner, leg);
+                bool dup = false;
+                for (int u : used_ports) {
+                    if (u == op) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup)
+                    break;      // remaining legs go in later cycles
+                int ovc = legOutvc(inport, winner, leg);
+                if (!send_allowed(inport, winner, op, ovc, tvc.cls)) {
+                    ok = (leg > base_leg);   // first leg must be allowed
+                    break;
+                }
+                used_ports.push_back(op);
+                reqs.push_back({op, winner, leg});
+            }
+            if (!ok || reqs.empty())
+                continue;
             m_input_arbiter_activity++;
-            m_port_requests[inport] = input_unit->get_outport(winner);
-            m_vc_winners[inport] = winner;
+            m_requests[inport] = reqs;
+        } else {
+            m_input_arbiter_activity++;
+            m_requests[inport].push_back(
+                {legOutport(inport, winner, base_leg), winner, base_leg});
         }
     }
 }
@@ -200,6 +265,146 @@ SwitchAllocator::arbitrate_inports()
  */
 
 void
+SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
+{
+    auto input_unit = m_router->getInputUnit(inport);
+    auto output_unit = m_router->getOutputUnit(outport);
+    auto &tvc = input_unit->traceVc(invc);
+    const int ncopies = (int)tvc.copies.size();
+    const bool is_primary = (leg >= ncopies);
+
+    // output VC of this leg: the VC-level one for the primary stream, a
+    // per-copy VC (allocated on this copy's first send) for a replica
+    int outvc;
+    int dest, tid;
+    NetDest net_dest;
+    if (is_primary) {
+        outvc = input_unit->get_outvc(invc);
+        if (outvc == -1) {
+            outvc = vc_allocate(outport, inport, invc);
+        }
+        dest = tvc.dest;
+        tid = tvc.rec;
+    } else {
+        outvc = tvc.copies[leg].outvc;
+        if (outvc == -1) {
+            outvc = output_unit->select_free_vc(get_vnet(invc), tvc.cls);
+            panic_if(outvc == -1, "router %d: no free outvc for multicast "
+                     "copy leg %d at outport %d", m_router->get_id(), leg,
+                     outport);
+            tvc.copies[leg].outvc = outvc;
+        }
+        dest = tvc.copies[leg].dest;
+        tid = tvc.copies[leg].rec;
+        net_dest = tvc.copies[leg].net_dest;
+    }
+
+    // Every leg is sent as its own flit object (the output units hold raw
+    // pointers, so replicas cannot share one object, and each replica needs
+    // its own Message object for the per-message enqueue bookkeeping).  The
+    // flit at the VC head is popped only once *every* leg of it went out --
+    // that keeps the copies and the primary independent of the order in
+    // which the output ports arbitrate them (in "parallel" mode the primary
+    // may well be granted before a copy).
+    //
+    // A non-replicating stream keeps the pre-existing behaviour exactly: the
+    // head flit itself is moved out and the VC is released right away.
+    const bool replicating = tvc.replicating();
+    flit *t_flit;
+    if (!replicating) {
+        t_flit = input_unit->getTopFlit(invc);
+    } else {
+        flit *orig = input_unit->peekTopFlit(invc);
+        const MsgPtr &om = orig->get_msg_ptr();
+        t_flit = orig->clone(om ? om->clone() : MsgPtr());
+    }
+
+    // this leg's identity / destination travels with the flit (the primary
+    // route was already rewritten at head arrival, the copies carry their own)
+    RouteInfo route = t_flit->get_route();
+    route.trace_id = tid;
+    route.dest_router = dest;
+    if (!is_primary)
+        route.net_dest = net_dest;
+    t_flit->set_route(route);
+
+    DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
+                         "granted outvc %d at outport %d "
+                         "to invc %d at inport %d (leg %d%s) to flit %s at "
+                         "cycle: %lld\n",
+            m_router->get_id(), outvc,
+            m_router->getPortDirectionName(output_unit->get_direction()),
+            invc,
+            m_router->getPortDirectionName(input_unit->get_direction()),
+            leg, is_primary ? " primary" : " copy",
+            *t_flit, m_router->curCycle());
+
+    // Update outport field in the flit since this is
+    // used by CrossbarSwitch code to send it out of
+    // correct outport.
+    t_flit->set_outport(outport);
+
+    // set outvc (i.e., invc for next hop) in flit
+    t_flit->set_vc(outvc);
+
+    // decrement credit in outvc
+    output_unit->decrement_credit(outvc);
+
+    // flit ready for Switch Traversal
+    t_flit->advance_stage(ST_, curTick());
+    m_router->grant_switch(inport, t_flit);
+    m_output_arbiter_activity++;
+
+    if (replicating) {
+        // account this leg
+        if (is_primary)
+            tvc.primary_sent = true;
+        else
+            tvc.copy_pos++;
+
+        if (!tvc.flitDone())
+            return;   // more legs of this flit still owe a send
+
+        // every leg went out: release the input-VC slot of the head flit
+        flit *orig = input_unit->getTopFlit(invc);
+        const bool tail = (orig->get_type() == TAIL_) ||
+                          (orig->get_type() == HEAD_TAIL_);
+        if (tail) {
+            assert(!(input_unit->isReady(invc, curTick())));
+            input_unit->set_vc_idle(invc, curTick());
+            input_unit->increment_credit(invc, true, curTick());
+            tvc.copies.clear();
+        } else {
+            input_unit->increment_credit(invc, false, curTick());
+        }
+        tvc.copy_pos = 0;
+        tvc.primary_sent = false;
+        // the head flit was never sent itself: every leg went out as a clone
+        delete orig;
+        return;
+    }
+
+    // ---- pre-existing path: the head flit itself left the input VC ----
+    if ((t_flit->get_type() == TAIL_) ||
+        (t_flit->get_type() == HEAD_TAIL_)) {
+
+        // This Input VC should now be empty
+        assert(!(input_unit->isReady(invc, curTick())));
+
+        // Free this VC
+        input_unit->set_vc_idle(invc, curTick());
+
+        // Send a credit back
+        // along with the information that this VC is now idle
+        input_unit->increment_credit(invc, true, curTick());
+    } else {
+        // Send a credit back
+        // but do not indicate that the VC is idle
+        input_unit->increment_credit(invc, false, curTick());
+    }
+}
+
+void
 SwitchAllocator::arbitrate_outports()
 {
     // Now there are a set of input vc requests for output vcs.
@@ -209,6 +414,7 @@ SwitchAllocator::arbitrate_outports()
         int start = m_round_robin_inport[outport];
 
         int winner = -1;
+        int winner_idx = -1;
         Tick winner_enqueue_time = MaxTick;
 
         for (int inport_iter = 0; inport_iter < m_num_inports;
@@ -217,101 +423,48 @@ SwitchAllocator::arbitrate_outports()
             if (inport >= m_num_inports)
                 inport -= m_num_inports;
 
-            // inport has a request this cycle for outport
-            if (m_port_requests[inport] != outport)
-                continue;
+            // inport has a request this cycle for outport (one per leg in
+            // in-router replication mode, exactly one otherwise)
+            const auto &reqs = m_requests[inport];
+            for (int i = 0; i < (int)reqs.size(); i++) {
+                if (reqs[i].outport != outport)
+                    continue;
 
-            if (m_switch_arbiter != ROUND_ROBIN_) {
-                // age-based: keep the inport with the oldest flit, either
-                // by local (router) age or by end-to-end (global) age.
-                int invc = m_vc_winners[inport];
-                Tick enqueue_time = (m_switch_arbiter == ROUTER_AGE_) ?
-                    m_router->getInputUnit(inport)->get_enqueue_time(invc) :
-                    m_router->getInputUnit(inport)
-                        ->peekTopFlit(invc)->get_enqueue_time();
-                if (winner == -1 || enqueue_time < winner_enqueue_time) {
+                if (m_switch_arbiter != ROUND_ROBIN_) {
+                    // age-based: keep the inport with the oldest flit, either
+                    // by local (router) age or by end-to-end (global) age.
+                    int invc = reqs[i].invc;
+                    Tick enqueue_time = (m_switch_arbiter == ROUTER_AGE_) ?
+                        m_router->getInputUnit(inport)->get_enqueue_time(invc) :
+                        m_router->getInputUnit(inport)
+                            ->peekTopFlit(invc)->get_enqueue_time();
+                    if (winner == -1 || enqueue_time < winner_enqueue_time) {
+                        winner = inport;
+                        winner_idx = i;
+                        winner_enqueue_time = enqueue_time;
+                    }
+                } else {
+                    // round-robin: first requesting inport from the pointer
                     winner = inport;
-                    winner_enqueue_time = enqueue_time;
+                    winner_idx = i;
+                    break; // got a input winner for this outport
                 }
-            } else {
-                // round-robin: first requesting inport from the pointer wins
-                winner = inport;
-                break; // got a input winner for this outport
             }
+            if (winner != -1 && m_switch_arbiter == ROUND_ROBIN_)
+                break;
         }
 
         if (winner == -1)
             continue;
 
         int inport = winner;
-        auto output_unit = m_router->getOutputUnit(outport);
-        auto input_unit = m_router->getInputUnit(inport);
+        int invc = m_requests[inport][winner_idx].invc;
+        int leg = m_requests[inport][winner_idx].leg;
 
-        // grant this outport to this inport
-        int invc = m_vc_winners[inport];
-
-        int outvc = input_unit->get_outvc(invc);
-        if (outvc == -1) {
-            // VC Allocation - select any free VC from outport
-            outvc = vc_allocate(outport, inport, invc);
-        }
-
-        // remove flit from Input VC
-        flit *t_flit = input_unit->getTopFlit(invc);
-
-        DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
-                             "granted outvc %d at outport %d "
-                             "to invc %d at inport %d to flit %s at "
-                             "cycle: %lld\n",
-                m_router->get_id(), outvc,
-                m_router->getPortDirectionName(
-                    output_unit->get_direction()),
-                invc,
-                m_router->getPortDirectionName(
-                    input_unit->get_direction()),
-                    *t_flit,
-                m_router->curCycle());
-
-
-        // Update outport field in the flit since this is
-        // used by CrossbarSwitch code to send it out of
-        // correct outport.
-        // Note: post route compute in InputUnit,
-        // outport is updated in VC, but not in flit
-        t_flit->set_outport(outport);
-
-        // set outvc (i.e., invc for next hop) in flit
-        // (This was updated in VC by vc_allocate, but not in flit)
-        t_flit->set_vc(outvc);
-
-        // decrement credit in outvc
-        output_unit->decrement_credit(outvc);
-
-        // flit ready for Switch Traversal
-        t_flit->advance_stage(ST_, curTick());
-        m_router->grant_switch(inport, t_flit);
-        m_output_arbiter_activity++;
-
-        if ((t_flit->get_type() == TAIL_) ||
-            t_flit->get_type() == HEAD_TAIL_) {
-
-            // This Input VC should now be empty
-            assert(!(input_unit->isReady(invc, curTick())));
-
-            // Free this VC
-            input_unit->set_vc_idle(invc, curTick());
-
-            // Send a credit back
-            // along with the information that this VC is now idle
-            input_unit->increment_credit(invc, true, curTick());
-        } else {
-            // Send a credit back
-            // but do not indicate that the VC is idle
-            input_unit->increment_credit(invc, false, curTick());
-        }
+        grantLeg(inport, outport, invc, leg);
 
         // remove this request
-        m_port_requests[inport] = -1;
+        m_requests[inport].erase(m_requests[inport].begin() + winner_idx);
 
         // Update Round Robin pointer
         m_round_robin_inport[outport] = inport + 1;
@@ -465,7 +618,8 @@ SwitchAllocator::get_vnet(int invc)
 void
 SwitchAllocator::clear_request_vector()
 {
-    std::fill(m_port_requests.begin(), m_port_requests.end(), -1);
+    for (auto &r : m_requests)
+        r.clear();
 }
 
 void

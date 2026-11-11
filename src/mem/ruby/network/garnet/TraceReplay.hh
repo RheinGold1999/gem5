@@ -72,6 +72,17 @@ class TraceReplay
   public:
     enum HookAction { HOOK_NORMAL, HOOK_REWRITE, HOOK_EJECT };
 
+    // One fan-out copy realized in-network (trace_mcast_replication != off).
+    // The FIRST copy rides `HookResult::outport/next/net_dest` (the primary
+    // continuation); the rest are listed in `HookResult::copies` and the
+    // router replicates the stream to each of them.
+    struct CopyInfo
+    {
+        int cont = -1;       // global tid of the copy's record
+        int next = -1;       // its destination router (one hop from here)
+        NetDest net_dest;    // routing-table destination for that hop
+    };
+
     struct HookResult
     {
         HookAction action = HOOK_NORMAL;
@@ -85,11 +96,21 @@ class TraceReplay
         // 'next', or the local dir for EJECT); travels with every rewrite
         // exactly like dest_router.
         NetDest net_dest;
+        // In-router replication (mode != off): extra fan-out copies.  Empty
+        // means "no replication" -- either not a branch, or mode == off
+        // (legs are then re-injected by the owning tester, as before).
+        std::vector<CopyInfo> copies;
     };
 
     TraceReplay();
 
     void setScheduler(TraceScheduler *sched) { m_scheduler = sched; }
+
+    // In-router multicast replication mode (GarnetNetwork param
+    // trace_mcast_replication): 0 = off (tester re-injects the legs),
+    // 1 = serial, 2 = parallel (in-router replication, see CopyInfo).
+    void setMcastMode(int mode) { m_mcast_mode = mode; }
+    int mcastMode() const { return m_mcast_mode; }
 
     bool enabled() const { return m_enabled; }
 
@@ -144,6 +165,7 @@ class TraceReplay
     statistics::Scalar m_tapDelivered;
     statistics::Scalar m_tapDeliveredBytes;
     statistics::Scalar m_branchLegs;
+    statistics::Scalar m_mcastCopies;
 
   private:
     struct TraceRec
@@ -184,6 +206,13 @@ class TraceReplay
         // exist in an XY plan) split the packet (EJECT + re-inject leg);
         // -1 = none eligible.
         int straight_cont = -1;
+        // in-router replication is only ever same-axis (all continuations on
+        // one axis): a fan-out that spans both dimensions would make one
+        // packet wait on row AND col resources at the same time, which the
+        // dimension-order (row->col) deadlock argument does not cover -- the
+        // s4 windows deadlock that way.  Mixed-axis forks keep the
+        // tester-leg fallback.
+        bool replicate = false;
         std::vector<TraceCont> conts;  // empty = terminal (normal eject)
         bool tap = false;              // arriving router is a msg dst
         int hold_id = -1;              // release group (single or merge)
@@ -237,6 +266,7 @@ class TraceReplay
     std::vector<NetDest> m_local_dest;     // per-router local dir destination
 
     TraceScheduler *m_scheduler = nullptr;
+    int m_mcast_mode = 0;   // 0 = off, 1 = serial, 2 = parallel
 };
 
 } // namespace garnet

@@ -164,7 +164,12 @@ def main():
                     # cut-through: the continuation transmits from here;
                     # an EJECTed continuation starts at its leg's ISSUE
                     start.setdefault(ck, e["tick"])
-                if "act=REWRITE" in e["detail"] or "act=BRANCH" in e["detail"]:
+                if ("act=REWRITE" in e["detail"]
+                        or "act=BRANCH" in e["detail"]
+                        or "act=COPY" in e["detail"]):
+                    # act=COPY: an in-router multicast replica realizes the
+                    # copy's record (trace_mcast_replication=serial|parallel);
+                    # with replication off those legs come in as LEG_DISPATCH
                     realized[ck] += 1
         elif e["event"] == "LEG_DISPATCH":
             realized[k] += 1

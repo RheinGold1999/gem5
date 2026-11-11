@@ -90,8 +90,25 @@ class SwitchAllocator : public Consumer
     Router *m_router;
     std::vector<int> m_round_robin_invc;
     std::vector<int> m_round_robin_inport;
-    std::vector<int> m_port_requests;
-    std::vector<int> m_vc_winners;
+
+    // SA request of one input port this cycle: an output port + the input VC
+    // + which leg of that VC's fan-out to send (leg < copies.size() = an
+    // in-router multicast copy, leg == copies.size() = the primary stream).
+    // Non-replicating traffic always produces exactly one request per input
+    // port, i.e. the pre-existing behaviour.
+    struct PortRequest
+    {
+        int outport = -1;
+        int invc = -1;
+        int leg = 0;
+    };
+    std::vector<std::vector<PortRequest>> m_requests;
+
+    // leg helpers (leg index semantics as in PortRequest)
+    int legOutport(int inport, int invc, int leg);
+    int legOutvc(int inport, int invc, int leg);
+    // perform one switch grant for (inport, invc, leg) toward outport
+    void grantLeg(int inport, int outport, int invc, int leg);
 };
 
 } // namespace garnet

@@ -75,6 +75,39 @@ flit::flit(int packet_id, int id, int  vc, int vnet, RouteInfo route, int size,
 }
 
 flit *
+flit::clone()
+{
+    flit *f = new flit();
+    f->m_size = m_size;
+    f->m_msg_ptr = m_msg_ptr;          // ref-counted, shared
+    f->m_enqueue_time = m_enqueue_time;
+    f->m_dequeue_time = m_dequeue_time;
+    f->m_time = m_time;
+    f->m_enter_cycle = m_enter_cycle;
+    f->m_packet_id = m_packet_id;
+    f->m_id = m_id;
+    f->m_vnet = m_vnet;
+    f->m_vc = m_vc;
+    f->m_route = m_route;
+    f->m_type = m_type;                // head/body/tail preserved
+    f->m_outport = m_outport;
+    f->src_delay = src_delay;
+    f->m_width = m_width;
+    f->msgSize = msgSize;
+    f->m_stage = m_stage;
+    return f;
+}
+
+flit *
+flit::clone(const MsgPtr &msg)
+{
+    flit *f = clone();
+    if (msg)
+        f->m_msg_ptr = msg;
+    return f;
+}
+
+flit *
 flit::serialize(int ser_id, int parts, uint32_t bWidth)
 {
     assert(m_width > bWidth);

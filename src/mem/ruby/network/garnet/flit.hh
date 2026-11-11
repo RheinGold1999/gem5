@@ -114,6 +114,18 @@ class flit
     bool functionalRead(Packet *pkt, WriteMask &mask);
     bool functionalWrite(Packet *pkt);
 
+    // Deep copy of the flit object (the MsgPtr is shared, it is ref-counted).
+    // Used by the trace-replay in-router multicast replication: every leg of
+    // a fan-out needs its own flit object (its own outport / outvc / route),
+    // and the output units hold raw pointers, so a shared object would be
+    // double-freed.
+    flit *clone();
+    // clone with an independent Message object (each multicast replica needs
+    // its own message bookkeeping: Message::m_LastEnqueueTime is per message,
+    // so sharing one across replicas with different path lengths trips the
+    // MessageBuffer 'dequeued early' assert)
+    flit *clone(const MsgPtr &msg);
+
     virtual flit* serialize(int ser_id, int parts, uint32_t bWidth);
     virtual flit* deserialize(int des_id, int num_flits, uint32_t bWidth);
 

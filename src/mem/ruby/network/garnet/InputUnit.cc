@@ -127,7 +127,24 @@ InputUnit::wakeup()
                     route.trace_id = hr.cont;
                     route.net_dest = hr.net_dest;
                     t_flit->set_route(route);
-                    m_trace_vc[vc] = {hr.cont, hr.cls, hr.next, 1};
+                    resetTraceVc(vc, hr.cont, hr.cls, hr.next, 1);
+                    // In-router multicast replication: the extra fan-out
+                    // copies this stream must also be sent to.  They are
+                    // emitted *before* the primary (which pops the flit), so
+                    // the primary identity above stays the VC's departure
+                    // identity -- with the copies list empty this VC behaves
+                    // exactly as before.
+                    auto &tvc = m_trace_vc[vc];
+                    tvc.copies.clear();
+                    tvc.copy_pos = 0;
+                    for (const auto &c : hr.copies) {
+                        TraceVc::Copy cp;
+                        cp.rec = c.cont;
+                        cp.outport = m_router->traceOutportForNext(c.next);
+                        cp.dest = c.next;
+                        cp.net_dest = c.net_dest;
+                        tvc.copies.push_back(cp);
+                    }
                     grant_outport(vc, hr.outport);
                 } else if (hr.action == TraceReplay::HOOK_EJECT) {
                     // hold point: eject the stream into the local dir (the
@@ -140,7 +157,7 @@ InputUnit::wakeup()
                     route.dest_router = m_router->get_id();
                     route.net_dest = hr.net_dest;
                     t_flit->set_route(route);
-                    m_trace_vc[vc] = {tid, -1, m_router->get_id(), 1};
+                    resetTraceVc(vc, tid, -1, m_router->get_id(), 1);
                     int outport = m_router->route_compute(
                         t_flit->get_route(), m_id, m_direction);
                     grant_outport(vc, outport);
@@ -148,9 +165,8 @@ InputUnit::wakeup()
                     // terminal (eject here): unconstrained class -- or
                     // source pass-through: pinned to class 0 (F10) so the
                     // first hop never grabs the class-1 VC
-                    m_trace_vc[vc] = {tid, hr.cls,
-                                      (int)t_flit->get_route().dest_router,
-                                      1};
+                    resetTraceVc(vc, tid, hr.cls,
+                                 (int)t_flit->get_route().dest_router, 1);
                     // Route computation for this vc
                     int outport = m_router->route_compute(
                         t_flit->get_route(), m_id, m_direction);
@@ -161,7 +177,7 @@ InputUnit::wakeup()
                     grant_outport(vc, outport);
                 }
             } else {
-                m_trace_vc[vc] = {-1, -1, -1, 0};
+                resetTraceVc(vc, -1, -1, -1, 0);
                 // Route computation for this vc
                 int outport = m_router->route_compute(t_flit->get_route(),
                     m_id, m_direction);
@@ -183,6 +199,12 @@ InputUnit::wakeup()
                 route.dest_router = m_trace_vc[vc].dest;
                 t_flit->set_route(route);
                 m_trace_vc[vc].flits++;
+                // NOTE: the fan-out copy cursor (copy_pos) is NOT reset here
+                // -- a multi-flit replicating stream may already have several
+                // flits buffered while the head is still being replicated.
+                // It is reset when the primary stream of a flit is granted
+                // (SwitchAllocator::grantLeg), i.e. exactly when the head
+                // changes.
             }
         }
 

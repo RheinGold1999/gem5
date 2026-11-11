@@ -31,6 +31,8 @@
 
 #include "mem/ruby/network/garnet/CrossbarSwitch.hh"
 
+#include "mem/ruby/network/garnet/GarnetNetwork.hh"
+
 #include "debug/RubyNetwork.hh"
 #include "mem/ruby/network/garnet/OutputUnit.hh"
 #include "mem/ruby/network/garnet/Router.hh"
@@ -69,13 +71,24 @@ CrossbarSwitch::wakeup()
             "at time: %lld\n",
             m_router->get_id(), m_router->curCycle());
 
-    for (auto& switch_buffer : switchBuffers) {
-        if (!switch_buffer.isReady(curTick())) {
-            continue;
-        }
+    // Copies drained per input port per cycle: 1 normally.  With in-router
+    // multicast replication in "parallel" mode the SA grants every leg of a
+    // fan-out in the same cycle, so the crossbar has to forward all of them
+    // in that same cycle (each copy carries its own outport) -- otherwise
+    // the legs would be staggered by one cycle each, i.e. "serial".
+    const int max_copies = m_router->get_net_ptr()->maxCopiesPerInport();
 
-        flit *t_flit = switch_buffer.peekTopFlit();
-        if (t_flit->is_stage(ST_, curTick())) {
+    for (auto& switch_buffer : switchBuffers) {
+        for (int n = 0; n < max_copies; n++) {
+            if (!switch_buffer.isReady(curTick())) {
+                break;
+            }
+
+            flit *t_flit = switch_buffer.peekTopFlit();
+            if (!t_flit->is_stage(ST_, curTick())) {
+                break;
+            }
+
             int outport = t_flit->get_outport();
 
             // flit performs LT_ in the next cycle

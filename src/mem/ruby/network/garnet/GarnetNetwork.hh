@@ -194,9 +194,21 @@ class GarnetNetwork : public Network
     // reference: a scheduler<->network param cycle breaks instantiate).
     TraceReplay *traceReplay() const { return m_trace_replay.get(); }
 
+    // In-router multicast replication mode (trace replay only):
+    // 0 = off (fan-out legs are re-injected by the owning tester),
+    // 1 = serial (one leg granted per cycle), 2 = parallel (all legs of a
+    // fan-out granted in the same cycle).  Consumed by TraceReplay (leg
+    // emission), the SwitchAllocator (grant fan-out) and the CrossbarSwitch
+    // (copies drained per cycle); 0 keeps every path byte-identical to the
+    // pre-existing implementation.
+    int traceMcastMode() const { return m_trace_mcast_mode; }
+    // Max copies the crossbar may drain from one input port per cycle.
+    int maxCopiesPerInport() const { return (m_trace_mcast_mode == 2) ? 4 : 1; }
+
   protected:
     std::unique_ptr<TraceReplay> m_trace_replay;
     std::string m_trace_plan_file;
+    int m_trace_mcast_mode = 0;
 
     // Configuration
     int m_num_rows;
