@@ -2,6 +2,7 @@ trace-replay plan report: s4-layer-a
   records=10196 messages=1652 flit_bytes=128 routers=24
   plan kinds: T(send)=1510 R(root)=1580 F(relay)=7106
   dateline: max class=1  CDG nodes=112 edges=134 cycles=0 OK
+  XY ordering: ENFORCED -- 1636 row->col turn(s), 4 two-phase allreduce handoff(s), 0 violation(s)
   class histogram: cls0=8625 cls1=1571
   branch fanout per arrival: {1: 7222, 2: 149, 3: 102}
   merge group sizes (ups + absorbed legs): {2: 272, 3: 224}

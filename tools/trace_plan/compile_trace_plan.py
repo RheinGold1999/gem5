@@ -305,6 +305,93 @@ def hop_is_reverse(a, b):
     return da[axis_a] * db[axis_b] < 0
 
 
+def xy_order_violations(recs):
+    """Check the global ROW-then-COL (XY) ordering of every in-network run.
+
+    An in-network run is a chain of same-msg pipeline edges (r.ups).  Per
+    edge the only allowed transitions are (a) straight (same delta) and
+    (b) a single ROW->COL turn.  COL->ROW turns and same-axis reversals
+    (U-turns) are violations: they let the channel dependency cycle close
+    (the classic four-corner rotation deadlock), so vcs_per_vnet == 1
+    would deadlock and TraceReplay::turn_allowed's in-network rewrite rule
+    would be unsound.
+
+    Delta convention matches dir_of(): delta = (row_delta, col_delta).
+    dc != 0 => ROW segment (E/W); dr != 0 => COL segment (N/S).
+
+    Returns (violations, n_row_to_col_turns, n_legal_handoffs) where
+    violations is a list of (rec rid, upstream rid, kind, detail).
+    """
+    viol = []
+    turns = 0
+    handoffs = 0
+
+    # Same-msg edges that were demoted out of the pipeline set by
+    # classify() (hop reversal at the record's router).  These are legal
+    # ONLY for the two-phase allreduce handoff (reduce up to the root, then
+    # the fwd broadcast back down) -- there the reversal is between two
+    # DISTINCT tester-injected streams, not an in-network run.  Any other
+    # reversal is a genuine in-message U-turn and must fail.
+    for r in recs:
+        for ai in r.turns_ext:
+            u = recs[ai]
+            ok = (r.pkind == "R" and r.role == "fwd"
+                  and r.mkind == "allreduce")
+            if ok:
+                handoffs += 1
+            else:
+                viol.append((r.rid, u.rid,
+                             "U-turn not a two-phase allreduce handoff",
+                             "%s->%s then %s->%s (kind=%s role=%s)"
+                             % (u.router_name, u.next_name,
+                                r.router_name, r.next_name,
+                                r.mkind, r.role)))
+    for r in recs:
+        if not r.ups:
+            continue
+        dr_c, dc_c = dir_of(r)
+        if (dr_c != 0 and dc_c != 0) or (dr_c == 0 and dc_c == 0):
+            viol.append((r.rid, "-", "diagonal-or-zero-hop",
+                         "hop %s->%s" % (r.router_name, r.next_name)))
+            continue
+        for ai in r.ups:
+            u = recs[ai]
+            dr_u, dc_u = dir_of(u)
+            if (dr_u != 0 and dc_u != 0) or (dr_u == 0 and dc_u == 0):
+                viol.append((r.rid, u.rid, "diagonal-or-zero-hop",
+                             "upstream hop %s->%s"
+                             % (u.router_name, u.next_name)))
+                continue
+            if dr_u == dr_c and dc_u == dc_c:
+                continue                                    # straight
+            if dr_u == 0 and dc_u != 0 and dr_c != 0 and dc_c == 0:
+                turns += 1                                  # legal row->col
+                continue
+            if dr_u != 0 and dc_u == 0 and dr_c == 0 and dc_c != 0:
+                viol.append((r.rid, u.rid, "COL->ROW turn",
+                             "%s->%s then %s->%s"
+                             % (u.router_name, u.next_name,
+                                r.router_name, r.next_name)))
+                continue
+            if dr_u != 0 and dr_c != 0:
+                viol.append((r.rid, u.rid, "U-turn (col axis reversal)",
+                             "%s->%s then %s->%s"
+                             % (u.router_name, u.next_name,
+                                r.router_name, r.next_name)))
+                continue
+            if dc_u != 0 and dc_c != 0:
+                viol.append((r.rid, u.rid, "U-turn (row axis reversal)",
+                             "%s->%s then %s->%s"
+                             % (u.router_name, u.next_name,
+                                r.router_name, r.next_name)))
+                continue
+            viol.append((r.rid, u.rid, "unclassified turn",
+                         "%s->%s then %s->%s"
+                         % (u.router_name, u.next_name,
+                            r.router_name, r.next_name)))
+    return viol, turns, handoffs
+
+
 def assign_classes(recs):
     """cls = dateline VC class.  root: 0.  relay: max over ALL group members
     (listed upstreams + absorbed legs -- any of them may be the last-arriving
@@ -540,10 +627,22 @@ def main():
     ap.add_argument("--out", default=None,
                     help="output dir (default: <window>/_plan)")
     ap.add_argument("--flit-bytes", type=int, default=FLIT_BYTES_DEFAULT)
+    ap.add_argument("--require-xy", choices=["auto", "on", "off"],
+                    default="auto",
+                    help="enforce the global ROW-then-COL (XY) ordering of "
+                         "every in-network run; any COL->ROW turn or U-turn "
+                         "fails the compilation.  'auto' (default) enables "
+                         "it for windows whose directory name ends with "
+                         "'-xy', reports (but does not fail) otherwise")
     args = ap.parse_args()
     window = args.window
     out = args.out or os.path.join(window, "_plan")
     os.makedirs(out, exist_ok=True)
+    window_name = os.path.basename(os.path.normpath(window))
+    require_xy = (args.require_xy == "on" or
+                  (args.require_xy == "auto" and
+                   any(p.endswith("-xy")
+                       for p in os.path.normpath(window).split(os.sep))))
 
     recs = load_records(window)
     by_id = {r.rid: r for r in recs}
@@ -559,6 +658,23 @@ def main():
     n_abs = detect_absorbed(recs, msgs)
     check_absorption(recs)
     check_seq(recs, window)
+    # [A3] global XY ordering: COL->ROW turns / U-turns break the one-way
+    # row->col channel dependency used by the in-network rewrite rule
+    # (TraceReplay::turn_allowed).  Required for the -xy windows; for the
+    # legacy windows the same check only reports (they are col-first by
+    # design and must keep compiling).
+    xy_viol, xy_turns, xy_handoffs = xy_order_violations(recs)
+    if xy_viol:
+        msg = ("%d XY-ordering violation(s): " % len(xy_viol))
+        msg += "; ".join("%s: %s (%s)" % (v[2], v[0], v[3])
+                         for v in xy_viol[:3])
+        if len(xy_viol) > 3:
+            msg += "; ..."
+        if require_xy:
+            fatal("global ROW-then-COL ordering broken -- " + msg +
+                  "  (in-network row->col rewriting would deadlock; fix the "
+                  "trace's tree generation or compile with --require-xy=off)")
+        print("WARN: (report-only) " + msg)
     max_cls = assign_classes(recs)
     if max_cls > 1:
         fatal("max dateline class %d > 1: paths with >=2 bends exist; "
@@ -592,6 +708,12 @@ def main():
         sum(1 for r in recs if r.pkind == "F")))
     rep.append("  dateline: max class=%d  CDG nodes=%d edges=%d cycles=0 OK" %
                (max_cls, n_nodes, n_edges))
+    rep.append("  XY ordering: %s -- %d row->col turn(s), %d two-phase "
+               "allreduce handoff(s), %d violation(s)" %
+               (("ENFORCED" if require_xy else
+                 ("violations ignored (--require-xy=off)" if xy_viol
+                  else "clean (report-only)")),
+                xy_turns, xy_handoffs, len(xy_viol)))
     rep.append("  class histogram: cls0=%d cls1=%d" % (
         sum(1 for r in recs if r.cls == 0),
         sum(1 for r in recs if r.cls == 1)))

@@ -29,7 +29,7 @@
 
 ## 0. 变更控制
 
-**冻结决策(F = Frozen,不得擅改):** 见 §4 的 F1–F13、F15、F16。
+**冻结决策(F = Frozen,不得擅改):** 见 §4 的 F1–F13、F15、F16、F17。
 **已否决的备选(不得擅自复活):** 见 §0.1。
 **已批准的修正案:** §7 的 A1、A2(用户 2025-11-06 确认)与 **A3(after-only 回放
 语义,本分支章程)**;与讨论稿的差异以修正案为准。A3 修正 F3/F4 的规范地位
@@ -244,8 +244,22 @@ compile_trace_plan.py ──► <window>/_plan/plan.txt (只读,运行时加载)
   有多个头(源级分叉);等待门逐边逐记录生效,禁止任何 per-message 或
   在途组级别的额外门。
 - **F16 边分类规则(冻结)**:流水边 ⇔ `ref.msg == rec.msg &&
-  ref.next == rec.router`;其余(含同步边)一律 ARRIVAL_DONE 解除。
-  编译器必须静态检查:F rec 的 ups 全为流水边;send 无流水边;违反即 fatal。
+  ref.next == rec.router` **且两 hop 不反向**;其余(含同步边与两阶段
+  allreduce 衔接边)一律 ARRIVAL_DONE 解除。编译器必须静态检查:
+  F rec 的 ups 全为流水边;send 无流水边;违反即 fatal。
+
+- **F17 全局 XY 维序检查(冻结,`--require-xy`)**:编译器对每条网内 run
+  (同 msg 流水边链)逐边校验:只允**直行**与**单次 row→col 转弯**;
+  **col→row 转弯**与**同轴反向(U 型)**一律 fatal(plan 编译失败)。
+  唯一豁免:两阶段 allreduce 的 root 衔接边(hop 反向,但两端是**不同
+  tester 流**:child pkind=R 且 role=fwd 且 mkind=allreduce)。
+  理由:引擎的网内改写规则(`TraceReplay::turn_allowed`)以“信道依赖
+  只从 row 信道单向流向 col 信道”为死锁论证;一旦出现 col→row 或
+  U 型,四角旋转环可以闭合,vcs_per_vnet == 1 会死锁。
+  默认 `--require-xy=auto`:窗口路径中任一段目录名以 `-xy` 结尾即强制
+  启用(如 `noc-trace-4x6-xy/`);旧 col-first 窗口只报告不失败
+  (`--require-xy=off` 显式关闭 / `on` 强制)。报告字段:
+  `XY ordering: ENFORCED -- <row->col 转弯数>, <合法衔接边数>, <违规数>`.
 - **F12 死锁防线**:单类 CDG 有环(已验证),因此 dateline 类机制是**必需品**;
   换任何新 trace 必须重跑编译器的 class-CDG 检查(强制 fatal 门),不得绕过。
 - **F13 既有约束**:AGENTS.md 全部冻结设计继续适用(vnet 排序、`data_msg_size ≤
@@ -467,6 +481,9 @@ F1/F6 豁许的 cut-through,不检查);(D)**after 因果完备性([A3] 新口径
 6. **[A3] 语义切换验收(本分支新增)**:
    - 编译器新增静态检查(F16):F rec 的 ups 全为流水边、send 无流水边,
      四窗口全过;
+   - **F17 XY 维序检查(-xy 窗口强制,FATAL 门)**:四窗口 `0 violation`,
+     报告列出 row->col 转弯数与合法 allreduce 衔接边数;负向用例
+     (col->row / 列轴 U 型 / 行轴 U 型各一)必须全部 fatal 中止编译;
    - 规范模式(默认)冒烟 + 四窗口 repeat=1/2:全部 rec ARRIVAL_DONE、
      WINDOW_DONE 自终止、断言零触发、链路对账仍逐条零差异
      (时序变、流量不变——**这是硬验收**:废止规则 a/b 不得改变链路负载);
@@ -491,8 +508,10 @@ F1/F6 豁许的 cut-through,不检查);(D)**after 因果完备性([A3] 新口径
 ## 10. 命令参考
 
 ```bash
-# 编译 plan(换 trace 必跑;CDG/对账失败即 fatal)
-python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6/s1-layer-a
+# 编译 plan(换 trace 必跑;CDG/对账/XY 维序失败即 fatal)
+python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1-layer-a
+#   --require-xy=auto 默认:路径中任一段目录名以 -xy 结尾即强制 XY 检查;
+#   旧 col-first 窗口(noc-trace-4x6/)只报告不失败, --require-xy=off 可显式关闭
 
 # 构建
 scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>
