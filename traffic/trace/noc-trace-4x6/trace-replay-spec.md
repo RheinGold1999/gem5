@@ -256,9 +256,10 @@ compile_trace_plan.py ──► <window>/_plan/plan.txt (只读,运行时加载)
   理由:引擎的网内改写规则(`TraceReplay::turn_allowed`)以“信道依赖
   只从 row 信道单向流向 col 信道”为死锁论证;一旦出现 col→row 或
   U 型,四角旋转环可以闭合,vcs_per_vnet == 1 会死锁。
-  默认 `--require-xy=auto`:窗口路径中任一段目录名以 `-xy` 结尾即强制
-  启用(如 `noc-trace-4x6-xy/`);旧 col-first 窗口只报告不失败
-  (`--require-xy=off` 显式关闭 / `on` 强制)。报告字段:
+  **默认 `--require-xy=on`:此后任何新 trace 都必须满足先 row 后 col,
+  违规即 plan 编译失败。** `auto` = 仅当窗口路径某段以 `-xy` 结尾时强制;
+  `off` = 只报告不失败,仅用于重编历史 col-first 窗口
+  (`noc-trace-4x6/`,306 处违规,保留为历史基线)。报告字段:
   `XY ordering: ENFORCED -- <row->col 转弯数>, <合法衔接边数>, <违规数>`.
 - **F12 死锁防线**:单类 CDG 有环(已验证),因此 dateline 类机制是**必需品**;
   换任何新 trace 必须重跑编译器的 class-CDG 检查(强制 fatal 门),不得绕过。
@@ -481,7 +482,7 @@ F1/F6 豁许的 cut-through,不检查);(D)**after 因果完备性([A3] 新口径
 6. **[A3] 语义切换验收(本分支新增)**:
    - 编译器新增静态检查(F16):F rec 的 ups 全为流水边、send 无流水边,
      四窗口全过;
-   - **F17 XY 维序检查(-xy 窗口强制,FATAL 门)**:四窗口 `0 violation`,
+   - **F17 XY 维序检查(默认强制,FATAL 门)**:四窗口 `0 violation`,
      报告列出 row->col 转弯数与合法 allreduce 衔接边数;负向用例
      (col->row / 列轴 U 型 / 行轴 U 型各一)必须全部 fatal 中止编译;
    - 规范模式(默认)冒烟 + 四窗口 repeat=1/2:全部 rec ARRIVAL_DONE、
@@ -510,8 +511,9 @@ F1/F6 豁许的 cut-through,不检查);(D)**after 因果完备性([A3] 新口径
 ```bash
 # 编译 plan(换 trace 必跑;CDG/对账/XY 维序失败即 fatal)
 python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1-layer-a
-#   --require-xy=auto 默认:路径中任一段目录名以 -xy 结尾即强制 XY 检查;
-#   旧 col-first 窗口(noc-trace-4x6/)只报告不失败, --require-xy=off 可显式关闭
+#   --require-xy 默认 on(F17):任何新 trace 必须满足先 row 后 col,
+#   col->row 转弯 / 同轴 U 型 即 fatal;
+#   仅重编历史 col-first 基线(noc-trace-4x6/)时加 --require-xy=off
 
 # 构建
 scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>

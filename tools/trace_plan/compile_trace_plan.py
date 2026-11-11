@@ -628,12 +628,16 @@ def main():
                     help="output dir (default: <window>/_plan)")
     ap.add_argument("--flit-bytes", type=int, default=FLIT_BYTES_DEFAULT)
     ap.add_argument("--require-xy", choices=["auto", "on", "off"],
-                    default="auto",
+                    default="on",
                     help="enforce the global ROW-then-COL (XY) ordering of "
                          "every in-network run; any COL->ROW turn or U-turn "
-                         "fails the compilation.  'auto' (default) enables "
-                         "it for windows whose directory name ends with "
-                         "'-xy', reports (but does not fail) otherwise")
+                         "fails the compilation.  DEFAULT 'on': every "
+                         "trace must satisfy row-then-col (the in-network "
+                         "row->col rewrite rule and its vcs_per_vnet==1 "
+                         "deadlock argument require it).  'auto' = enforce "
+                         "only when a window path component ends with "
+                         "'-xy'; 'off' = report only (legacy col-first "
+                         "windows: noc-trace-4x6/)")
     args = ap.parse_args()
     window = args.window
     out = args.out or os.path.join(window, "_plan")
@@ -673,7 +677,8 @@ def main():
         if require_xy:
             fatal("global ROW-then-COL ordering broken -- " + msg +
                   "  (in-network row->col rewriting would deadlock; fix the "
-                  "trace's tree generation or compile with --require-xy=off)")
+                  "trace's tree generation, or pass --require-xy=off only "
+                  "for a legacy col-first window)")
         print("WARN: (report-only) " + msg)
     max_cls = assign_classes(recs)
     if max_cls > 1:
