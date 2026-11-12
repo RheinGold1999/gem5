@@ -242,6 +242,12 @@ router 钩子不直接调 tester。
 
 ## 6. 统计与分析口径
 
+**默认配置(2025-11-07 起)**:`--vcs-per-vnet=2`、`--router-latency=2`
+(flit 在输入 VC 等 latency−1 拍再进 SA)、`--trace-mcast-replication=serial`。
+下文 §6 基准表与 §11 的数字凡未注明者均按各自运行时的 config.ini 为准;
+复现旧基线(vcs=1/latency=1/off)需显式传
+`--vcs-per-vnet=1 --router-latency=1 --trace-mcast-replication=off`。
+
 **ni_src 门状态(trace 模式语义)**:held rec 永不出 tester 门,因此——
 
 | 状态 | 含义 |
