@@ -292,17 +292,19 @@ XY turn mode — the current reference; legacy numbers are historical only):**
 | s4-layer-a | 6055 | 1418 | 698 | 353 | 6 926 000 |
 
 multicast / unicast EJECT = 0 (all their turns are rewritten in-network).
-In-router multicast replication exists as an opt-in
-(`--trace-mcast-replication=serial|parallel`, default `off`) and is limited to
-**same-axis fan-outs** (20/20/68/68 forks per window; mixed-axis forks keep the
-tester-leg path). Cross-dimension replication deadlocks for **multi-flit** fan-outs at
-`vcs_per_vnet=1` (measured on s4-layer-a/b) — with `--vcs-per-vnet=2` the XY
-class mode lifts that restriction (row legs = VC offset 0, col legs = offset 1,
-injection starts in class 0; classic dateline argument). Verified for all
-4 windows × 3 modes at vcs=1 AND vcs=2: per-link flits identical to
-`links.csv`, reconcile A–F PASS, `off` byte-identical to the previous build.
-Note in any vcs=2 trace numbers: `--trace-mcast-replication=parallel
---vcs-per-vnet=2`.
+In-router multicast replication is an opt-in
+(`--trace-mcast-replication={off,serial,parallel}`, default `off`); it
+requires `--vcs-per-vnet >= 2` AND even when enabled (row legs own the even
+VC offsets of a vnet, col legs the odd ones — the driver fatals otherwise).
+Class mapping is **parallel-only**: `serial` grants one leg per cycle so a
+packet never waits on both dimensions at once (no deadlock without classes,
+verified: serial + cross-axis multi-flit + vcs=2 completes); `parallel`
+grants all legs in the same cycle and therefore NEEDS the disjoint classes —
+cross-dimension multi-flit replication without them deadlocks (measured on
+s4-layer-a/b). Verified for all 4 windows × 3 modes at vcs=2 and 4:
+per-link flits identical to `links.csv`, reconcile A–F PASS, `off`
+byte-identical to the previous build. Cite vcs=2+ parallel numbers as
+`--trace-mcast-replication=parallel --vcs-per-vnet=2`.
 per-window compile gates: F17 `0 violation`, single-class CDG acyclic
 (76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
 
