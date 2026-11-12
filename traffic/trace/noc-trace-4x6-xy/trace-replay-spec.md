@@ -21,8 +21,8 @@
 以及本节专属的 **X1–X3**。
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
-**在评估、未批准:** router 内 temp buffer(multicast 复制 / reduce 暂存),
-见本文件 §11;不得据此实现。
+**在评估、未批准:** router 内 reduce 合并缓冲(§11.1-④),不得据此实现。
+(multicast 复制已实现,见 §11.2/§11.3 的 `--trace-mcast-replication`。)
 
 规格未覆盖处:取与 `AGENTS.md` 冻结设计一致的最小附加改动;仍不确定时**停下来问用户**。
 
@@ -226,8 +226,12 @@ router 钩子不直接调 tester。
 | 部件 | 内容 |
 |---|---|
 | `tools/trace_plan/compile_trace_plan.py` | plan 编译器 + 单类/类 CDG 检查 + 对账 + **F16 边分类** + **F17 XY 维序(`--require-xy`,默认 on)** |
-| `src/mem/ruby/network/garnet/TraceReplay.{hh,cc}` | plan 加载、释放组、钩子行为表(§5.1/5.2)、**`turn_allowed()`(X1)** |
-| `src/mem/ruby/network/garnet/InputUnit.cc` 等 | 头 flit 钩子接入(REWRITE/EJECT/terminal)、`RouteInfo::trace_id` 随流携带 |
+| `src/mem/ruby/network/garnet/TraceReplay.{hh,cc}` | plan 加载、释放组、钩子行为表(§5.1/5.2)、**`turn_allowed()`(X1)**、**`--trace-mcast-replication` 的腿表/COPY(§11.2/11.3)** |
+| `src/mem/ruby/network/garnet/InputUnit.cc` 等 | 头 flit 钩子接入(REWRITE/EJECT/terminal)、`TraceVc::copies[]`、`RouteInfo::trace_id` 随流携带 |
+| `src/mem/ruby/network/garnet/SwitchAllocator.{hh,cc}` | SA 请求列表化(§11.2)、`grantLeg()`、副本腿按 cls 分配(§11.3) |
+| `src/mem/ruby/network/garnet/OutputUnit.cc` | 类受限 `select_free_vc/has_free_vc`(偶/奇 stride,§11.3) |
+| `src/mem/ruby/network/garnet/CrossbarSwitch.cc` | 每 inport 每拍 pop 上限(§11.2) |
+| `src/mem/ruby/network/garnet/NetworkInterface.cc` | `calculateVC` 类0 注入约束(§11.3) |
 | `src/mem/ruby/network/garnet/Router.{hh,cc}` | `traceHook` / `traceOutportForNext`(四方向) |
 | `src/mem/ruby/protocol/AIGCIC_NOC-*.sm` | `RELAY_PUTX`:L1 转发 vnet0 + 本地完成;dir 静默 pop |
 | `src/mem/ruby/structures/TraceScheduler.*` | §5.4 协议 |
@@ -298,10 +302,11 @@ tap_delivered(+bytes) / branch_legs`。
    逐条零差异;ni_src 三态与运行周期自洽(idle+xfer+busy = 周期 ±1)。
 6. **全量**:四窗口 × `--trace-repeat` 扫描 + 报告(对照 §6 基准表)。
 
-**已达成(2025-11-07)**:四窗口编译 0 violation / EXACT;s1-a、s1-b、s4-a
-repeat=1 冒烟全部 WINDOW_DONE、断言零触发;`reconcile_event_log.py`
-对 s1-a 输出 **A–F 八项全 PASS**;multicast EJECT 由旧 segmented 模式
-200/165/455 降为 **0**。
+**已达成(2025-11-07)**:四窗口编译 0 violation / EXACT;四窗口冒烟全部
+WINDOW_DONE、断言零触发;`reconcile_event_log.py` **A–F 全 PASS**;
+multicast EJECT 由旧 segmented 模式 200/165/455 降为 **0**;
+三种复制模式 × 四窗口(off/serial/parallel)与 vcs=2/4 下 12+ 组运行
+全部通过对账(§11.2/§11.3)。
 
 ---
 
@@ -363,15 +368,13 @@ python3 tools/trace_plan/reconcile_event_log.py \
 
 ---
 
-## 11. [P] 候选机制评估:router 内 temp buffer(multicast 复制 / reduce 暂存)
+## 11. router 内复制与暂存(已实现:multicast 复制;未实现:reduce 合并缓冲)
 
-> 状态:**部分已实现(2025-11-07)**,见 §11.6:
-> - **multicast 网内复制**已实现为 `--trace-mcast-replication={off,serial,parallel}`,
->   但**受同轴约束**(跨维扇出仍走 eject + tester leg)——实测跨维复制会死锁;
-> - **reduce 暂存**(router 内合并缓冲)**仍为讨论稿,未实现**,不得据此写代码。
->
-> 本节 §11.0–§11.5 保留最初的评估记录(供追溯),§11.6 是最终落地形态与
-> 实测结论。
+> 状态:**multicast 网内复制已实现**(§11.2 serial/parallel;§11.3 类模式);
+> **reduce 暂存仍为讨论稿未实现**(§11.1-④),不得据此写代码。
+> §11.0/§11.1 是最初评估记录(供追溯);最终形态见 §11.2/§11.3。
+> **cls 生效档位修正(2025-11-07)**:类映射仅在 **parallel** 档启用;
+> off/serial 档所有 VC 等价(见 §11.2 的 serial 免疫性说明)。
 
 ### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
 
@@ -387,59 +390,28 @@ python3 tools/trace_plan/reconcile_event_log.py \
 结论:**消息内 eject 的唯一来源是 reduce 汇聚([A1] 近似)**。multicast/unicast
 已经零 eject,只剩“兄弟腿注入走本地口”这一非 eject 开销。
 
-### 11.1 用户提案(2025-11-07,五点)
+### 11.1 评估摘要(初评提案 → 落地时的修正)
 
-1. 每个 router 在 output unit 侧增加 temp flit buffer,存 multicast 兄弟腿
-   副本或 reduce 的暂存成员流;
-2. 用 mux 把 crossbar 出口与 temp buffer 接入 output unit;
-3. multicast 多腿时兄弟腿复制源 flit **同步**外发,temp buffer 与 input VC
-   缓冲同大小即可;一路 pending 则源端 input VC 也 pending;
-4. reduce 多流异步到达 → 缓冲收集齐 + 出路可发后,下发 reduce 后的 flit
-   (**只模拟链路行为,不做实际运算**);
-5. temp buffer 不满足发送条件时,mux 接通 crossbar 出口。
+用户提案五点:①output 侧 temp flit buffer;②mux(crossbar/temp → output unit);
+③multicast 腿同步外发(lockstep);④reduce 暂存收集齐再下发(不做运算);
+⑤temp 不可发时 mux 接通 crossbar。
 
-### 11.2 评估结论(逐条)
+评估修正(落地时偏离提案的地方,均有依据):
 
-| 提案 | 结论 | 必须补充/修正的点 |
-|---|---|---|
-| ① temp buffer 放 output 侧 | **可行,方向正确** | 必须解决 **credit 归属**:gem5 的 outvc 在 SA 阶段分配并扣 credit;若 temp 队列不记账,等于多出一级不受 credit 管理的缓冲,破坏基于 credit 的死锁证明。**推荐做法:temp buffer 不新建无主队列,而是预留若干输出 VC**(每 port 若干)专供 temp 路径,flit 进入 temp 时即扣减下游信用,mux 只做数据通路选择 |
-| ② mux(crossbar / temp → OutputUnit) | **可行** | 需明确 **LT 阶段与链路调度照旧**(否则 `per-link flits` 对账口径会漂);temp 侧 flit 也必须走 `OutputUnit` 的链路调度,不能直插链路 |
-| ③ multicast lockstep(同步复制、源 VC 随最慢腿 pending) | **死锁上安全,性能上有代价** | ①**死锁**:F17 保证「行轴到达 → 腿只能是 row 或 col;列轴到达 → 腿只能是 col」,hold-set 只可能是 `{row}`/`{col}`/`{row,col}`,永不出现 col→row 边;且 garnet 的 E/W、N/S 是物理互不相交的有向 link,同行反方向不共享资源 → 依赖图仍无环。需加**编译期断言**(每 fork 的腿或同向、或 row→col)+**运行时断言**(腿里出现 col→row 即 panic)。②**性能**:lockstep 的队头耦合会把不同维度的拥塞绑在一起(混轴腿:`row+col` 分叉 s1-a **69** 处、s4-a **81** 处),一路慢则另一路信用/链路空转;同轴双腿(如同一列上向北+向南)同样互相拖累 |
-| ④ reduce 暂存(收集齐 → 下发,不做运算) | **可行,收益最大** | ①**链路字节不变**(成员各自 hop + 延续 hop 都已在 links.csv,下发延续流即 `cont.bytes`);②成员 flit 进 merge buffer 时应**立即向上游归还 credit**(buffer 是输入 VC 的扩展);③**池容量**:按 lclock 重叠的并发峰值估算,最忙 router 需要 **18 432 B = 144 flits = 12 组并发**(r2c1;s4-a 同),次之 12 288 B(r2c4/r1c4)——远大于 `buffers_per_data_vc=4`,必须参数化(`--merge-buffer-flits`);④**CDG 扩图**:merge buffer 作为额外缓冲级,需把 `(成员链路) → merge buffer → 延续链路` 加入编译器的类 CDG 检查;⑤**新能力**:当前 router 不造包(只有 tester/NI 造),router 内下发延续流需合成 flit(packet id/vnet/route.trace_id/msg_ptr);**替代方案**:merge buffer 仅作“等待场所”,fire 后仍由 tester 注入(改动小、语义等价、不需要造包) |
-| ⑤ mux 在 temp 不可发时接 crossbar | **需改写规则** | 不能用“有货但发不出就永久让位”(会造成 temp 饥饿);应为**每周期 work-conserving 公平仲裁**(round-robin 或 per-port 独立),“暂不可发”仅指资源条件(credit/链路),**不得**包含“等同伴腿”这类协议条件,否则 lockstep 退化为取消 |
+- **①②被放弃**:未记账的 temp buffer 会成为 credit 体系外的一级缓冲,
+  破坏死锁证明;若给它记账则等价于"预留输出 VC"——不如直接做
+  **上游原地复制**(credit 全复用,见 §11.2),mux/仲裁/预留池全部不需要。
+- **③lockstep 的"同 port 双腿"担忧不成立**:同轴 ≠ 同 port(m00180 实例:
+  r2c0 的 North+South 双腿);同 port 双腿 ⇔ 同 msg 同链路重复流,
+  `-xy` trace 为 0(119/251 个分叉全部不同 port)。
+- **④reduce 暂存是唯一剩余的 eject 来源**(§11.0),仍是唯一未立项项:
+  关键参数为池容量(并发峰值实测 18 432 B ≈ 144 flits,r2c1)、
+  上游 credit 归还时机、CDG 扩图检查、"router 造包 vs tester 注入"
+  的取舍;**未批准前不得实现**。
+- **⑤mux 仲裁规则**:若未来引入 temp buffer,必须 work-conserving
+  公平仲裁,"暂不可发"仅指资源条件,不得含协议条件(否则 lockstep 退化为取消)。
 
-### 11.3 关键更正记录(避免按错误前提设计)
-
-初评曾判断「同向双腿(如 `col+col`)落在同一输出 port,lockstep 需
-`vcs_per_vnet ≥ 2`」——**该判断错误,已用数据推翻**:
-
-- 「同向」指**同一条轴**,不等于**同一个 port**。示例 **m00180**(A14,
-  multicast,354 B,源 r2c2):`t000862` 沿第 2 行西行到 r2c0 后,腿为
-  `t000901 r2c0→r1c0`(North 口)+ `t000902 r2c0→r3c0`(South 口)——
-  两腿同为 col 轴但**不同 port**,各有独立 outvc/credit,lockstep 可同时授予;
-- 同一 router 同一方向只通向唯一邻居,因此「同 port 双腿」等价于
-  「同 msg 同链路重复流」;`-xy` trace 的重复流为 **0**,实测分叉中
-  同 port 冲突组数 = **0**(s1-a 119 个分叉全部不同 port,s4-a 251 个全部不同 port)。
-- 因此 **P2 不需要提高 `vcs_per_vnet`**;只有旧 trace 的重复双流
-  (t001658/t001659 型)才会撞同一 port。
-
-### 11.4 建议的实施顺序(待批准)
-
-| 阶段 | 内容 | 收益 | 风险 |
-|---|---|---|---|
-| **P1** | reduce merge buffer(唯一剩余 eject 来源),先采用“buffer 只作等待场所、fire 后仍由 tester 注入” | 消除全部消息内 eject;省 2 次本地口穿越 + 1 次 dir pop + tester 唤醒 | 中:容量参数、上游 credit、CDG 扩图 |
-| **P2** | multicast lockstep temp buffer | 仅省兄弟腿的本地口往返(multicast 已零 eject) | 中:队头耦合、mux 公平仲裁、可选 router 造包 |
-| P3 | 真做加法(格式/精度)或网内 1→k 复制 | 结构保真度 | 很高:需改 trace 模型与对账口径 |
-
-### 11.5 待拍板的问题(实现前必须确认)
-
-1. **credit 归属**:temp buffer 用“预留输出 VC”(推荐)还是独立池自建 credit?
-2. **reduce 延续由谁发出**:tester 注入(推荐,改动小)还是 router 造包(更保真)?
-3. **merge 池容量**:按 144 flit/port 峰值上界预留,还是取更小值并接受吞吐上限?
-4. **mux 仲裁**:轮转 / 优先级 / per-port 独立?
-5. **P2 是否立项**:multicast 已零 eject,仅剩注入路径的延迟收益。
-
-### 11.6 落地记录(2025-11-07):multicast 网内复制已实现,受同轴约束
+### 11.2 复制落地(2025-11-07):上游原地复制,`--trace-mcast-replication`
 
 **实现形态(不是 temp buffer + mux,而是上游原地复制)**:
 
@@ -452,8 +424,8 @@ python3 tools/trace_plan/reconcile_event_log.py \
 | `CrossbarSwitch` | 每 inport 每拍 pop 上限 = `maxCopiesPerInport()` |
 | `flit` | `clone()` / `clone(MsgPtr)`——每副本必须有自己的 flit 对象**和自己的 Message 对象**(Message 的 last-enqueue time 是每消息字段,共享会触发 `MessageBuffer ... dequeued early` 断言) |
 
-**关键实测结论(推翻 §11.2 的“死锁上安全”判断)**:**跨维(row+col)且多 flit**
-的扇出在 router 内复制会死锁(`s4-layer-a`/`s4-layer-b`,serial 与 parallel 均触发
+**关键实测结论(推翻初评“死锁上安全”的判断)**:**跨维(row+col)且多 flit**
+的扇出在 **parallel** 档复制会死锁(`s4-layer-a`/`s4-layer-b`,
 `netifs03: possible network deadlock in vnet 0`,50000 cycle 阈值)。
 
 三项判决实验(临时放宽规则后逐一跑 s4-layer-a parallel):
@@ -464,19 +436,27 @@ python3 tools/trace_plan/reconcile_event_log.py \
 | B | 跨维复制,仅限**多 flit** 扇出包 | ❌ **死锁**(复现) |
 | C | 同轴复制(全尺寸) | ✅ 正常 |
 
-⇒ **死锁的充要条件是「跨维 ∧ 多 flit」**,不是单纯跨维。
+⇒ **死锁的充要条件是「跨维 ∧ 多 flit ∧ 同拍合取等待」**。
 
-**机制(50 140 000 tick 的现场 dump 佐证)**:多 flit 包跨维复制时,两条腿的 outvc
-全程保留,而**每个 flit 都需要两维的 credit 同时就绪**;于是包一边持有某一维的
-缓冲槽(已发出的副本在飞),一边等另一维的 credit —— 这种“两阶段保留”正是
-维序路由禁止的形态。现场(row 0)可见一串西行包各自占满下游 `inEast` VC
+**机制(50 140 000 tick 的现场 dump 佐证)**:parallel 档下两条腿的 outvc 全程
+保留,而**每个 flit 都需要两维的 credit 同时就绪**(全或无预检);于是包一边持有
+某一维的缓冲槽(已发出的副本在飞),一边等另一维的 credit —— 这种“两阶段保留”
+正是维序路由禁止的形态。现场(row 0)可见一串西行包各自占满下游 `inEast` VC
 (rec122/158/188/169,`nflit4` 全满、`outWest credit0`),而每个这样的包同时持有
 **已派发的 North 副本**(`copies[rec61->North pos1]`、`rec154->North`、
 `rec189->North`),即“持有列、等待行”;闭环的另一侧是“持有行、等待列”。
 单 flit 包不存在跨 flit 的等待,故安全。
 
-**最终规则(冻结)**:`replicate = 同轴扇出 ∨ 扇出包 = 1 flit`。多 flit 的跨维扇出
-继续 eject + tester leg。
+**serial 免疫性(2025-11-07 补充实验)**:serial 档的 SA 每拍只请求**一条腿**
+(`nextLeg()` 单值),跨维多 flit 包在任一拍只被**一个维度**反压——腿 A 的授予
+完成后腿 B 才开始等列 credit,两维等待被时间上串行化,合取条件不存在,
+**不开启类映射也不死锁**(实验:serial + 跨维多 flit + vcs=2 完成,5 896 000 tick)。
+因此类映射(偶/奇分维)是 **parallel 档专属**;serial 档所有 VC 等价,
+cls 仍为 -1(启用类映射只会把每类深度砍半而无收益)。
+
+**规则演进(冻结)**:初版规则 `replicate = 同轴`(跨维全走 tester leg);
+现行规则 `replicate = 同轴 ∨ 扇出包 = 1 flit`(单 flit 跨维安全);
+**多 flit 跨维在 parallel 档由 §11.3 的类模式解除,在 serial 档天然安全。**
 
 **数据(四窗口,repeat=1)**:
 
@@ -499,16 +479,16 @@ python3 tools/trace_plan/reconcile_event_log.py \
 - makespan(s1-a 2333k → 2327k/2331k,s4-a 6926k → 6996k/6938k)。
 
 **后续若要覆盖剩余的“多 flit 跨维”扇出**——路线 1(两维独立 VC)已于
-2025-11-07 落地,见 §11.7:
+2025-11-07 落地,见 §11.3:
 
-1. ~~让混轴扇出也走复制但给两维独立 VC~~ **已实现**(XY 类模式,§11.7);
+1. ~~让混轴扇出也走复制但给两维独立 VC~~ **已实现**(XY 类模式,§11.3);
 2. 每腿**整流拷贝缓冲**(复制点不再与另一维耦合)→ 新增缓冲级,必须把缓冲
    纳入 CDG 扩图检查,且容量 = 包长×腿数(最坏 1536 B/扇出)——未立项;
 3. 维持现状——已被路线 1 取代。
 
-### 11.7 落地记录(2025-11-07):XY 类模式——两维独立 VC 打开跨维多 flit 复制
+### 11.3 XY 类模式(2025-11-07):两维独立 VC 打开跨维多 flit 复制
 
-**动机**:§11.6 把跨维复制限制在单 flit(死锁条件 = 跨维 ∧ 多 flit)。本节
+**动机**:§11.2 的初版规则把跨维复制限制在单 flit(死锁条件 = 跨维 ∧ 多 flit)。本节
 用**两维独立 VC**解除该限制:行腿与列腿持有**互不相交的 VC 类**
 (行腿 = VC offset 0,列腿 = VC offset 1),依赖只在**同类内**等待,类间只有
 `row→col` 的**单向升级**边 —— 经典 dateline 论证:环必须类内闭合,而类内是
@@ -530,9 +510,10 @@ python3 tools/trace_plan/reconcile_event_log.py \
 | `SwitchAllocator::grantLeg` | 副本腿用自己的 cls 调 `select_free_vc(vnet, cls)`(`OutputUnit` 的类受限分配是 F10 遗产,直接复用) |
 | `NetworkInterface::calculateVC` | 恢复 `trace` 参数:trace 流注入必须从 **class 0(行段)** 起步——否则流可能生在 col 类随后又走行腿(类下降),是论证唯一不能容忍的形态;`vcs_per_vnet==1` 时自动旁路 |
 
-**生效条件与类→VC 映射**:`--trace-mcast-replication ∈ {serial, parallel}`
-**且** `--vcs-per-vnet >= 2` **且为偶数**(driver 强制 fatal;GarnetNetwork
-构造期对绕过 driver 的配置 warn,`grantLeg` 有 panic 兜底)。
+**生效条件与类→VC 映射**:**仅 `parallel` 档**(serial 的逐拍单维请求天然
+无合取等待,不需要也不使用类映射,cls 恒 -1),且 `--vcs-per-vnet >= 2`
+**且为偶数**(driver 强制 fatal;GarnetNetwork 构造期对绕过 driver 的配置
+warn,`grantLeg` 有 panic 兜底)。
 
 **类→VC 映射(offset 相对 vnet base)**:类 0(行腿)占**偶数** offset
 `0,2,4,…`,类 1(列腿)占**奇数** offset `1,3,5,…`;vcs=2·Q 时每类 Q 个 VC
@@ -548,7 +529,7 @@ python3 tools/trace_plan/reconcile_event_log.py \
 vcs>2 的富余深度让行/列各自吸收更多 credit 往返(s1-a makespan:
 vcs=2 1999k/1988k → vcs=4 1779k/1771k)。offset 2·Q 及以上不存在
 (vcs=2·Q 恰好用满);非 trace 流不受映射影响(cls=-1 无约束)。
-1 类(vcs=1)时类机制退化,回退为 §11.6 的同轴/单 flit 规则。
+1 类(vcs=1)时类机制退化,回退为 §11.2 的同轴/单 flit 规则。
 编译器的类-CDG 检查(plan 编译时)仍是窗口级正确性证明。
 
 **验证(四窗口,`--vcs-per-vnet=2`)**:
@@ -564,7 +545,7 @@ vcs=2 1999k/1988k → vcs=4 1779k/1771k)。offset 2·Q 及以上不存在
 **基线影响(重要)**:`vcs_per_vnet` 是全局参数。本改动**只在 trace 流的类分配
 上生效**(非 trace 流、以及 `mcast_mode!=2` 的 trace 流的 cls 仍为 -1,
 `calculateVC`/`select_free_vc` 行为不变),因此:
-- `vcs=1`:本节逻辑自动旁路,§11.6 行为与既有基线不变;
+- `vcs=1`:本节逻辑自动旁路,§11.2 行为与既有基线不变;
 - `vcs=2` + trace + parallel:这是新模式,数字必须注明
   (`--trace-mcast-replication=parallel --vcs-per-vnet=2`);
 - 非 trace 模式:不受影响。
