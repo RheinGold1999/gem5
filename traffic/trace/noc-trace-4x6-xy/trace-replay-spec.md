@@ -559,3 +559,35 @@ vcs=2 1999k/1988k → vcs=4 1779k/1771k)。offset 2·Q 及以上不存在
 **结论**:多 flit 跨维扇出现在也走网内复制;残余 tester leg 全部来自
 **EJECT 兜底**(col→row/U 型,F17 保证正常 plan 不出现)与
 **merge/after-hold**([A1],唯一剩下的消息内 eject,见 §11.2 评估)。
+
+### 11.4 落地记录(2025-11-07):tap 真实化 —— 副本经 Local 口真实 eject(`--trace-tap-real`)
+
+**语义**:`--trace-tap-real`(默认 **true**;`--no-trace-tap-real` 回退 [A2]
+虚拟口径)。到达 router ∈ msg dst 的流,其**副本作为一条 LOCAL 腿**真实穿越
+Local output port → NI → dir(`RELAY_PUTX` 仍静默 pop)。这与 [A2] 的虚拟投递
+(只记事件、不发 flit)相对。
+
+**serial 模式下的腿顺序(设计决策)**:local 副本排在腿表**最前**——
+serial 逐拍授予下,local 交付与网内第一跳同拍起步;若放最后,
+副本 tail 要等全包网内发完才进 dir,交付时刻系统性晚半个包,
+tap 与依赖释放之间出现人为错拍。parallel 档无顺序问题(同拍授予)。
+
+**关键架构认知(实现中踩出的坑)**:一个 router 可挂**多根 ext_link**
+(`l1_cntrl` + `dir_cntrl`),因此有**多个方向都叫 "Local" 的 output port**,
+各通向不同 NI。而 vnet0 的 `fromNetQueue` 只在 **dir** 侧注册
+(`dir_cntrl.requestToDir`);`l1_cntrl` 的 NI 的 `outNode_ptr[0] == null`。
+直接取第一个 "Local" 口会把 tap 副本送进没有 vnet0 接收端的 NI → segfault。
+**修复**:local 腿的 outport 不预解析,发送时按 `net_dest` 走
+`route_compute` 查路由表(与 EJECT/terminal **完全同路径**),
+命中 dir 那根 Local 口;结果缓存在 copy 表项。
+
+**口径**:
+- `links.csv` 不变(local 口不进口径),逐链路对账照旧零差异;
+- dir 负载真实增加:实测 `dir_cntrl2.requestToDir.m_msg_count` 47(虚拟)→
+  133(真实);
+- tap 字节闭环:`trace_tap_local_delivered_bytes`(259 056,s1-a)与旧虚拟口径
+  `trace_tap_delivered_bytes` 完全相等——每字节一份真实副本;
+- `--no-trace-tap-real` 回退:虚拟计数恢复(1067),local 计数 0。
+
+**验证(默认配置,四窗口)**:4/4 完成、逐链路 flit 零差异、A–F PASS、
+`trace_tap_local_delivered` = 1067(= 虚拟口径计数,闭环)。
