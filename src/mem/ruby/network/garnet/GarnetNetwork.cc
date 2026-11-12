@@ -110,6 +110,23 @@ GarnetNetwork::GarnetNetwork(const Params &p)
         fatal("trace_mcast_replication='%s': expected off|serial|parallel",
               p.trace_mcast_replication);
     }
+    // XY class mode (serial|parallel) needs disjoint VC classes for row/col
+    // legs: class 0 owns the even offsets of each vnet, class 1 the odd ones.
+    // That requires >= 2 VCs per vnet and an even count (an odd count would
+    // give class 1 one fewer VC than class 0).  The authoritative check is in
+    // the driver (--vcs-per-vnet is a driver arg); this one guards Python
+    // configs that bypass it.  Router-level enforcement happens lazily on
+    // first leg allocation (panic_if in SwitchAllocator::grantLeg).
+    if (m_trace_mcast_mode != 0 && !p.trace_plan_file.empty()) {
+        // p.vcs_per_vnet is the NI default; routers may override per-router,
+        // so only a soft check here (the hard check lives in the driver and
+        // in grantLeg's panic).
+        warn_if(p.vcs_per_vnet < 2 || (p.vcs_per_vnet % 2) != 0,
+                "trace_mcast_replication=%s with vcs_per_vnet=%d: XY class "
+                "mode requires >=2 and even; the mapping (class 0 = even "
+                "offsets, class 1 = odd offsets) will not cover all VCs",
+                p.trace_mcast_replication, p.vcs_per_vnet);
+    }
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setMcastMode(m_trace_mcast_mode);

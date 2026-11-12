@@ -639,16 +639,17 @@ NetworkInterface::calculateVC(int vnet, bool trace)
 {
     // trace streams must START in the row class (class 0).  At vcs==1 the
     // single class is both row and col (unconstrained); with >=2 classes the
-    // injection must pick offset 0, otherwise a stream could be born in the
-    // col class and later take a row leg -- a class decrease, which is the
-    // one thing the deadlock argument cannot tolerate.
+    // injection must pick an even offset (class 0), otherwise a stream could
+    // be born in an odd (col-class) VC and later take a row leg -- a class
+    // decrease, which is the one thing the deadlock argument cannot tolerate.
     const bool xy_class = trace && m_vc_per_vnet >= 2;
     for (int i = 0; i < m_vc_per_vnet; i++) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;
         if (m_vc_allocator[vnet] == m_vc_per_vnet)
             m_vc_allocator[vnet] = 0;
-        if (xy_class && delta != 0)
+        // class 0 owns the even offsets of this vnet (0,2,4,...)
+        if (xy_class && (delta % 2) != 0)
             continue;
 
         if (outVcState[(vnet*m_vc_per_vnet) + delta].isInState(

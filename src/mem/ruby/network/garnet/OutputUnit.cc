@@ -119,16 +119,29 @@ OutputUnit::has_free_vc(int vnet)
     return false;
 }
 
-// Class-restricted variant for trace replay (dateline VC classes: the
-// class must never decrease along a path, so a bend waits for its exact
-// class rather than drifting into a lower one).
+// Class-restricted variant for trace replay (XY classes: the class must
+// never decrease along a path, so a bend waits for its exact class rather
+// than drifting into a lower one).
+//
+// Class -> VC mapping (offsets RELATIVE TO THE VNET BASE): class 0 (row
+// legs) takes the even offsets 0,2,4,... and class 1 (col legs) the odd
+// offsets 1,3,5,... of the same vnet.  With vcs_per_vnet = 2*Q each class
+// owns Q VCs; the mapping only ever touches offsets < 2*ceil(cls/2)+1 <=
+// vcs_per_vnet, so vcs_per_vnet = 2 is the minimal configuration and any
+// even count gives both classes equal depth (an odd count silently halves
+// the deeper class, which the trace driver forbids).
 bool
 OutputUnit::has_free_vc(int vnet, int cls)
 {
     if (cls < 0) {
         return has_free_vc(vnet);
     }
-    return is_vc_idle(vnet*m_vc_per_vnet + cls, curTick());
+    const int base = vnet*m_vc_per_vnet + cls;
+    for (int vc = base; vc < (vnet+1)*m_vc_per_vnet; vc += 2) {
+        if (is_vc_idle(vc, curTick()))
+            return true;
+    }
+    return false;
 }
 
 // Assign a free output VC to the winner of Switch Allocation
@@ -146,18 +159,20 @@ OutputUnit::select_free_vc(int vnet)
     return -1;
 }
 
-// Class-restricted variant (cls >= 0): only the VC at offset cls within
-// the vnet is eligible; -1 signals "wait" (backpressure, no class drift).
+// Class-restricted variant: class 0 = even offsets, class 1 = odd offsets
+// (relative to the vnet base); -1 = unconstrained.
 int
 OutputUnit::select_free_vc(int vnet, int cls)
 {
     if (cls < 0) {
         return select_free_vc(vnet);
     }
-    int vc = vnet*m_vc_per_vnet + cls;
-    if (is_vc_idle(vc, curTick())) {
-        outVcState[vc].setState(ACTIVE_, curTick());
-        return vc;
+    const int base = vnet*m_vc_per_vnet + cls;
+    for (int vc = base; vc < (vnet+1)*m_vc_per_vnet; vc += 2) {
+        if (is_vc_idle(vc, curTick())) {
+            outVcState[vc].setState(ACTIVE_, curTick());
+            return vc;
+        }
     }
     return -1;
 }
