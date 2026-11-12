@@ -498,11 +498,60 @@ python3 tools/trace_plan/reconcile_event_log.py \
 - `off` 模式与改动前**逐位一致**(`branch_legs`/`relay_*` 统计完全相同);
 - makespan(s1-a 2333k → 2327k/2331k,s4-a 6926k → 6996k/6938k)。
 
-**后续若要覆盖剩余的“多 flit 跨维”扇出**(每窗口仅 73/49/73/49 条 tester leg),
-三条可选路线——都**未立项**:
+**后续若要覆盖剩余的“多 flit 跨维”扇出**——路线 1(两维独立 VC)已于
+2025-11-07 落地,见 §11.7:
 
-1. 让**混轴扇出也走复制**但给两维独立 VC(dateline 类回归)→ 破坏现状
-   `vcs_per_vnet=1` 基线,需重做死锁论证与基线;
+1. ~~让混轴扇出也走复制但给两维独立 VC~~ **已实现**(XY 类模式,§11.7);
 2. 每腿**整流拷贝缓冲**(复制点不再与另一维耦合)→ 新增缓冲级,必须把缓冲
-   纳入 CDG 扩图检查,且容量 = 包长×腿数(最坏 1536 B/扇出);
-3. 维持现状(混轴回退 tester leg)。
+   纳入 CDG 扩图检查,且容量 = 包长×腿数(最坏 1536 B/扇出)——未立项;
+3. 维持现状——已被路线 1 取代。
+
+### 11.7 落地记录(2025-11-07):XY 类模式——两维独立 VC 打开跨维多 flit 复制
+
+**动机**:§11.6 把跨维复制限制在单 flit(死锁条件 = 跨维 ∧ 多 flit)。本节
+用**两维独立 VC**解除该限制:行腿与列腿持有**互不相交的 VC 类**
+(行腿 = VC offset 0,列腿 = VC offset 1),依赖只在**同类内**等待,类间只有
+`row→col` 的**单向升级**边 —— 经典 dateline 论证:环必须类内闭合,而类内是
+单调维序链,闭合不了。跨维复制包"同时持有两维 VC"不再构成两阶段保留闭环:
+它对列 VC 的获取永远发生在行 VC 之后(升级方向),且从不反向索要行资源。
+
+**作用范围(全网统一,无"只约束复制节点"的中间态)**:死锁是全局性质,
+等待环可以穿过任何一跳,部分约束无法证明。但落地代价极小:
+- 分类是**机械规则**(腿方向 E/W→类0,N/S→类1),不依赖 plan 语义;
+- 普通流(不转弯、不复制)在规则下行为不变(类单调,自然满足);
+- 真正被类约束"卡住"的只有转弯/复制点——正是它该发力的位置。
+
+**实现(全部为既有管道的重新启用,无新结构)**:
+
+| 部件 | 改动 |
+|---|---|
+| `TraceReplay::hook` | `hr.cls` / `CopyInfo.cls` 按腿方向机械映射(E/W→0,N/S→1);仅 `mcast_mode==2` 启用,其余档 `cls=-1`(不约束) |
+| `InputUnit::TraceVc::Copy` | 增加 `cls` 字段 |
+| `SwitchAllocator::grantLeg` | 副本腿用自己的 cls 调 `select_free_vc(vnet, cls)`(`OutputUnit` 的类受限分配是 F10 遗产,直接复用) |
+| `NetworkInterface::calculateVC` | 恢复 `trace` 参数:trace 流注入必须从 **class 0(行段)** 起步——否则流可能生在 col 类随后又走行腿(类下降),是论证唯一不能容忍的形态;`vcs_per_vnet==1` 时自动旁路 |
+
+**生效条件**:`--trace-mcast-replication=parallel` **且** `--vcs-per-vnet>=2`
+(1 类时 row/col 共用唯一 VC,类机制退化,回退为 §11.6 的同轴/单 flit 规则)。
+编译器的类-CDG 检查(plan 编译时)仍是窗口级正确性证明。
+
+**验证(四窗口,`--vcs-per-vnet=2`)**:
+
+| 检验 | 结果 |
+|---|---|
+| 完成 | off/parallel × 四窗口 repeat=1 + **parallel repeat=2** 全部 `trace replay complete`,无 panic |
+| 逐链路 flit vs `links.csv` | 76 条零差异(13633/11920/47636/42904) |
+| `reconcile_event_log.py` | A–F 全 PASS |
+| 复制覆盖 | `trace_mcast_copies` 80/76/280/280(与静态预测一致),`branch_legs` 149→69 / 353→73 |
+| makespan(vcs=2) | off 2004k/1719k/5814k/5329k → parallel 1988k/1704k/5772k/5308k(−0.4%~−0.9%) |
+
+**基线影响(重要)**:`vcs_per_vnet` 是全局参数。本改动**只在 trace 流的类分配
+上生效**(非 trace 流、以及 `mcast_mode!=2` 的 trace 流的 cls 仍为 -1,
+`calculateVC`/`select_free_vc` 行为不变),因此:
+- `vcs=1`:本节逻辑自动旁路,§11.6 行为与既有基线不变;
+- `vcs=2` + trace + parallel:这是新模式,数字必须注明
+  (`--trace-mcast-replication=parallel --vcs-per-vnet=2`);
+- 非 trace 模式:不受影响。
+
+**结论**:多 flit 跨维扇出现在也走网内复制;残余 tester leg 全部来自
+**EJECT 兜底**(col→row/U 型,F17 保证正常 plan 不出现)与
+**merge/after-hold**([A1],唯一剩下的消息内 eject,见 §11.2 评估)。

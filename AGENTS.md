@@ -295,10 +295,14 @@ multicast / unicast EJECT = 0 (all their turns are rewritten in-network).
 In-router multicast replication exists as an opt-in
 (`--trace-mcast-replication=serial|parallel`, default `off`) and is limited to
 **same-axis fan-outs** (20/20/68/68 forks per window; mixed-axis forks keep the
-tester-leg path). Cross-dimension replication deadlocks (measured on
-s4-layer-a/b) — do not extend it without a new deadlock argument and VC
-separation. Verified for all 4 windows × 3 modes: per-link flits identical to
+tester-leg path). Cross-dimension replication deadlocks for **multi-flit** fan-outs at
+`vcs_per_vnet=1` (measured on s4-layer-a/b) — with `--vcs-per-vnet=2` the XY
+class mode lifts that restriction (row legs = VC offset 0, col legs = offset 1,
+injection starts in class 0; classic dateline argument). Verified for all
+4 windows × 3 modes at vcs=1 AND vcs=2: per-link flits identical to
 `links.csv`, reconcile A–F PASS, `off` byte-identical to the previous build.
+Note in any vcs=2 trace numbers: `--trace-mcast-replication=parallel
+--vcs-per-vnet=2`.
 per-window compile gates: F17 `0 violation`, single-class CDG acyclic
 (76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
 
