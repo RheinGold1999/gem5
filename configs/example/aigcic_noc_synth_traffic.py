@@ -100,6 +100,12 @@ parser.add_argument(
          "(tools/trace_plan/reconcile_event_log.py).",
 )
 parser.add_argument(
+    "--allow-unsafe-vcs1",
+    action="store_true",
+    default=False,
+    help=argparse.SUPPRESS,
+)
+parser.add_argument(
     "--trace-tap-real",
     action="store_true",
     default=True,
@@ -420,7 +426,7 @@ if args.synthetic == "trace":
             fatal("--trace-mcast-replication=parallel requires an even "
                   "--vcs-per-vnet (class 0 owns the even offsets, class 1 "
                   "the odd ones; an odd count would unbalance the classes).")
-    if args.trace_tap_real and args.vcs_per_vnet < 2:
+    if args.trace_tap_real and args.vcs_per_vnet < 2 and not args.allow_unsafe_vcs1:
         # A real tap copy is an extra leg of the same burst: at vcs_per_vnet=1
         # it shares the single VC with the in-network legs, so a cross-axis
         # fan-out packet waits for the local port AND a network port at the
@@ -428,7 +434,9 @@ if args.synthetic == "trace":
         # serial stalls with 25 records stuck at vcs=1).  With >= 2 VCs the
         # local leg takes the VC class the in-network legs do not use.
         fatal("--trace-tap-real requires --vcs-per-vnet >= 2 (the local tap "
-              "leg and the in-network legs must not share one VC).")
+              "leg and the in-network legs must not share one VC; at vcs=1 "
+              "3 of 4 benchmark windows deadlock). Pass --allow-unsafe-vcs1 "
+              "to override for deadlock analysis only.")
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
