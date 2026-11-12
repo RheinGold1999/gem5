@@ -407,21 +407,28 @@ if args.synthetic == "trace":
               "addresses target the per-node dir windows).")
     if args.cross_die_ratio > 0:
         fatal("--synthetic=trace does not model cross-die traffic.")
-    if args.trace_mcast_replication != "off":
-        # XY class mode: row legs = even VC offsets, col legs = odd offsets
-        # of the same vnet (class 0/1).  That mapping needs at least one VC
-        # per class, and an odd count would silently give class 1 one fewer
-        # VC than class 0 (offsets 0,2,...,vcs-3 vs 1,3,...,vcs-2), so both
-        # conditions are enforced here.
+    if args.trace_mcast_replication == "parallel":
+        # XY class mode (parallel only): row legs = even VC offsets, col legs
+        # = odd offsets of the same vnet (class 0/1).  That mapping needs at
+        # least one VC per class, and an odd count would silently give class 1
+        # one fewer VC than class 0, so both conditions are enforced here.
         if args.vcs_per_vnet < 2:
-            fatal("--trace-mcast-replication=%s requires --vcs-per-vnet >= 2 "
-                  "(row legs and col legs need disjoint VC classes)."
-                  % args.trace_mcast_replication)
+            fatal("--trace-mcast-replication=parallel requires "
+                  "--vcs-per-vnet >= 2 (row legs and col legs need disjoint "
+                  "VC classes).")
         if args.vcs_per_vnet % 2 != 0:
-            fatal("--trace-mcast-replication=%s requires an even "
+            fatal("--trace-mcast-replication=parallel requires an even "
                   "--vcs-per-vnet (class 0 owns the even offsets, class 1 "
-                  "the odd ones; an odd count would unbalance the classes)."
-                  % args.trace_mcast_replication)
+                  "the odd ones; an odd count would unbalance the classes).")
+    if args.trace_tap_real and args.vcs_per_vnet < 2:
+        # A real tap copy is an extra leg of the same burst: at vcs_per_vnet=1
+        # it shares the single VC with the in-network legs, so a cross-axis
+        # fan-out packet waits for the local port AND a network port at the
+        # same time -- a two-phase hold that deadlocks (measured: s1-layer-a
+        # serial stalls with 25 records stuck at vcs=1).  With >= 2 VCs the
+        # local leg takes the VC class the in-network legs do not use.
+        fatal("--trace-tap-real requires --vcs-per-vnet >= 2 (the local tap "
+              "leg and the in-network legs must not share one VC).")
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
