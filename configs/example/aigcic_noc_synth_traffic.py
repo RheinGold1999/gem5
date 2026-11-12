@@ -102,7 +102,7 @@ parser.add_argument(
 parser.add_argument(
     "--trace-mcast-replication",
     choices=["off", "serial", "parallel"],
-    default="off",
+    default="serial",
     help="In-router multicast replication for --synthetic=trace.  "
          "'off': fan-out legs are re-injected by the owning tester "
          "(pre-existing behaviour).  'serial': the router replicates the "
@@ -355,7 +355,10 @@ parser.set_defaults(
     # the only bottleneck.
     mem_type="SimpleMemory",
     link_width_bits=1024,
-    vcs_per_vnet=1,
+    vcs_per_vnet=2,
+    # 2-stage router pipeline: flit waits (latency-1) cycles in the input VC
+    # before SA (see InputUnit::wakeup); the pre-[A3] default was 1.
+    router_latency=2,
     # 128 B data payload: with 1024-bit links a DATA/PUTX packet is
     # still exactly 1 flit (ceil(128B/128B)); the Ruby line size must
     # be raised together with it (data_msg_size <= cacheline_size).
