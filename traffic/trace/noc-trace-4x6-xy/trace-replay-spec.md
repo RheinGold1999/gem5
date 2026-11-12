@@ -452,22 +452,42 @@ python3 tools/trace_plan/reconcile_event_log.py \
 | `CrossbarSwitch` | 每 inport 每拍 pop 上限 = `maxCopiesPerInport()` |
 | `flit` | `clone()` / `clone(MsgPtr)`——每副本必须有自己的 flit 对象**和自己的 Message 对象**(Message 的 last-enqueue time 是每消息字段,共享会触发 `MessageBuffer ... dequeued early` 断言) |
 
-**关键实测结论(推翻 §11.2 的“死锁上安全”判断)**:允许**跨维**(row+col)扇出
-在 router 内复制时,`s4-layer-a` / `s4-layer-b` 在 serial 与 parallel 下**均死锁**
-(`netifs03: possible network deadlock in vnet 0`,50000 cycle 阈值)。原因:一条消息
-同时占用行与列资源 → 两阶段保留后形成 “col 等 row / row 等 col” 闭环,而
-X2 的“row→col 单向”论证只覆盖**单条**流,不覆盖一条流同时跨两维的情形。
-**修复**:网内复制仅用于**同轴扇出**(所有腿同一轴),混轴扇出继续 eject +
-tester leg。修复后 12/12 运行正常。
+**关键实测结论(推翻 §11.2 的“死锁上安全”判断)**:**跨维(row+col)且多 flit**
+的扇出在 router 内复制会死锁(`s4-layer-a`/`s4-layer-b`,serial 与 parallel 均触发
+`netifs03: possible network deadlock in vnet 0`,50000 cycle 阈值)。
+
+三项判决实验(临时放宽规则后逐一跑 s4-layer-a parallel):
+
+| 实验 | 规则 | 结果 |
+|---|---|---|
+| A | 跨维复制,仅限**单 flit** 扇出包 | ✅ 正常完成 |
+| B | 跨维复制,仅限**多 flit** 扇出包 | ❌ **死锁**(复现) |
+| C | 同轴复制(全尺寸) | ✅ 正常 |
+
+⇒ **死锁的充要条件是「跨维 ∧ 多 flit」**,不是单纯跨维。
+
+**机制(50 140 000 tick 的现场 dump 佐证)**:多 flit 包跨维复制时,两条腿的 outvc
+全程保留,而**每个 flit 都需要两维的 credit 同时就绪**;于是包一边持有某一维的
+缓冲槽(已发出的副本在飞),一边等另一维的 credit —— 这种“两阶段保留”正是
+维序路由禁止的形态。现场(row 0)可见一串西行包各自占满下游 `inEast` VC
+(rec122/158/188/169,`nflit4` 全满、`outWest credit0`),而每个这样的包同时持有
+**已派发的 North 副本**(`copies[rec61->North pos1]`、`rec154->North`、
+`rec189->North`),即“持有列、等待行”;闭环的另一侧是“持有行、等待列”。
+单 flit 包不存在跨 flit 的等待,故安全。
+
+**最终规则(冻结)**:`replicate = 同轴扇出 ∨ 扇出包 = 1 flit`。多 flit 的跨维扇出
+继续 eject + tester leg。
 
 **数据(四窗口,repeat=1)**:
 
-| 窗口 | 同轴分叉(网内复制) | 混轴分叉(仍 tester leg) | `trace_mcast_copies` | `branch_legs` off→serial/parallel |
-|---|---|---|---|---|
-| s1-layer-a | 20 | 99 | 20 | 149 → 129 |
-| s1-layer-b | 20 | 75 | 20 | 125 → 105 |
-| s4-layer-a | 68 | 183 | 68 | 353 → 285 |
-| s4-layer-b | 68 | 159 | 68 | 329 → 261 |
+| 窗口 | 复制分叉(其中单 flit 跨维) | `trace_mcast_copies` | `branch_legs` off→serial/parallel |
+|---|---|---|---|
+| s1-layer-a | 56 (36) | 80 | 149 → 69 |
+| s1-layer-b | 52 (32) | 76 | 125 → 49 |
+| s4-layer-a | 184 (116) | 280 | 353 → 73 |
+| s4-layer-b | 184 (116) | 280 | 329 → 49 |
+
+静态预测(按最终规则)与运行时 `trace_mcast_copies` **完全一致**。
 
 **验收(s4/s1 四窗口 × 3 模式)**:
 
@@ -476,9 +496,10 @@ tester leg。修复后 12/12 运行正常。
   三模式完全相同);
 - `reconcile_event_log.py` **A–F 全 PASS(12/12)**;
 - `off` 模式与改动前**逐位一致**(`branch_legs`/`relay_*` 统计完全相同);
-- makespan(s1-a 2333k → 2329k/2330k,s4-a 6926k → 6933k/6907k)。
+- makespan(s1-a 2333k → 2327k/2331k,s4-a 6926k → 6996k/6938k)。
 
-**后续若要提升覆盖率**(当前同轴扇出仅占 17%–27%),三条可选路线——都**未立项**:
+**后续若要覆盖剩余的“多 flit 跨维”扇出**(每窗口仅 73/49/73/49 条 tester leg),
+三条可选路线——都**未立项**:
 
 1. 让**混轴扇出也走复制**但给两维独立 VC(dateline 类回归)→ 破坏现状
    `vcs_per_vnet=1` 基线,需重做死锁论证与基线;
