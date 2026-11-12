@@ -209,9 +209,13 @@ Router::traceOutportForNext(int next_router) const
     const int my_col = m_id % cols;
     const int n_row = next_router / cols;
     const int n_col = next_router % cols;
-    // plan continuations are single hops: exactly one axis moves
     PortDirection dirn;
-    if (n_col != my_col) {
+    // plan continuations are single hops: exactly one axis moves.
+    // next == this router => the Local output port (toward this router's
+    // NI, i.e. an in-router tap/eject leg).
+    if (n_row == my_row && n_col == my_col) {
+        dirn = "Local";
+    } else if (n_col != my_col) {
         dirn = (n_col > my_col) ? "East" : "West";
     } else {
         dirn = (n_row > my_row) ? "North" : "South";

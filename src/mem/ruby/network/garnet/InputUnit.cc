@@ -140,7 +140,16 @@ InputUnit::wakeup()
                     for (const auto &c : hr.copies) {
                         TraceVc::Copy cp;
                         cp.rec = c.cont;
-                        cp.outport = m_router->traceOutportForNext(c.next);
+                        // a LOCAL leg (tap copy: next == this router) is
+                        // resolved at grant time through the routing table
+                        // (same path as an EJECT) -- a router may carry
+                        // several "Local" output ports (one per ext link),
+                        // and only the routing table knows which one leads
+                        // to the dir the net_dest names.
+                        cp.outport = (c.next == m_router->get_id())
+                                         ? -1
+                                         : m_router->traceOutportForNext(
+                                               c.next);
                         cp.dest = c.next;
                         cp.net_dest = c.net_dest;
                         cp.cls = c.cls;

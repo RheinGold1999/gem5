@@ -118,10 +118,23 @@ SwitchAllocator::wakeup()
 int
 SwitchAllocator::legOutport(int inport, int invc, int leg)
 {
-    auto &tvc = m_router->getInputUnit(inport)->traceVc(invc);
-    if (leg < (int)tvc.copies.size())
-        return tvc.copies[leg].outport;
-    return m_router->getInputUnit(inport)->get_outport(invc);
+    auto *in_unit = m_router->getInputUnit(inport);
+    auto &tvc = in_unit->traceVc(invc);
+    if (leg < (int)tvc.copies.size()) {
+        int op = tvc.copies[leg].outport;
+        if (op >= 0)
+            return op;
+        // unresolved LOCAL (tap) leg: route through the table (same as
+        // grantLeg does; the result is cached in the copy entry)
+        flit *f = in_unit->peekTopFlit(invc);
+        RouteInfo route = f->get_route();
+        route.net_dest = tvc.copies[leg].net_dest;
+        route.dest_router = m_router->get_id();
+        op = m_router->route_compute(route, inport, in_unit->get_direction());
+        tvc.copies[leg].outport = op;
+        return op;
+    }
+    return in_unit->get_outport(invc);
 }
 
 int
@@ -268,10 +281,26 @@ void
 SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
 {
     auto input_unit = m_router->getInputUnit(inport);
-    auto output_unit = m_router->getOutputUnit(outport);
     auto &tvc = input_unit->traceVc(invc);
     const int ncopies = (int)tvc.copies.size();
     const bool is_primary = (leg >= ncopies);
+
+    // the leg's output port: LOCAL (tap) legs resolve here, once, through
+    // the routing table -- identical to the EJECT path, so the copy leaves
+    // via the Local output port that leads to the dir named by net_dest
+    // (a router can carry several ports named "Local", one per ext link,
+    // with different NI endpoints)
+    int outport2 = outport;
+    if (!is_primary && tvc.copies[leg].outport < 0) {
+        flit *f = input_unit->peekTopFlit(invc);
+        RouteInfo route = f->get_route();
+        route.net_dest = tvc.copies[leg].net_dest;
+        route.dest_router = m_router->get_id();
+        outport2 = m_router->route_compute(route, inport,
+                                           input_unit->get_direction());
+        tvc.copies[leg].outport = outport2;
+    }
+    auto output_unit = m_router->getOutputUnit(outport2);
 
     // output VC of this leg: the VC-level one for the primary stream, a
     // per-copy VC (allocated on this copy's first send) for a replica
@@ -348,7 +377,7 @@ SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
     // Update outport field in the flit since this is
     // used by CrossbarSwitch code to send it out of
     // correct outport.
-    t_flit->set_outport(outport);
+    t_flit->set_outport(outport2);
 
     // set outvc (i.e., invc for next hop) in flit
     t_flit->set_vc(outvc);

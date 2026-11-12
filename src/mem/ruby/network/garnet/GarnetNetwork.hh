@@ -205,10 +205,15 @@ class GarnetNetwork : public Network
     // Max copies the crossbar may drain from one input port per cycle.
     int maxCopiesPerInport() const { return (m_trace_mcast_mode == 2) ? 4 : 1; }
 
+    // Real tap delivery (trace replay): tap copies are ejected through the
+    // Local output port into the NI/dir instead of being counted virtually.
+    bool traceTapReal() const { return m_trace_tap_real; }
+
   protected:
     std::unique_ptr<TraceReplay> m_trace_replay;
     std::string m_trace_plan_file;
     int m_trace_mcast_mode = 0;
+    bool m_trace_tap_real = false;
 
     // Configuration
     int m_num_rows;

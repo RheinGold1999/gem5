@@ -100,6 +100,21 @@ parser.add_argument(
          "(tools/trace_plan/reconcile_event_log.py).",
 )
 parser.add_argument(
+    "--trace-tap-real",
+    action="store_true",
+    default=True,
+    help="Deliver tap copies for real: a copy of the stream is ejected "
+         "through the router's Local output port into the NI and the dir "
+         "(the dir pops RELAY_PUTX silently).  With --no-trace-tap-real "
+         "the delivery stays virtual (a scheduler event only).",
+)
+parser.add_argument(
+    "--no-trace-tap-real",
+    dest="trace_tap_real",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+parser.add_argument(
     "--trace-mcast-replication",
     choices=["off", "serial", "parallel"],
     default="serial",
@@ -736,6 +751,7 @@ system.ruby.network.data_msg_size = args.data_msg_size
 if args.synthetic == "trace":
     system.ruby.network.trace_plan_file = args.trace_plan
     system.ruby.network.trace_mcast_replication = args.trace_mcast_replication
+    system.ruby.network.trace_tap_real = args.trace_tap_real
     system.trace_scheduler = TraceScheduler(
         plan_file=args.trace_plan,
         network=system.ruby.network,

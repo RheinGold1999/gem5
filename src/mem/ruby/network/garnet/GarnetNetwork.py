@@ -64,6 +64,13 @@ class GarnetNetwork(RubyNetwork):
         "tools/trace_plan/compile_trace_plan.py). Non-empty enables the "
         "in-network trace replay hook; requires trace_scheduler.",
     )
+    trace_tap_real = Param.Bool(
+        False,
+        "Trace-replay: deliver tap copies for real (a copy of the stream is "
+        "ejected through the router's Local output port into the NI and the "
+        "dir) instead of counting a virtual delivery event.  The dir pops "
+        "RELAY_PUTX silently either way.  Requires trace_plan_file.",
+    )
     trace_mcast_replication = Param.String(
         "off",
         "Trace-replay multicast replication mode: 'off' (legs are "

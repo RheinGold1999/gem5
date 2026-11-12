@@ -127,9 +127,11 @@ GarnetNetwork::GarnetNetwork(const Params &p)
                 "offsets, class 1 = odd offsets) will not cover all VCs",
                 p.trace_mcast_replication, p.vcs_per_vnet);
     }
+    m_trace_tap_real = p.trace_tap_real;
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setMcastMode(m_trace_mcast_mode);
+        m_trace_replay->setTapReal(m_trace_tap_real);
     }
 
     m_vnet_type.resize(m_virtual_networks);

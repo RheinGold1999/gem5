@@ -79,7 +79,8 @@ class TraceReplay
     struct CopyInfo
     {
         int cont = -1;       // global tid of the copy's record
-        int next = -1;       // its destination router (one hop from here)
+        int next = -1;       // its destination router (one hop from here);
+                             // next == this router => a LOCAL (tap) leg
         NetDest net_dest;    // routing-table destination for that hop
         int cls = -1;        // XY class of this leg (row=0/col=1; -1 = none)
     };
@@ -112,6 +113,13 @@ class TraceReplay
     // 1 = serial, 2 = parallel (in-router replication, see CopyInfo).
     void setMcastMode(int mode) { m_mcast_mode = mode; }
     int mcastMode() const { return m_mcast_mode; }
+
+    // Real tap delivery (GarnetNetwork param trace_tap_real): tap copies are
+    // ejected through the Local output port (a Local leg in the fan-out
+    // list, emitted FIRST in serial mode) into the NI and the dir, instead
+    // of a virtual tapDelivered event.
+    void setTapReal(bool on) { m_tap_real = on; }
+    bool tapReal() const { return m_tap_real; }
 
     bool enabled() const { return m_enabled; }
 
@@ -165,6 +173,8 @@ class TraceReplay
     statistics::Scalar m_relayDrainFlits;
     statistics::Scalar m_tapDelivered;
     statistics::Scalar m_tapDeliveredBytes;
+    statistics::Scalar m_tapLocalDelivered;
+    statistics::Scalar m_tapLocalDeliveredBytes;
     statistics::Scalar m_branchLegs;
     statistics::Scalar m_mcastCopies;
 
@@ -268,6 +278,7 @@ class TraceReplay
 
     TraceScheduler *m_scheduler = nullptr;
     int m_mcast_mode = 0;   // 0 = off, 1 = serial, 2 = parallel
+    bool m_tap_real = false;
 };
 
 } // namespace garnet
