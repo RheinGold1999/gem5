@@ -202,7 +202,19 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
                     break;
                 }
             }
-            e.replicate = same_axis;
+            // Cross-axis (mixed-dimension) replication is only safe for
+            // single-flit fan-outs.  A *multi-flit* packet replicated across
+            // row and col keeps both leg VCs allocated for the whole packet
+            // and needs credits in both dimensions for every flit, so it ends
+            // up holding a buffer slot in one dimension while waiting for the
+            // other -- that two-phase hold is exactly what dimension-order
+            // routing forbids, and it deadlocks (reproduced on s4-layer-a/b:
+            // 14-record row-0 E/W cycle, each packet also holding an
+            // already-dispatched col copy).  Single-flit cross-axis fan-outs
+            // never wait across flits and were verified deadlock-free.
+            const int nflits = (m_recs[e.conts[0].rec].bytes + m_flit_bytes - 1)
+                               / m_flit_bytes;
+            e.replicate = same_axis || (nflits == 1);
         }
     }
 
