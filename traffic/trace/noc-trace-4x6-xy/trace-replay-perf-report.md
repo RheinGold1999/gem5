@@ -32,7 +32,24 @@ makespan(cycles,repeat=1,serial + tap-real):
 | vcs-per-vnet=4 | 2206 | 1869 | 6514 | 5906 | 0.89–0.93× |
 | vcs-per-vnet=8 | 2184 | 1881 | 6500 | 5896 | 0.89–0.93× |
 
-### 2.1 与历史扫描(旧默认配置)的对比
+### 2.1 为什么 baseline 比旧报告慢?(1895 → 2456,+30%)
+
+**不可直比**——两份报告差了三件事。逐项归因(s1-a,实测):
+
+| 配置 | s1-a (cyc) | 差异来源 |
+|---|---|---|
+| 旧报告 baseline(旧 trace + 规则 a/b + 分段引擎) | 1895 | 基准 |
+| 新引擎 + 旧 trace,vcs=1 lat=1 off | **死锁**(11 条 rec 卡住) | 旧 trace 的 306 处 col→row 弯在无类机制下单类 CDG 有环(F17 门禁存在的原因);vcs=1 不可运行 |
+| 新引擎 + 旧 trace,vcs=2 lat=1 off | 2103 | **引擎差 +11%**:规则 a/b(组串行纪律,占旧 makespan 的 40%+)被 after-only 取代、弯从 EJECT 变网内 REWRITE 等的**净效应** |
+| 新引擎 + 新 trace,vcs=1 lat=1 off | 2333 | **trace 重生成 +11%**:XY 化消除了重复双流与 col-first 路径,链路总量下降但交付点分布改变(makespan 由关键路径决定,非总流量) |
+| 新报告 baseline(vcs=2 lat=2 serial) | 2456 | **router_latency 1→2 +5.3%**:每跳 +1 拍 × 平均 3–4 跳 ≈ +3–4 cyc/流 |
+
+结论:**不是性能回退**,是四个正交变化的叠加。旧数字只有在旧 trace
++ 旧参数(`--require-xy=off --vcs-per-vnet=1 --router-latency=1
+--trace-mcast-replication=off`)下可复现(需 vcs≥2 才能完成,见上表
+第二行);新 trace 的公平对比对象是新引擎下的旧 trace,而非旧报告。
+
+### 2.2 扫描形状与历史的一致性
 
 | 维度 | 旧报告(vcs=1/lat=1/off) | 本报告(vcs=2/lat=2/serial) |
 |---|---|---|
