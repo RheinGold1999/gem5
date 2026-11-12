@@ -34,20 +34,28 @@ makespan(cycles,repeat=1,serial + tap-real):
 
 ### 2.1 为什么 baseline 比旧报告慢?(1895 → 2456,+30%)
 
-**不可直比**——两份报告差了三件事。逐项归因(s1-a,实测):
+**不可直比**——两份报告差了四件事。逐项归因(s1-a,实测;归因实验必须
+固定 `--no-trace-tap-real`,否则 tap 真实化的代价会混入):
 
 | 配置 | s1-a (cyc) | 差异来源 |
 |---|---|---|
-| 旧报告 baseline(旧 trace + 规则 a/b + 分段引擎) | 1895 | 基准 |
-| 新引擎 + 旧 trace,vcs=1 lat=1 off | **死锁**(11 条 rec 卡住) | 旧 trace 的 306 处 col→row 弯在无类机制下单类 CDG 有环(F17 门禁存在的原因);vcs=1 不可运行 |
-| 新引擎 + 旧 trace,vcs=2 lat=1 off | 2103 | **引擎差 +11%**:规则 a/b(组串行纪律,占旧 makespan 的 40%+)被 after-only 取代、弯从 EJECT 变网内 REWRITE 等的**净效应** |
-| 新引擎 + 新 trace,vcs=1 lat=1 off | 2333 | **trace 重生成 +11%**:XY 化消除了重复双流与 col-first 路径,链路总量下降但交付点分布改变(makespan 由关键路径决定,非总流量) |
-| 新报告 baseline(vcs=2 lat=2 serial) | 2456 | **router_latency 1→2 +5.3%**:每跳 +1 拍 × 平均 3–4 跳 ≈ +3–4 cyc/流 |
+| 旧报告 baseline(旧 trace + 规则 a/b + 旧引擎) | 1895 | 基准 |
+| 新引擎 + 旧 trace,vcs=2 lat=1 off,**虚拟 tap** | **1959** | **引擎净差 +3.4%**(注入纪律/调度器逐字相同;hook 行为差仅来自 XY 转弯 REWRITE、F16 衔接边等) |
+| 新引擎 + 旧 trace,vcs=2 lat=1 off,真实 tap | 2103 | **tap 真实化 +7.5%**(相对上行):144 个 tap 副本真实穿越 local 口,与网内流量争用本地 NI 出口 |
+| 新引擎 + 新 trace,vcs=2 lat=1 off,虚拟 tap | 2333 | **trace 重生成 +19%**:XY 化改变交付点分布与关键路径(makespan 由关键路径决定,非总流量) |
+| 新报告 baseline(vcs=2 lat=2 serial) | 2456 | **latency 1→2 +5.3%** 与 serial 复制(−3.5%)的混合净效应 |
 
-结论:**不是性能回退**,是四个正交变化的叠加。旧数字只有在旧 trace
-+ 旧参数(`--require-xy=off --vcs-per-vnet=1 --router-latency=1
---trace-mcast-replication=off`)下可复现(需 vcs≥2 才能完成,见上表
-第二行);新 trace 的公平对比对象是新引擎下的旧 trace,而非旧报告。
+交叉验证:`final_s1-layer-a`(规则 a/b 时代引擎,**同旧 trace、同 vcs=2**)
+rep1 makespan = 1911 cyc,与旧报告 1895 一致(±1%),锚定了归因基线。
+
+初版归因曾把引擎差算成 +11%——那是把 tap 真实化的代价(当时默认已开)
+误算进了引擎演进;固定 tap 口径后修正为 +3.4%。另发现:**旧 trace 在当前
+引擎 vcs=1 下死锁**(306 处 col→row 弯在无类机制下单类 CDG 有环,F17 门禁
+存在的原因),vcs≥2 才能运行。
+
+结论:**不是性能回退**,是四个正交变化的叠加。tap 真实化是有意为之的
+保真度提升,其代价(+7.5%)是"真实 dir 负载"的一部分——旧报告的 1895
+建立在虚拟投递(少 17.6% 字节的 local 口流量)之上,本不可比。
 
 ### 2.2 扫描形状与历史的一致性
 
