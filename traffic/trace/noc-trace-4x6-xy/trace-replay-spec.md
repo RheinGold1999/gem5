@@ -530,8 +530,25 @@ python3 tools/trace_plan/reconcile_event_log.py \
 | `SwitchAllocator::grantLeg` | 副本腿用自己的 cls 调 `select_free_vc(vnet, cls)`(`OutputUnit` 的类受限分配是 F10 遗产,直接复用) |
 | `NetworkInterface::calculateVC` | 恢复 `trace` 参数:trace 流注入必须从 **class 0(行段)** 起步——否则流可能生在 col 类随后又走行腿(类下降),是论证唯一不能容忍的形态;`vcs_per_vnet==1` 时自动旁路 |
 
-**生效条件**:`--trace-mcast-replication=parallel` **且** `--vcs-per-vnet>=2`
-(1 类时 row/col 共用唯一 VC,类机制退化,回退为 §11.6 的同轴/单 flit 规则)。
+**生效条件与类→VC 映射**:`--trace-mcast-replication ∈ {serial, parallel}`
+**且** `--vcs-per-vnet >= 2` **且为偶数**(driver 强制 fatal;GarnetNetwork
+构造期对绕过 driver 的配置 warn,`grantLeg` 有 panic 兜底)。
+
+**类→VC 映射(offset 相对 vnet base)**:类 0(行腿)占**偶数** offset
+`0,2,4,…`,类 1(列腿)占**奇数** offset `1,3,5,…`;vcs=2·Q 时每类 Q 个 VC
+等深。`select_free_vc`/`has_free_vc(vnet, cls)` 在该类自己的偶/奇 offset 上
+轮询;NI 注入(`calculateVC`)只取偶 offset(流必须生于类0)。
+
+| vcs_per_vnet | 类0(行)可用 VC | 类1(列)可用 VC |
+|---|---|---|
+| 2 | {0} | {1} |
+| 4 | {0, 2} | {1, 3} |
+| 6 | {0, 2, 4} | {1, 3, 5} |
+
+vcs>2 的富余深度让行/列各自吸收更多 credit 往返(s1-a makespan:
+vcs=2 1999k/1988k → vcs=4 1779k/1771k)。offset 2·Q 及以上不存在
+(vcs=2·Q 恰好用满);非 trace 流不受映射影响(cls=-1 无约束)。
+1 类(vcs=1)时类机制退化,回退为 §11.6 的同轴/单 flit 规则。
 编译器的类-CDG 检查(plan 编译时)仍是窗口级正确性证明。
 
 **验证(四窗口,`--vcs-per-vnet=2`)**:
