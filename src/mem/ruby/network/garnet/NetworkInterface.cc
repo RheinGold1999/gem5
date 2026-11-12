@@ -625,19 +625,31 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
     return true ;
 }
 
-// Looking for a free output vc.  SEGMENTED MODE: trace streams never
-// change axis in-flight (bends split the packet), so the per-direction
-// channel DAGs alone make any vcs_per_vnet -- including 1 -- deadlock-free
-// without VC classes; the allocation is unconstrained.
+// Looking for a free output vc.
+// XY-CLASS MODE (trace_mcast_replication == "parallel", vcs_per_vnet >= 2):
+// row legs use VC offset 0, col legs VC offset 1; every stream starts at
+// class 0 (rows first) and only upgrades at a row->col turn, so the class
+// never decreases and the two-class channel graph is acyclic (dateline-style
+// argument; the compiler's class-CDG check validates it per window).
+// Otherwise (segmented mode / replication off) the allocation is
+// unconstrained: trace streams never change axis in-flight, so the
+// per-direction channel DAGs alone make even vcs_per_vnet == 1 safe.
 int
 NetworkInterface::calculateVC(int vnet, bool trace)
 {
-    (void)trace;   // segmented mode: allocation is unconstrained
+    // trace streams must START in the row class (class 0).  At vcs==1 the
+    // single class is both row and col (unconstrained); with >=2 classes the
+    // injection must pick offset 0, otherwise a stream could be born in the
+    // col class and later take a row leg -- a class decrease, which is the
+    // one thing the deadlock argument cannot tolerate.
+    const bool xy_class = trace && m_vc_per_vnet >= 2;
     for (int i = 0; i < m_vc_per_vnet; i++) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;
         if (m_vc_allocator[vnet] == m_vc_per_vnet)
             m_vc_allocator[vnet] = 0;
+        if (xy_class && delta != 0)
+            continue;
 
         if (outVcState[(vnet*m_vc_per_vnet) + delta].isInState(
                     IDLE_, curTick())) {

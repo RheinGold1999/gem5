@@ -288,10 +288,16 @@ SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
     } else {
         outvc = tvc.copies[leg].outvc;
         if (outvc == -1) {
-            outvc = output_unit->select_free_vc(get_vnet(invc), tvc.cls);
+            // each leg allocates its own class: row legs (cls 0) and col legs
+            // (cls 1) live in disjoint VC sets, so a cross-axis replica holds
+            // one VC in each dimension without creating a two-dimensional
+            // wait (the row->col upgrade is the only cross-class edge)
+            outvc = output_unit->select_free_vc(get_vnet(invc),
+                                                tvc.copies[leg].cls);
             panic_if(outvc == -1, "router %d: no free outvc for multicast "
-                     "copy leg %d at outport %d", m_router->get_id(), leg,
-                     outport);
+                     "copy leg %d at outport %d (cls %d)",
+                     m_router->get_id(), leg, outport,
+                     tvc.copies[leg].cls);
             tvc.copies[leg].outvc = outvc;
         }
         dest = tvc.copies[leg].dest;

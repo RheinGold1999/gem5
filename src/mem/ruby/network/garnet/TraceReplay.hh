@@ -81,6 +81,7 @@ class TraceReplay
         int cont = -1;       // global tid of the copy's record
         int next = -1;       // its destination router (one hop from here)
         NetDest net_dest;    // routing-table destination for that hop
+        int cls = -1;        // XY class of this leg (row=0/col=1; -1 = none)
     };
 
     struct HookResult

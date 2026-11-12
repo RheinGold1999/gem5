@@ -389,6 +389,14 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
     for (auto &c : e.conts) {
         m_groups[m_rec_group[c.rec]].fired = true;
     }
+    // XY class of a leg = its axis: row legs (E/W) are class 0, col legs
+    // (N/S) class 1.  A stream only ever upgrades (row->col), so the class
+    // never decreases along any path and the two-class channel graph is
+    // acyclic (validated by the compiler's class-CDG check).  -1 leaves the
+    // allocation unconstrained (segmented mode).
+    const int cls_row = (m_mcast_mode == 2) ? 0 : -1;
+    const int cls_col = (m_mcast_mode == 2) ? 1 : -1;
+
     // which continuation is realized by the in-network rewrite here
     int primary = e.straight_cont;
     if (primary < 0 && e.replicate) {
@@ -399,11 +407,12 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
     }
     if (primary >= 0) {
         const TraceRec &cont = m_recs[primary];
+        const int pdr = cont.next / m_fabric_cols - cont.owner / m_fabric_cols;
         hr.action = HOOK_REWRITE;
         hr.outport = router->traceOutportForNext(cont.next);
         hr.next = cont.next;
         hr.cont = m_rep_base + primary;
-        hr.cls = -1;              // segmented: no VC classes
+        hr.cls = (pdr != 0) ? cls_col : cls_row;
         hr.net_dest = cont.term_dest;
         m_relayRewrites++;
         if (e.replicate) {
@@ -420,6 +429,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
                 ci.cont = m_rep_base + c.rec;
                 ci.next = cp.next;
                 ci.net_dest = cp.term_dest;
+                ci.cls = ((cp.next / m_fabric_cols - cp.owner / m_fabric_cols)
+                          != 0) ? cls_col : cls_row;
                 hr.copies.push_back(ci);
                 m_mcastCopies++;
                 if (m_scheduler->logging()) {

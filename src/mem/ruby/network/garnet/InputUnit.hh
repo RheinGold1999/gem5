@@ -181,6 +181,7 @@ class InputUnit : public Consumer
             int outvc = -1;      // allocated output VC (once the head won SA)
             int dest = -1;       // its next router (one hop from here)
             NetDest net_dest;    // routing-table destination for that hop
+            int cls = -1;        // XY class (row=0 / col=1; -1 = unconstrained)
         };
         std::vector<Copy> copies;
         std::size_t copy_pos = 0;   // number of copies already sent

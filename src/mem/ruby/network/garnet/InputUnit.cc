@@ -143,6 +143,7 @@ InputUnit::wakeup()
                         cp.outport = m_router->traceOutportForNext(c.next);
                         cp.dest = c.next;
                         cp.net_dest = c.net_dest;
+                        cp.cls = c.cls;
                         tvc.copies.push_back(cp);
                     }
                     grant_outport(vc, hr.outport);
