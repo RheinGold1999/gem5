@@ -31,6 +31,39 @@ TraceReplay::TraceReplay()
 }
 
 void
+TraceReplay::deliverLocalTap(Router *router, HookResult &hr, int inport,
+                              flit *t_flit, int rec)
+{
+    GarnetNetwork *net = router->get_net_ptr();
+    if (net->traceTapCopyBuf()) {
+        // Per-input-port copy buffer: the copy is cloned into the FIFO of the
+        // port the tapped stream arrived on.  It rides no copy leg, takes no
+        // out-VC / SA slot / credit, and is read by the local out NI one flit
+        // per buffer per cycle -- so the primary stream behaves exactly as
+        // with taps off.
+        if (router->pushTapCopy(inport, t_flit)) {
+            m_tapLocalDelivered++;
+            m_tapLocalDeliveredBytes += m_recs[rec].bytes;
+        }
+    } else {
+        CopyInfo ti;
+        ti.cont = m_rep_base + rec;
+        ti.next = router->get_id();
+        ti.net_dest = m_local_dest[router->get_id()];
+        ti.cls = -1;              // local port: unconstrained
+        hr.copies.push_back(ti);
+        m_tapLocalDelivered++;
+        m_tapLocalDeliveredBytes += m_recs[rec].bytes;
+    }
+    if (m_scheduler->logging()) {
+        // Hook-time event: TAP_LOCAL records the copy's CREATION, not its
+        // ejection (see the buffer/NI-read stats for the delivery side).
+        m_scheduler->event("TAP_LOCAL", m_rep_base + rec, router->get_id(),
+                           "eject");
+    }
+}
+
+void
 TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
                       int num_routers, RubySystem *rs)
 {
@@ -264,7 +297,8 @@ TraceReplay::windowStart(long rep_base)
 }
 
 TraceReplay::HookResult
-TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
+TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
+     flit *t_flit)
 {
     HookResult hr;
     int rec = (int)(trace_id - m_rep_base);
@@ -364,20 +398,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
             // so in serial mode the local delivery starts in the same cycle
             // as the forward hop and stays aligned with the virtual-tap
             // timing (TAP at ARRIVE, not half a packet later).
-            if (e.tap && m_tap_real) {
-                CopyInfo ti;
-                ti.cont = m_rep_base + rec;
-                ti.next = router->get_id();
-                ti.net_dest = m_local_dest[router->get_id()];
-                ti.cls = -1;              // local port: unconstrained
-                hr.copies.push_back(ti);
-                m_tapLocalDelivered++;
-                m_tapLocalDeliveredBytes += m_recs[rec].bytes;
-                if (m_scheduler->logging()) {
-                    m_scheduler->event("TAP_LOCAL", m_rep_base + rec,
-                                       router->get_id(), "eject");
-                }
-            }
+            if (e.tap && m_tap_real)
+                deliverLocalTap(router, hr, inport, t_flit, rec);
             g.fired = true;   // realized by this rewrite; no re-inject leg
             m_relayRewrites++;
             if (m_scheduler->logging()) {
@@ -447,20 +469,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id)
         // real tap: the Local copy is the FIRST fan-out leg (serial order:
         // local before the network legs), for the same timing reason as the
         // single-continuation path above.
-        if (e.tap && m_tap_real) {
-            CopyInfo ti;
-            ti.cont = m_rep_base + rec;
-            ti.next = router->get_id();
-            ti.net_dest = m_local_dest[router->get_id()];
-            ti.cls = -1;
-            hr.copies.push_back(ti);
-            m_tapLocalDelivered++;
-            m_tapLocalDeliveredBytes += m_recs[rec].bytes;
-            if (m_scheduler->logging()) {
-                m_scheduler->event("TAP_LOCAL", m_rep_base + rec,
-                                   router->get_id(), "eject");
-            }
-        }
+        if (e.tap && m_tap_real)
+            deliverLocalTap(router, hr, inport, t_flit, rec);
         m_relayRewrites++;
         if (e.replicate) {
             // In-router replication: the arriving burst is also copied to
@@ -641,13 +651,16 @@ TraceReplay::regStats(const std::string &prefix)
         ;
     m_tapLocalDelivered
         .name(prefix + ".trace_tap_local_delivered")
-        .desc("trace replay: tap copies ejected through the Local output "
-              "port (trace_tap_real=true)")
+        .desc("trace replay: tap copies delivered locally (trace_tap_real="
+              "true): through the Local output port in perflit/packet mode, "
+              "through the per-input-port copy buffer in copybuf mode (no "
+              "Local port, no VC/credit)")
         ;
     m_tapLocalDeliveredBytes
         .name(prefix + ".trace_tap_local_delivered_bytes")
-        .desc("trace replay: bytes of tap copies ejected through the Local "
-              "output port (trace_tap_real=true)")
+        .desc("trace replay: bytes of the tap copies counted by "
+              "trace_tap_local_delivered (Local port in perflit/packet, "
+              "copy buffer in copybuf)")
         ;
     m_branchLegs
         .name(prefix + ".trace_branch_legs")

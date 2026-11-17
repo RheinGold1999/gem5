@@ -66,6 +66,8 @@ namespace garnet
 {
 
 class Router;
+class GarnetNetwork;
+class flit;
 
 class TraceReplay
 {
@@ -134,7 +136,19 @@ class TraceReplay
 
     // Input-unit hook, invoked once per HEAD/HEAD_TAIL flit of a trace
     // stream (trace_id >= 0) before route computation.
-    HookResult hook(Router *router, int inport, int vc, int trace_id);
+    HookResult hook(Router *router, int inport, int vc, int trace_id,
+                    flit *t_flit);
+
+    // Realize one LOCAL tap copy of record 'rec' at 'router'.  Two
+    // realizations (GarnetNetwork param trace_tap_copybuf):
+    //   * copybuf: clone the copy into the input port's own FIFO; the local
+    //     out NI reads one flit per buffer per cycle in parallel with the
+    //     ordinary Local port, so the copy takes no copy leg / out-VC / SA
+    //     grant / credit (the primary stream keeps no-tap timing);
+    //   * otherwise: append a Local copy leg to hr.copies (the pre-existing
+    //     per-flit / packet realization on the Local output port).
+    void deliverLocalTap(Router *router, HookResult &hr, int inport,
+                         flit *t_flit, int rec);
 
     // Expected flit count of the burst carrying 'tid' (spec 6: the burst
     // completion asserts the arrived flit count against the plan).

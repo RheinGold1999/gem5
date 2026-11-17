@@ -1,0 +1,202 @@
+/*
+ * In-router multicast engine: shared fork buffer + one independent branch
+ * state per fan-out leg.
+ *
+ * Life of a fan-out packet at this router:
+ *   1. the HEAD arrives on an input link; InputUnit peeks it, derives the
+ *      MulticastRoute from the trace plan and asks this unit to admit it.
+ *      Admission reserves the WHOLE packet (flits x branches entries) plus
+ *      the packet / branch / flow descriptors atomically; on failure nothing
+ *      is consumed and the head stays in the input link (its VC credit is not
+ *      returned), so the packet is never partially admitted.
+ *   2. every flit that arrives afterwards is stored once into the fork buffer
+ *      (ref_count = number of branches still owing that flit) and its input-VC
+ *      slot is released immediately.
+ *   3. each branch advances its own read pointer, allocates its own output VC
+ *      when it is ready to send its head, and sends through the unified output
+ *      port arbiter of SwitchAllocator.  A grant that does not turn into a
+ *      send commits nothing.
+ *   4. sending a flit decrements the entry's ref_count; the entry is freed at
+ *      ref_count == 0.  When every branch has sent its TAIL the packet context
+ *      and its reservation are released.
+ *
+ * Nothing here allocates or frees output VCs or credits behind the
+ * OutputUnit's back: `commit()` goes through OutputUnit::select_free_vc /
+ * decrement_credit and the returning downstream credit frees the VC, exactly
+ * like the normal crossbar path.
+ */
+
+#ifndef __MEM_RUBY_NETWORK_GARNET_ROUTER_IN_NETWORK_MULTICASTUNIT_HH__
+#define __MEM_RUBY_NETWORK_GARNET_ROUTER_IN_NETWORK_MULTICASTUNIT_HH__
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "base/statistics.hh"
+#include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/router_in_network/ForkBufferTable.hh"
+#include "mem/ruby/network/garnet/router_in_network/InNetworkTypes.hh"
+#include "mem/ruby/network/garnet/router_in_network/InternalOutputRequest.hh"
+#include "mem/ruby/network/garnet/router_in_network/McastRoute.hh"
+
+namespace gem5
+{
+namespace ruby
+{
+namespace garnet
+{
+
+class Router;
+class flit;
+
+struct MulticastParams
+{
+    bool enabled = false;
+    int buffer_capacity = 64;
+    int max_packet_flits = 32;
+    int max_flows = 16;
+    int max_packets = 32;
+    int max_branches = 8;
+    int flow_buffer_quota = 0;      // 0 = whole buffer
+    int max_outstanding_flits = 0;  // 0 = unlimited
+    int buffer_read_ports = 1;      // reserved for v2; v1 = 1 flit/branch/cycle
+    std::string admission_policy = "full_packet";
+};
+
+/** Per-branch state.  One read pointer per branch -- never shared. */
+struct McBranchState
+{
+    int pkt = -1;
+    int branch_id = 0;
+    int outport = -1;       // configured port (-1: resolve via net_dest)
+    int resolved_outport = -1;
+    int outvc = -1;         // owned output VC (-1: not allocated yet)
+    int vnet = 0;
+    int cls = -1;
+    NetDest net_dest;
+    int dest_router = -1;
+    int trace_id = -1;
+    uint32_t read_index = 0;   // next flit index this branch sends
+    bool head_sent = false;
+    bool tail_sent = false;
+};
+
+struct McPacketState
+{
+    bool valid = false;
+    uint32_t flow = 0;
+    uint32_t length = 0;
+    uint32_t arrived = 0;     // flits stored in the fork buffer
+    uint32_t sent_flits = 0;  // branches x flits already transmitted
+    int inport = -1;
+    int vc = -1;
+    std::vector<McBranchState> branches;
+    std::vector<int> slot_of_flit;  // flit index -> fork buffer slot
+};
+
+class MulticastUnit : public InternalTrafficSource
+{
+  public:
+    MulticastUnit(Router* router, const MulticastParams& params);
+
+    // Called from Router::init(), once every port exists.
+    void init();
+
+    bool enabled() const { return m_params.enabled; }
+    const MulticastParams& params() const { return m_params; }
+
+    InNetKind kind() const override { return InNetKind::Multicast; }
+    bool empty() const override;
+
+    // InternalTrafficSource (unified output-port arbitration)
+    void collectRequests(int outport,
+                         std::vector<InternalOutputRequest>& out,
+                         int max = 1) override;
+    flit* commit(const InternalOutputRequest& req) override;
+
+    // Admission: reserve the whole packet or nothing at all.
+    McAdmitResult admit(uint32_t flow, uint32_t packet_flits, int branches,
+                        int inport, int vc, int& pkt);
+    // The admitted packet's per-branch routing (built by the caller).
+    bool setRoute(int pkt, const MulticastRoute& route);
+
+    // Store one flit of `pkt` (in arrival order).  Ownership of `f` moves to
+    // the fork buffer.  Returns false if the packet is unknown / already full.
+    bool storeFlit(int pkt, flit* f);
+    void noteTailStored(int pkt);
+
+    void sampleStats();
+    void regStats(const std::string& prefix);
+    void collateStats();
+    void resetStats();
+
+    uint64_t flitsSent() const { return m_flits_sent; }
+    uint64_t packetsCompleted() const { return m_packets_completed; }
+
+  private:
+    Router* m_router;
+    MulticastParams m_params;
+    ForkBufferTable m_table;
+
+    std::vector<McPacketState> m_packets;
+    // fork buffer payload storage, parallel to the accounting table's slots
+    std::vector<flit*> m_slot_data;
+
+    // per output port round-robin over the flat branch list
+    std::vector<uint64_t> m_rr_branch;
+    std::vector<std::pair<int, int>> m_branches;   // (packet, branch) flat
+
+    // counters
+    uint64_t m_packets_received = 0;
+    uint64_t m_packets_admitted = 0;
+    uint64_t m_packets_completed = 0;
+    uint64_t m_admission_stall_cycles = 0;
+    uint64_t m_admission_failures = 0;
+    uint64_t m_buffer_stall_cycles = 0;
+    uint64_t m_branch_stall_cycles = 0;
+    uint64_t m_flits_sent = 0;
+    uint64_t m_vc_wait_cycles = 0;
+    uint64_t m_credit_stall_cycles = 0;
+    uint64_t m_refcount_updates = 0;
+    uint64_t m_occupancy_sum = 0;
+    uint64_t m_cycles = 0;
+    uint64_t m_high_watermark = 0;
+
+    void compactBranches();
+    void releasePacket(int pkt);
+    int resolveOutport(const McBranchState& br, int vnet);
+    bool branchReady(const McBranchState& br, const McPacketState& pkt,
+                     uint32_t* flit_index) const;
+
+    // statistics (named with a per-Router prefix in regStats)
+    struct MCStats
+    {
+        statistics::Scalar packets_received;
+        statistics::Scalar packets_admitted;
+        statistics::Scalar packets_completed;
+        statistics::Scalar admission_stall_cycles;
+        statistics::Scalar admission_failures;
+        statistics::Scalar buffer_stall_cycles;
+        statistics::Scalar active_flows;
+        statistics::Scalar active_packets;
+        statistics::Scalar active_branches;
+        statistics::Scalar branch_stall_cycles;
+        statistics::Scalar branch_flits_sent;
+        statistics::Scalar branch_output_vc_wait_cycles;
+        statistics::Scalar branch_credit_stall_cycles;
+        statistics::Scalar buffer_refcount_updates;
+        statistics::Scalar buffer_high_watermark;
+        statistics::Scalar buffer_occupancy_avg;
+        void regStats(const std::string& prefix);
+    };
+    MCStats m_stats;
+};
+
+} // namespace garnet
+} // namespace ruby
+} // namespace gem5
+
+#endif // __MEM_RUBY_NETWORK_GARNET_ROUTER_IN_NETWORK_MULTICASTUNIT_HH__

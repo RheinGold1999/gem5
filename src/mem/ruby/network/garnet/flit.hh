@@ -36,6 +36,7 @@
 
 #include "base/types.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/router_in_network/InNetworkTypes.hh"
 #include "mem/ruby/slicc_interface/Message.hh"
 
 namespace gem5
@@ -73,6 +74,17 @@ class flit
     Tick get_src_delay() { return src_delay; }
 
     void set_outport(int port) { m_outport = port; }
+    // Trace-replay tap copy (perflit mode): marks a copy flit that rides the
+    // Local output port of its router into the dir NI.  Only these flits may
+    // use the widened tap door (GarnetNetwork::traceTapBw): at >=2 flits per
+    // cycle the Local link / NI admit tap copies in parallel, every other
+    // flit keeps the 1 flit/cycle link rate (byte-identical default).
+    bool is_tap_copy() const { return m_tap_copy; }
+    void set_tap_copy(bool on) { m_tap_copy = on; }
+    // Trace-replay per-flit tap copies: a copy of one flit is re-stamped as a
+    // standalone HEAD_TAIL packet so its Local out-VC is released as soon as
+    // the NI acks it (see SwitchAllocator::grantLeg, trace_tap_perflit).
+    void set_type(flit_type t) { m_type = t; }
     void set_time(Tick time) { m_time = time; }
     void set_vc(int vc) { m_vc = vc; }
     void set_route(RouteInfo route) { m_route = route; }
@@ -82,6 +94,18 @@ class flit
     // Router residence measurement: cycle in which this flit was consumed
     // from an input link of the current router (set by InputUnit::wakeup).
     void set_enter_cycle(uint64_t cycle) { m_enter_cycle = cycle; }
+
+    // In-network traffic annotation (router_in_network).  None = ordinary
+    // flit, routed exactly like a stock Garnet flit.  Multicast marks a flit
+    // stored in a fork buffer (only kept while it sits in that buffer; the
+    // emitted replicas are stamped None), Reduction marks a payload or result
+    // flit of a reduction tree.
+    InNetKind get_in_net_kind() const { return m_in_net_kind; }
+    void set_in_net_kind(InNetKind k) { m_in_net_kind = k; }
+    const ReductionPacketMeta& get_red_meta() const { return m_red_meta; }
+    void set_red_meta(const ReductionPacketMeta& m) { m_red_meta = m; }
+    const ReductionFlitMeta& get_red_flit() const { return m_red_flit; }
+    void set_red_flit(const ReductionFlitMeta& m) { m_red_flit = m; }
 
     void increment_hops() { m_route.hops_traversed++; }
     virtual void print(std::ostream& out) const;
@@ -144,6 +168,10 @@ class flit
     flit_type m_type;
     MsgPtr m_msg_ptr;
     int m_outport;
+    bool m_tap_copy = false;
+    InNetKind m_in_net_kind = InNetKind::None;
+    ReductionPacketMeta m_red_meta;
+    ReductionFlitMeta m_red_flit;
     Tick src_delay;
     std::pair<flit_stage, Tick> m_stage;
 };

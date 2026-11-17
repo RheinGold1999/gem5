@@ -32,6 +32,7 @@
 #ifndef __MEM_RUBY_NETWORK_GARNET_0_ROUTER_HH__
 #define __MEM_RUBY_NETWORK_GARNET_0_ROUTER_HH__
 
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <vector>
@@ -46,6 +47,8 @@
 #include "mem/ruby/network/garnet/RoutingUnit.hh"
 #include "mem/ruby/network/garnet/SwitchAllocator.hh"
 #include "mem/ruby/network/garnet/flit.hh"
+#include "mem/ruby/network/garnet/router_in_network/MulticastUnit.hh"
+#include "mem/ruby/network/garnet/router_in_network/ReductionUnit.hh"
 #include "params/GarnetRouter.hh"
 
 namespace gem5
@@ -116,7 +119,8 @@ class Router : public BasicRouter, public Consumer
 
     // ---- trace replay helpers (see TraceReplay.hh) ----
     bool traceEnabled() const;
-    TraceReplay::HookResult traceHook(int inport, int vc, int trace_id);
+    TraceReplay::HookResult traceHook(int inport, int vc, int trace_id,
+                                      flit *t_flit);
     void traceArrival(int inport, int vc, int trace_id);
     int traceExpectedFlits(int trace_id) const;
     // Output port index for one hop toward an adjacent router (the plan's
@@ -128,6 +132,17 @@ class Router : public BasicRouter, public Consumer
 
     int route_compute(RouteInfo route, int inport, PortDirection direction);
     void grant_switch(int inport, flit *t_flit);
+    // In-network (multicast branch / reduction result) flit: the units do
+    // their own out-VC allocation and credit decrement, so the flit is
+    // already stamped (outport/vc/route/ST_) when it is handed to the
+    // crossbar's per-output internal slot.
+    void grant_internal_switch(InNetKind kind, flit *t_flit);
+    // Output port index toward a NetDest destination, using the routing table
+    // (needed for multicast branches whose plan leg does not name a port).
+    int netDestOutport(int vnet, const NetDest& dest);
+
+    MulticastUnit* getMulticastUnit() { return m_multicast_unit.get(); }
+    ReductionUnit* getReductionUnit() { return m_reduction_unit.get(); }
     // Record the residence latency (in cycles) of one flit inside this
     // router: from the cycle its flit was consumed off an input link
     // (enter, InputUnit::wakeup) to the cycle it traversed the crossbar
@@ -147,6 +162,16 @@ class Router : public BasicRouter, public Consumer
             cycles > 65535 ? 65535 : (uint16_t)cycles);
     }
     void schedule_wakeup(Cycles time);
+
+    // ---- trace_tap_copybuf: per-input-port tap-copy FIFOs -----------------
+    // A local tap copy is cloned into the FIFO of the input port that carried
+    // the tapped stream (Router::pushTapCopy, called from the trace hook).
+    // Each cycle the local out NI reads ONE flit out of EVERY non-empty FIFO
+    // (Router::drainTapCopy), in parallel with the ordinary 1 flit/cycle Local
+    // port; copies take no copy leg, out-VC, SA grant or credit, so the
+    // primary stream is never held by a pending copy.
+    bool pushTapCopy(int inport, flit *t_flit);
+    void drainTapCopy();
 
     std::string getPortDirectionName(PortDirection direction);
     void printFaultVector(std::ostream& out);
@@ -183,14 +208,38 @@ class Router : public BasicRouter, public Consumer
     std::vector<std::shared_ptr<InputUnit>> m_input_unit;
     std::vector<std::shared_ptr<OutputUnit>> m_output_unit;
 
+    // trace_tap_copybuf: one copy FIFO per input port (flits cloned at hook
+    // time, read out by the local out NI one per buffer per cycle).
+    std::vector<std::deque<flit *>> m_tap_copy_fifos;
+
+    // router_in_network: shared fork buffer (multicast) and reduction tree
+    // engine.  Both are always constructed but inert unless the matching
+    // param is enabled, so the disabled path is the stock router exactly.
+    std::unique_ptr<MulticastUnit> m_multicast_unit;
+    std::unique_ptr<ReductionUnit> m_reduction_unit;
+
     // Statistical variables required for power computations
     statistics::Scalar m_buffer_reads;
     statistics::Scalar m_buffer_writes;
 
     statistics::Scalar m_sw_input_arbiter_activity;
     statistics::Scalar m_sw_output_arbiter_activity;
+    // trace_tap_perflit: copy legs that won SA but found no free Local out-VC
+    // and were retried (a real backpressure point of the per-flit release).
+    statistics::Scalar m_sw_perflit_tap_retries;
+
+    // trace_tap_bw (1 + N): ordinary flits that lost the out-VC race to a tap
+    // copy granted in the same cycle and were retried.
+    statistics::Scalar m_sw_primary_vc_retries;
 
     statistics::Scalar m_crossbar_activity;
+
+    // router_in_network unified output arbitration: internal (multicast
+    // branch / reduction result) requests and their grants, per class.
+    statistics::Scalar m_out_arb_internal_requests;
+    statistics::Scalar m_out_arb_multicast_grants;
+    statistics::Scalar m_out_arb_reduction_grants;
+    statistics::Scalar m_out_arb_internal_stall_cycles;
 
     // Per-flit router residence latency (enter -> leave), exposed as
     // routers<i>.flit_router_latency_{count,max,median,p75} in

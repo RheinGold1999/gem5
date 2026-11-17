@@ -79,6 +79,45 @@ Router::Router(const Params &p)
     m_flit_lat_count = 0;
     m_flit_lat_max = 0;
     m_flit_lat_samples.clear();
+
+    // ---- router_in_network units -----------------------------------------
+    // Constructed always, enabled by params.  With both params off they are
+    // inert: no flit carries InNetKind != None, so no code path consults
+    // them and the router behaves exactly like stock Garnet.
+    MulticastParams mp;
+    mp.enabled = p.enable_multicast;
+    mp.buffer_capacity = p.multicast_buffer_capacity;
+    mp.max_packet_flits = p.multicast_max_packet_flits;
+    mp.max_flows = p.multicast_max_flows;
+    mp.max_packets = p.multicast_max_packets;
+    mp.max_branches = p.multicast_max_branches;
+    mp.flow_buffer_quota = p.multicast_flow_buffer_quota;
+    mp.max_outstanding_flits = p.multicast_max_outstanding_flits;
+    mp.buffer_read_ports = p.multicast_buffer_read_ports;
+    mp.admission_policy = p.multicast_admission_policy;
+    m_multicast_unit = std::make_unique<MulticastUnit>(this, mp);
+
+    ReductionParams rp;
+    rp.enabled = p.enable_reduction;
+    rp.max_contexts = p.reduction_max_contexts;
+    rp.operand_buffer_bytes = p.reduction_operand_buffer_bytes;
+    rp.max_packet_flits = p.reduction_max_packet_flits;
+    rp.max_contributors = p.reduction_max_contributors;
+    rp.enable_local_contributor = p.reduction_enable_local_contributor;
+    if (rp.enabled && !p.reduction_tree_config.empty()) {
+        std::string err;
+        if (!parseReductionTreeConfig(p.reduction_tree_config, rp.trees, err))
+            fatal("Router %d: bad reduction_tree_config: %s", m_id, err);
+    }
+    m_reduction_unit = std::make_unique<ReductionUnit>(this, rp);
+
+    // The multicast branches ride class-separated output VCs (row legs own
+    // the even offsets, column legs the odd ones), which needs an even
+    // vcs_per_vnet >= 2; at 1 there is no class to separate them with.
+    fatal_if(p.enable_multicast &&
+             (m_vc_per_vnet < 2 || (m_vc_per_vnet % 2) != 0),
+             "enable_multicast requires an even vcs_per_vnet >= 2 (got %d)",
+             m_vc_per_vnet);
 }
 
 void
@@ -88,6 +127,8 @@ Router::init()
 
     switchAllocator.init();
     crossbarSwitch.init();
+    m_multicast_unit->init();
+    m_reduction_unit->init();
 }
 
 void
@@ -116,6 +157,17 @@ Router::wakeup()
 
     // Switch Traversal
     crossbarSwitch.wakeup();
+
+    // trace_tap_copybuf: the local out NI reads every copy buffer once per
+    // cycle (one flit per buffer), in parallel with the ordinary Local port.
+    if (m_network_ptr->traceTapCopyBuf())
+        drainTapCopy();
+
+    // router_in_network occupancy sampling.  Router::wakeup is event driven,
+    // so these averages are over active wakeups (documented in the unit
+    // stats description), not over all simulated cycles.
+    m_multicast_unit->sampleStats();
+    m_reduction_unit->sampleStats();
 }
 
 void
@@ -184,9 +236,10 @@ Router::traceEnabled() const
 }
 
 TraceReplay::HookResult
-Router::traceHook(int inport, int vc, int trace_id)
+Router::traceHook(int inport, int vc, int trace_id, flit *t_flit)
 {
-    return m_network_ptr->traceReplay()->hook(this, inport, vc, trace_id);
+    return m_network_ptr->traceReplay()->hook(this, inport, vc, trace_id,
+                                       t_flit);
 }
 
 int
@@ -247,6 +300,77 @@ Router::grant_switch(int inport, flit *t_flit)
     crossbarSwitch.update_sw_winner(inport, t_flit);
 }
 
+
+bool
+Router::pushTapCopy(int inport, flit *head)
+{
+    assert(m_network_ptr->traceTapCopyBuf());
+    // `head` is the head flit of the tapped stream at this input port (the
+    // hook is called after it was consumed off the input VC, so the caller
+    // hands the flit over instead of peeking -- peeking an empty VC there
+    // would read a garbage pointer).
+    if (head == nullptr || inport < 0 ||
+        inport >= (int)m_input_unit.size())
+        return false;
+    if (m_tap_copy_fifos.size() < m_input_unit.size())
+        m_tap_copy_fifos.resize(m_input_unit.size());
+
+    std::deque<flit *> &fifo = m_tap_copy_fifos[inport];
+    if ((int)fifo.size() >= m_network_ptr->traceTapCopyBufDepth()) {
+        // A copy never back-pressures the primary stream: the FIFO drops.
+        m_network_ptr->noteTapCopyDropped();
+        return false;
+    }
+
+    // The copy is a standalone HEAD_TAIL flit carrying its OWN Message: it
+    // must not alias the primary stream's message, which keeps travelling.
+    MsgPtr om = head->get_msg_ptr();
+    flit *copy = head->clone(om ? om->clone() : MsgPtr());
+    copy->set_type(HEAD_TAIL_);
+    copy->set_tap_copy(true);
+    // Stamp the hook cycle: this is also the arrival time the NI read latency
+    // is measured from.
+    copy->set_enqueue_time(curTick());
+    fifo.push_back(copy);
+    m_network_ptr->noteTapCopyQueued((int)fifo.size());
+    // Drain one flit per buffer per cycle: make sure this router wakes up.
+    schedule_wakeup(Cycles(1));
+    return true;
+}
+
+void
+Router::drainTapCopy()
+{
+    // This IS the local out NI reading the copy buffers: one flit out of every
+    // non-empty input-port FIFO per cycle, in parallel with (and independent
+    // of) the ordinary 1 flit/cycle Local port.  The copy leaves the system
+    // here -- it takes no out-VC, no credit and no protocol-buffer slot, so
+    // the primary stream cannot be delayed by a pending copy.
+    bool pending = false;
+    for (int inport = 0; inport < (int)m_tap_copy_fifos.size(); inport++) {
+        std::deque<flit *> &fifo = m_tap_copy_fifos[inport];
+        if (fifo.empty())
+            continue;
+        flit *copy = fifo.front();
+        if (copy->get_enqueue_time() >= curTick()) {
+            // Hooked this very cycle: the NI read slot is one per cycle, so
+            // the earliest read is the next one (latency >= 1 cycle).
+            pending = true;
+            continue;
+        }
+        fifo.pop_front();
+        const int bytes = copy->msgSize;
+        const Tick latency = ticksToCycles(curTick() -
+                                           copy->get_enqueue_time());
+        m_network_ptr->noteTapCopyRead(bytes, latency);
+        delete copy;
+        if (!fifo.empty())
+            pending = true;  // one flit per buffer per cycle
+    }
+    if (pending)
+        schedule_wakeup(Cycles(1));
+}
+
 void
 Router::schedule_wakeup(Cycles time)
 {
@@ -294,6 +418,21 @@ Router::regStats()
         .flags(statistics::nozero)
     ;
 
+    m_sw_perflit_tap_retries
+        .name(name() + ".sw_perflit_tap_retries")
+        .flags(statistics::nozero)
+        .desc("trace_tap_perflit: copy legs that won SA but had no free "
+              "Local out-VC and were retried this cycle")
+    ;
+
+    m_sw_primary_vc_retries
+        .name(name() + ".sw_primary_vc_retries")
+        .flags(statistics::nozero)
+        .desc("trace_tap_bw (1 + N): ordinary-slot flits that won SA but "
+              "found no free out-VC because a tap copy took the last one in "
+              "the same cycle; the grant is retried next cycle")
+    ;
+
     m_flit_router_latency_count
         .name(name() + ".flit_router_latency_count")
     ;
@@ -309,6 +448,32 @@ Router::regStats()
     m_flit_router_latency_p75
         .name(name() + ".flit_router_latency_p75")
     ;
+
+    m_out_arb_internal_requests
+        .name(name() + ".out_arb_internal_requests")
+        .flags(statistics::nozero)
+        .desc("router_in_network: multicast/reduction requests offered to an "
+              "output port, summed over the cycle-rotating class arbitration")
+    ;
+    m_out_arb_multicast_grants
+        .name(name() + ".out_arb_multicast_grants")
+        .flags(statistics::nozero)
+    ;
+    m_out_arb_reduction_grants
+        .name(name() + ".out_arb_reduction_grants")
+        .flags(statistics::nozero)
+    ;
+    m_out_arb_internal_stall_cycles
+        .name(name() + ".out_arb_internal_stall_cycles")
+        .flags(statistics::nozero)
+        .desc("router_in_network: internal grant attempts that found no "
+              "out-VC/credit and were retried (Grant != Send evidence)")
+    ;
+
+    if (m_multicast_unit->enabled())
+        m_multicast_unit->regStats(name());
+    if (m_reduction_unit->enabled())
+        m_reduction_unit->regStats(name());
 }
 
 void
@@ -324,7 +489,15 @@ Router::collateStats()
     m_sw_input_arbiter_activity = switchAllocator.get_input_arbiter_activity();
     m_sw_output_arbiter_activity =
         switchAllocator.get_output_arbiter_activity();
+    m_sw_perflit_tap_retries = switchAllocator.get_perflit_tap_retries();
+    m_sw_primary_vc_retries = switchAllocator.get_primary_vc_retries();
     m_crossbar_activity = crossbarSwitch.get_crossbar_activity();
+
+    m_out_arb_internal_requests = switchAllocator.get_internal_requests();
+    m_out_arb_multicast_grants = switchAllocator.get_multicast_grants();
+    m_out_arb_reduction_grants = switchAllocator.get_reduction_grants();
+    m_out_arb_internal_stall_cycles =
+        switchAllocator.get_internal_stall_cycles();
 
     m_flit_router_latency_count = m_flit_lat_count;
     m_flit_router_latency_max =
@@ -339,6 +512,9 @@ Router::collateStats()
         m_flit_lat_count ? quantile(s, 0.5) : 0;
     m_flit_router_latency_p75 =
         m_flit_lat_count ? quantile(s, 0.75) : 0;
+
+    m_multicast_unit->collateStats();
+    m_reduction_unit->collateStats();
 }
 
 void
@@ -354,6 +530,29 @@ Router::resetStats()
     m_flit_lat_count = 0;
     m_flit_lat_max = 0;
     m_flit_lat_samples.clear();
+
+    m_multicast_unit->resetStats();
+    m_reduction_unit->resetStats();
+}
+
+void
+Router::grant_internal_switch(InNetKind kind, flit *t_flit)
+{
+    // The units already own the out-VC (allocated, credit decremented) and
+    // have stamped outport/vc/route/ST_ on the flit; here it just enters its
+    // output port's internal crossbar slot.  kind is kept for accounting /
+    // future per-class slots.
+    (void)kind;
+    assert(t_flit->get_outport() >= 0 &&
+           t_flit->get_outport() < get_num_outports());
+    crossbarSwitch.update_sw_winner_internal(t_flit->get_outport(), t_flit);
+    schedule_wakeup(Cycles(1));
+}
+
+int
+Router::netDestOutport(int vnet, const NetDest& dest)
+{
+    return routingUnit.lookupRoutingTable(vnet, dest);
 }
 
 void

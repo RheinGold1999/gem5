@@ -1,0 +1,450 @@
+# In-router multicast + in-network reduction (Garnet) — implementation notes
+
+Status: implemented on branch `multicast-reduction-router`, validated on the
+default trace `traffic/trace/noc-trace-4x6-xy/` (4 windows), unit-tested on
+the host for both bookkeeping tables and the operator library.
+
+Two independent switches, both default **off**:
+
+| switch | effect when off |
+|---|---|
+| `--enable-multicast` | every flit takes the stock Garnet path (normal crossbar request only); the fork buffer / branch machinery does not exist at runtime |
+| `--enable-reduction` | no reduction input port is claimed, no operand buffer is allocated; normal flits are untouched |
+
+Both off ⇒ the router is bit-identical to the pre-change Garnet router. This
+is verified below (all four trace windows reproduce the reference makespan
+and the reference per-link flit counts exactly).
+
+## 1. Module map
+
+| file | role |
+|---|---|
+| `src/mem/ruby/network/garnet/router_in_network/InNetworkTypes.hh` | `InNetKind`, `ReductionPacketMeta`, `ReductionFlitMeta`, tree-config grammar + validator, `InNetPayloadBytes = 32` |
+| `.../ForkBufferTable.hh` | pure full-packet admission / reservation / refcount bookkeeping (host-testable) |
+| `.../ReductionTable.hh` | pure reduction context / operand-slot / compute-once bookkeeping (host-testable) |
+| `.../ReductionOp.hh` | generic operator library (int + float, defined semantics) |
+| `.../McastRoute.hh` | gem5-side fan-out descriptor (`MulticastBranch`, `MulticastRoute`) |
+| `.../InternalOutputRequest.hh` | the single request type the per-output arbiter serves (`InternalTrafficSource`) |
+| `.../MulticastUnit.{hh,cc}` | shared fork buffer engine: admission, store/refcount, per-branch independent send, out-VC allocation, stats |
+| `.../ReductionUnit.{hh,cc}` | reduction engine: tree config resolution, contributor matching, operator, result emission, stats |
+| `InputUnit.{hh,cc}` | consume-side integration: peek→admit/backpressure for multicast heads, contributor path for reduction flits, per-flit credit return |
+| `SwitchAllocator.{hh,cc}` | unified per-output-port arbitration across normal / multicast / reduction |
+| `CrossbarSwitch.{hh,cc}` | two extra per-port switch buffers for internally generated flits |
+| `Router.{hh,cc}` | owns both units, `grant_internal_switch()`, `netDestOutport()`, parameter plumbing, stats |
+| `flit.{hh,cc}` | `InNetKind` + reduction metadata fields (copied by `clone()`) |
+| `GarnetNetwork.py`, `GarnetRouter`, `configs/network/Network.py` | SimObject params + CLI options |
+| `tests/router_in_network/*.cc` | host unit tests (no gem5 binary needed) |
+| `tools/trace_plan/check_link_flits.py` | per-link flit fidelity check (runtime vs the compiled window) |
+
+## 2. Multicast engine
+
+### 2.1 What engages it
+
+Engagement is driven by the trace hook, and only there: a **head flit whose
+`HookResult.copies` is non-empty** (i.e. exactly the streams that previously
+used `TraceVc` replication). Every other flit — body/tail of a
+non-fan-out packet, all synthetic traffic, all cross-die traffic — takes the
+stock path untouched.
+
+Because admission must be decided *before* the head is popped (a rejected
+head must stay in the input VC and must **not** return upstream credit), the
+head is `peekLink()`-ed. The hook result is computed once and cached per
+`(inport, vc)` in `InputUnit::m_mc_plan`; the hook has side effects
+(`TraceReplay::deliverLocalTap` logs `TAP_LOCAL`, copybuf FIFO push), so it
+must not run twice for the same head [m00298+ summary: reuse condition is
+`plan.valid && plan.trace_id == tid`].
+
+### 2.2 Data structures
+
+Three levels, exactly as specified:
+
+* `ForkBufferTable::FlowCtx {id, used, quota, packets}` — `flow_id` is the
+  source NI id in v1.
+* `ForkBufferTable::PacketCtx {flow, length, reserved, arrived, branches,
+  inport, vc, entries[]}`.
+* `McBranchState {pkt, branch_id, outport, resolved_outport, outvc, vnet,
+  cls, net_dest, dest_router, trace_id, read_index, head_sent, tail_sent}` —
+  **one read pointer per branch**, never shared. Branch 0 is the primary
+  continuation, branches 1..N the copies.
+
+Entry: `{valid, packet, flit_index, ref_count}`; `ref_count` = number of
+branches that must still send that flit. An entry is freed only when
+`ref_count` reaches 0 (`dropRef()` decrements only on a real send).
+
+`MulticastRoute` is built by `InputUnit` from the hook result:
+`packet_flits = traceExpectedFlits(header's record)`; every copy leg must
+have the same `traceExpectedFlits()` (panic otherwise — a shared fork buffer
+cannot serve different lengths).
+
+### 2.3 Admission (full-packet, atomic)
+
+`ForkBufferTable::admit(flow, flits, branches, inport, vc, &pkt)` checks, in
+order, and **before touching any state**:
+
+1. `0 < flits <= multicast_max_packet_flits` (`BadPacketLength`),
+2. `branches >= 1` (`NoBranch`),
+3. `flits*branches <= multicast_max_outstanding_flits` when that cap is
+   non-zero (`TooManyOutstanding`),
+4. per-flow quota (`FlowQuota`), including the "new flow cannot fit its own
+   packet into the quota" case,
+5. `used + reserved + flits <= multicast_buffer_capacity` (`NoEntries`),
+6. packet context slots (`NoPacketSlot`), branch slots (`NoBranchSlot`),
+   flow slots (`NoFlowSlot`).
+
+Only then is everything committed at once, so a failure leaves the table
+untouched — no partial packet. On failure `InputUnit` keeps the head in the
+link, returns no credit, and re-schedules itself one cycle later; the cached
+plan is reused (head-of-line blocking on that VC is accepted by design).
+
+`multicast_max_packet_flits` is a hard limit: a longer packet is refused
+(`BadPacketLength`), never silently truncated or partially admitted.
+
+### 2.4 Storing flits and credit flow
+
+`InputUnit` stores the head **and** every body/tail of an admitted packet
+into the fork buffer as they arrive (`storeFlit` moves ownership) and returns
+the upstream credit **immediately, one credit per flit**. There is no
+wait-for-branch condition on the input side: input VC occupancy is
+decoupled from branch progress by construction (that is what the shared fork
+buffer buys).
+
+Order matters: `setRoute()` (which installs the branch descriptors) runs
+before the first `storeFlit()`, because `storeFlit` sets the entry's
+`ref_count` from `branches.size()`.
+
+### 2.5 Branch send (independent, Garnet-conformant)
+
+Each branch advances its own `read_index` when it is ready. A branch:
+
+* allocates its **own output VC only at send time** (`select_free_vc(vnet,
+  cls)`) — never pre-reserved at admission,
+* waits independently when there is no free VC (counted in
+  `branch_output_vc_wait_cycles`) or no downstream credit (`branch_credit_stall_cycles`),
+* emits a clone of the flit with the branch's own route/outport and the
+  branch's class, and keeps the out-VC until its TAIL (normal Garnet
+  down-stream free-VC protocol; the branch never bypasses VC allocation).
+
+The copy branches clone the `Message` (`msg->clone()`); the primary keeps the
+original `MsgPtr`. This mirrors the existing per-replica tap reasoning: gem5
+message enqueue/dequeue bookkeeping is per clone.
+
+`outport == -1` in a branch descriptor means "resolve with the routing
+table" (`Router::netDestOutport(vnet, net_dest)`), which is required for
+Local legs (a router may have several local ports).
+
+### 2.6 Output-VC / credit lifetime (multicast)
+
+```
+input VC: head..tail consumed  -> credit returned per flit (immediate)
+fork buffer entry: ref_count = #branches, freed at 0 (last branch's send)
+branch out-VC: allocated at first send of that branch, held to its TAIL,
+               credit consumed per flit (decrement_credit), freed by the
+               downstream free-VC path as in stock Garnet
+packet context: released when every branch has sent its TAIL
+```
+
+## 3. Reduction engine
+
+### 3.1 Tree configuration
+
+`--reduction-tree-config` is a `;`-separated list of records:
+
+```
+tree=<id>,router=<r>,rank=<n>,parent=<port|->,parent_router=<r|->,children=<p1|p2|...|->,local=<0|1>
+```
+
+Example (2-level tree, root at router 0):
+
+```
+tree=0,router=0,rank=0,parent=-,parent_router=-,children=East,local=0;
+tree=0,router=1,rank=1,parent=West,parent_router=0,children=-,local=1
+```
+
+Validation in `parseReductionTreeConfig()` and `ReductionUnit::init()`:
+
+* exactly one root (`parent_router=-`) per tree, unique router per tree,
+* the parent must exist in the tree and `parent.rank < entry.rank`
+  (a per-tree acyclic ordering — **not** a whole-NoC deadlock proof, see §6),
+* port names are `PortDirection` strings (`Local`/`East`/`West`/`North`/
+  `South`) plus an optional trailing occurrence index (`Local1`),
+* a non-root's `parent_port` must physically point toward its parent router
+  (`traceOutportForNext(parent_router)`), else the router fatals,
+* a non-root must have at least one child port or `local=1`,
+* the root emits through its **Local** output port.
+
+Everything is resolved once at `init()`; a bad config fatals at
+configuration time, not at runtime.
+
+### 3.2 Context key and lifecycle
+
+Key = `(tree_id, reduction_id, epoch)`. `ReductionTable::find()` returns the
+context index, `-1` (new), or `-2` when the same `(tree, id)` exists with a
+different epoch — an epoch mismatch is an error, never a mix-in.
+
+States: `Collecting → ReadyToEmit → Emitting → Complete` (plus `Error`).
+Several operations may be in flight concurrently (`reduction_max_contexts`).
+
+### 3.3 Whole-operation reservation
+
+`begin()` reserves, up front,
+`payload_flits * payload_bytes * n_contributors + payload_flits *
+payload_bytes` (operands + result space). If it does not fit, the **first**
+flit is refused (`RedContributeResult::Backpressure`) and the input VC keeps
+back-pressuring — the operation is never partially accepted.
+
+### 3.4 Contributor path (input VC released immediately)
+
+`InputUnit::inNetPreConsume()` sees `InNetKind::Reduction` on a port that is
+a configured child (or the local contributor) and calls
+`ReductionUnit::contribute()`. On `Stored` the flit is consumed and its
+credit returned **at once** — the input VC never waits for the other
+contributors, the operator, or the result. On `Backpressure` the flit stays
+in the link and the input VC is not credited. On `Dropped` (error: duplicate
+contributor, out-of-range index, epoch mismatch) the flit is consumed and
+counted, because a protocol error must not wedge the router.
+
+Contributions may arrive in any cycle and any order. A slot computes only
+when `received_mask == expected_source_mask` (all configured contributors
+for that payload index), in **ascending source-slot order**, so a result is
+reproducible for a fixed tree (float results are order-sensitive;
+`combineBuffers()` is explicit about it).
+
+### 3.5 Operators (`ReductionOp.hh`)
+
+Integer: `Sum Prod Min Max BitAnd BitOr BitXor` over `UInt8/16/32/64`,
+`Int8/16/32/64`; float: `Sum Prod Min Max` over `Float32/Float64`.
+
+Defined semantics (all unit-tested):
+
+* integer `Sum`/`Prod` wrap through the unsigned counterpart
+  (`std::make_unsigned` + `memcpy`) — no C++ UB; `Min`/`Max` are signed,
+* float `Sum`/`Prod` propagate quiet NaN if any operand is NaN; `inf`
+  follows IEEE arithmetic,
+* float `Min`/`Max` are `std::fmin`/`std::fmax` with an explicit signed-zero
+  tie-break (`min(-0,+0) = -0`, `max(-0,+0) = +0`) so the result does not
+  depend on libm,
+* `opSupportsType()` rejects bitwise ops on float types (the config check
+  refuses such an operation rather than silently doing something).
+
+### 3.6 Result emission
+
+Results are emitted only from `ReadyToEmit`/`Emitting`, one payload flit per
+grant, each allocating its own out-VC **when it is ready** (not while
+waiting). The result flit carries `ReductionPacketMeta{is_result=true}` +
+`ReductionFlitMeta{flit_index, valid_bytes, payload[32]}`, is stamped
+`InNetKind::Reduction` while in the router, and is sent out the parent port
+(root: the Local port) through the unified arbiter. The context is released
+as soon as the last result flit has been committed to the switch — it is not
+held for downstream free-VC credit.
+
+## 4. Unified output-port arbitration
+
+One arbiter per output port, at most **one grant per port per cycle**, over
+three request classes:
+
+1. normal flits (`SwitchAllocator::arbitrate_inports` requests),
+2. multicast branch sends (`MulticastUnit::collectRequests`),
+3. reduction result sends (`ReductionUnit::collectRequests`).
+
+Class arbitration is round-robin per port (`m_internal_rr[port] % 3`: normal-
+first / multicast-first / reduction-first, rotated each cycle) and internally
+round-robin over the eligible requesters (inport for normal, branch for
+multicast, context for reduction). A normal request is only granted while the
+ordinary switch slot is free; internal requests never use the tap-copy slots
+(`--trace-tap-bw`).
+
+Eligibility for an internal request requires a valid flit, VC ownership
+(already allocated by the unit or allocatable now), downstream credit, and
+OutputUnit acceptance. The grant/send/commit split of the spec is realised as
+follows: `collectRequests()` only *offers* a request; `grantInternal()`
+re-checks eligibility and calls `commit()`, which performs
+`select_free_vc`/`decrement_credit`/`grant_switch`/`advance_stage(ST_)` in one
+step. `commit()` returns `nullptr` on a failed re-check and the request is
+dropped **without** advancing the read pointer, the refcount or the
+round-robin state — so “granted but not sent” never commits. In this
+synchronous call chain Grant == Send == Commit; the separation is explicit in
+the code so a future pipelined arbiter cannot silently lose the distinction.
+
+The OutputUnit remains the owner of out-VC state and credits; no unit touches
+out-VC state directly.
+
+## 5. Configuration reference
+
+| option | default | meaning |
+|---|---|---|
+| `--enable-multicast` | off | enable the fork-buffer engine |
+| `--multicast-buffer-capacity` | 64 | shared fork buffer entries |
+| `--multicast-max-packet-flits` | 32 | hard max packet length (flits) |
+| `--multicast-max-flows` | 16 | concurrent flows |
+| `--multicast-max-packets` | 32 | concurrent packet contexts |
+| `--multicast-max-branches` | 8 | concurrent branch descriptors |
+| `--multicast-flow-buffer-quota` | 0 | per-flow quota (0 = whole buffer) |
+| `--multicast-max-outstanding-flits` | 0 | per-packet cap `length*branches` (0 = unlimited) |
+| `--multicast-buffer-read-ports` | 1 | reserved for v2; v1 = 1 flit/branch/cycle |
+| `--multicast-admission-policy` | full_packet | v1 supports `full_packet` only (fatal otherwise) |
+| `--enable-reduction` | off | enable the reduction engine |
+| `--reduction-max-contexts` | 8 | concurrent operations |
+| `--reduction-operand-buffer-bytes` | 4096 | operand + result buffer bytes |
+| `--reduction-max-packet-flits` | 32 | payload flits per operation |
+| `--reduction-max-contributors` | 8 | source slots per tree node |
+| `--reduction-tree-config` | "" | tree records, see §3.1 |
+| `--reduction-enable-local-contributor` | off | allow `local=1` nodes |
+
+Additional fatal checks: `--enable-multicast` requires an **even**
+`--vcs-per-vnet >= 2` (branch legs are class-separated: row legs use the even
+VC offsets of a vnet, column legs the odd ones).
+
+## 6. Deadlock analysis
+
+Resource graph per flit: input VC → shared fork buffer entry → branch →
+output VC → downstream input VC. The additions do not create a new cycle
+*inside* the router:
+
+* input VC → fork buffer is strictly downstream (credit returned at store,
+  never after branch progress), so it cannot depend on the branch side;
+* the fork buffer is not a shared resource between packets that could be held
+  while waiting for a downstream VC: a branch only *waits* on a resource it
+  does not yet own (free out-VC / credit), and it never holds an out-VC while
+  waiting for another one — one branch, one VC, allocated at send time;
+* reduction results use the same out-VC/credit path and release their operand
+  reservation only after the result is committed, so they cannot hold operand
+  space while waiting for output resources beyond their own emission.
+
+System-level hazards and how they are handled:
+
+* **HOL on the input VC** (multicast head refused): the VC stalls, which can
+  block other flows sharing it. Mitigation implemented: the refusal is
+  local to one `(inport, vc)` and the router re-schedules every cycle; the
+  spec's escape-VC/VNet-isolation options are not needed for the measured
+  traces (admission failures were 0 on all four windows).
+* **Output-VC/credit dependency**: the arbiter grants at most one request per
+  port per cycle across the three classes and never grants a request that
+  cannot immediately consume credit; the normal class is not starved (the
+  class order rotates, and a cycle with no normal grant still feeds the
+  starvation probe).
+* **Per-tree rank ordering** (`parent.rank < child.rank`) is validated, but
+  as the spec states it is *only* a single-tree acyclicity argument — not a
+  whole-NoC proof. The four trace windows and the synthetic smoke runs show
+  no deadlock; that is evidence, not proof. A general proof would need the
+  escape-VC / dedicated-VNet construction listed in the spec.
+
+## 7. Statistics
+
+Per router, registered only when the corresponding engine is enabled (so a
+both-off run has no extra stats and `stats.txt` is unchanged):
+
+Multicast: `multicast_packets_received|admitted|completed`,
+`multicast_admission_failures`, `multicast_admission_stall_cycles`,
+`multicast_buffer_stall_cycles`, `multicast_buffer_high_watermark`,
+`multicast_buffer_occupancy_avg`, `multicast_buffer_refcount_updates`,
+`multicast_active_flows|packets|branches`, `multicast_branch_stall_cycles`,
+`multicast_branch_flits_sent`, `multicast_branch_output_vc_wait_cycles`,
+`multicast_branch_credit_stall_cycles`.
+
+Reduction: `reduction_operations_received|completed`,
+`reduction_compute_count`, `reduction_context_occupancy_avg`,
+`reduction_context_stall_cycles`, `reduction_contributor_wait_cycles`,
+`reduction_operand_buffer_occupancy|reserved`,
+`reduction_output_flits`, `reduction_output_vc_wait_cycles`,
+`reduction_output_credit_stall_cycles`,
+`reduction_operation_errors`, `reduction_duplicate_contributor_errors`.
+
+Arbiter (router level): `out_arb_internal_requests`,
+`out_arb_multicast_grants`, `out_arb_reduction_grants`,
+`out_arb_internal_stall_cycles`.
+
+## 8. Assertions (always on)
+
+Fork buffer: `used + reserved <= capacity`; `ref_count > 0` on drop and
+`<= branch count`; an entry is freed only at `ref_count == 0`; no `store()`
+without a reservation; `store()` never overwrites a stored flit;
+`releasePacket()` only after every stored entry is free (unused reservations
+are returned to the pool, so an aborted packet cannot leak capacity).
+
+Reduction: unique context key; no duplicate contribution to one
+(index, slot); index in range; the operator runs only on the full mask;
+`takeResult()` only from `READY_TO_EMIT`/`EMITTING`; the emit index only
+increases; epoch mismatch never mixes; reservations are all released.
+
+Arbiter: at most one successful send per port per cycle; internal requests
+only when the unit is enabled and holds an eligible branch/context; a failed
+commit neither advances the read pointer/refcount nor the round-robin state;
+credits are consumed exactly once per flit.
+
+## 9. Validation
+
+### 9.1 Host unit tests (no gem5 build needed)
+
+```
+g++ -std=c++17 -O2 -I src -o /tmp/t_fork  tests/router_in_network/test_fork_buffer.cc
+g++ -std=c++17 -O2 -I src -o /tmp/t_table tests/router_in_network/test_reduction_table.cc
+g++ -std=c++17 -O2 -I src -o /tmp/t_op    tests/router_in_network/test_reduction_op.cc
+```
+
+All three pass. Coverage:
+
+* fork buffer — M1 (1→2), M4/M5 (buffer < packet refused / == packet
+  admitted), M6 (flow quota), M7 (concurrent packets, no partial admission,
+  descriptor exhaustion), outstanding cap, refcount lifecycle;
+* reduction table — R1 (2→1 SUM), R2/R3 (4 contributors, 2 payload flits,
+  out-of-order arrival, duplicate contributor, compute only on the full
+  mask), R4 (concurrent ids), R5 (epoch isolation), R8 (whole-operation
+  reservation refusal / backpressure, unsupported op/type);
+* operators — every integer op per type (incl. wrap at INT32_MAX and
+  UINT64_MAX), float NaN/inf/signed-zero rules, the op×type matrix,
+  `combineBuffers()` order semantics.
+
+### 9.2 Trace replay (default trace `noc-trace-4x6-xy`, repeat=1)
+
+Command template (same for both-off and multicast-on):
+
+```
+./build/NULL_AIGCIC_NOC/gem5.opt -d <dir> configs/example/aigcic_noc_synth_traffic.py \
+  --synthetic=trace --trace-plan=traffic/trace/noc-trace-4x6-xy/<win>/_plan/plan.txt \
+  --trace-repeat=1 --sim-cycles=<N> --trace-event-log=<dir>/events.txt [--enable-multicast]
+python3 tools/trace_plan/reconcile_event_log.py <dir>/events.txt traffic/trace/noc-trace-4x6-xy/<win>
+python3 tools/trace_plan/check_link_flits.py <dir>/stats.txt <dir>/config.ini traffic/trace/noc-trace-4x6-xy/<win>
+```
+
+| window | off (reference) | `--enable-multicast` | reconcile | per-link flits |
+|---|---|---|---|---|
+| s1-layer-a | 2 313 000 | 2 306 000 | A–F PASS | exact (13633) |
+| s1-layer-b | 1 971 000 | 1 954 000 | A–F PASS | exact (11920) |
+| s4-layer-a | 6 621 000 | 6 627 000 | A–F PASS | exact (47636) |
+| s4-layer-b | 6 069 000 | 6 050 000 | A–F PASS | exact (42904) |
+
+`check_link_flits.py` rebuilds the static per-link flit count from
+`records.csv` as `sum(ceil(bytes / ni_flit_size))` per `(router, next)`,
+cross-checks that rebuild against `links.csv` (records + bytes), and then
+compares every active link (`int_links<NNN>.network_link.flits` mapped through
+`config.ini`'s `src_node`/`dst_node`) one by one. Note the fabric is 4×8 while
+the emulated mesh is 4×6: router ids are row-major over the **fabric**
+columns, and the 28 inactive-mesh links are ignored.
+
+Multicast stats on s1-layer-a (`--enable-multicast`): 23 packets
+received/admitted/completed, 78 branch flits sent, 78 refcount updates, peak
+buffer occupancy 2, 34 cycles of branch out-VC wait, 0 admission failures.
+
+Both-off reproduces the reference **exactly** (makespan + per-link flits +
+reconcile), i.e. the disabled path is the stock router.
+
+## 10. Limitations / follow-ups
+
+1. **No in-tree producer of reduction flits yet.** The reduction datapath is
+   complete and unit-tested, and a tree configuration is validated at
+   config time, but a contributor must be a flit stamped with
+   `ReductionPacketMeta`/`ReductionFlitMeta` and `InNetKind::Reduction`.
+   Today only the unit tests synthesise those; wiring the trace plan's
+   `allreduce`/`reduce` rows (or a protocol-level collective) to synthesise
+   payload flits is the remaining step. That step needs a decision on where
+   the payload comes from, because Ruby flits carry no data payload (see the
+   spec's note) — a documented follow-up, not a silent gap.
+2. `multicast_buffer_read_ports` is reserved (v1 reads one flit per branch per
+   cycle; the arbiter already serialises to one grant per port per cycle).
+3. `multicast_admission_policy` only supports `full_packet` (fatal otherwise).
+4. Flow quota is static per router (no dynamic borrowing): the spec allows
+   v1 to do this.
+5. Reduction result re-enters the local endpoint as an ordinary flit carrying
+   the contributor's template message; a protocol-side consumer (and the
+   message de-duplication it implies) is follow-up work.
+6. Long stress runs are not a formal deadlock proof (§6).

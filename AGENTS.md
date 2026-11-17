@@ -287,9 +287,19 @@ XY turn mode — the current reference; legacy numbers are historical only):**
 
 | window | rewrites | EJECT (all reduce merges) | drains | branch legs | makespan (ticks) |
 |---|---|---|---|---|---|
-| s1-layer-a | 2622 | 355 | 175 | 149 | 2 333 000 |
-| s1-layer-b | 2069 | 355 | 175 | 125 | 1 983 000 |
-| s4-layer-a | 6055 | 1418 | 698 | 353 | 6 926 000 |
+| s1-layer-a | 2633 | 344 | 164 | 69 | 2 313 000 |
+| s1-layer-b | 2080 | 344 | 164 | 49 | 1 971 000 |
+| s4-layer-a | 6052 | 1421 | 701 | 73 | 6 621 000 |
+| s4-layer-b | 5499 | 1421 | 701 | 49 | 6 069 000 |
+
+These are the **current driver defaults** (`vcs_per_vnet=2`,
+`router_latency=2`, `trace-mcast-replication=serial`,
+`--trace-tap-copy-mode=copybuf`), i.e. tap copies never touch the Local
+port; makespan is bit-identical to no-tap. The pre-copybuf reference
+(`--trace-tap-copy-mode=perflit`, copies eject through the Local port)
+was 2 471 000 / 2 102 000 / 7 100 000 / 6 406 000; the even older
+vcs=1/latency=1/mcast-off table (2622/355/175/149 and 2 333 000 …) is
+historical only.
 
 multicast / unicast EJECT = 0 (all their turns are rewritten in-network).
 In-router multicast replication defaults to **serial**
@@ -309,6 +319,49 @@ the old vcs=1/latency=1 numbers correspond to
 `--vcs-per-vnet=1 --router-latency=1 --trace-mcast-replication=off`.
 per-window compile gates: F17 `0 violation`, single-class CDG acyclic
 (76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
+
+**Tap delivery (`--trace-tap-real`, default true)** — see spec §11.4/§11.5:
+the copy of a tapped stream is a real eject through the router's Local
+output port into the dir NI. Three shapes exist, `--trace-tap-copy-mode`:
+
+* `copybuf` (**default**, `--trace-tap-copybuf-depth=16`): the copy is
+  cloned at hook time into the FIFO of the input port the stream arrived
+  on, takes **no** copy leg / out-VC / SA grant / credit, and is read by
+  the local out NI at one flit per buffer per cycle **in parallel** with
+  the ordinary 1 flit/cycle Local port. A full FIFO drops (counted), never
+  back-pressures the primary. Makespan is **bit-identical to no-tap**
+  (`--no-trace-tap-real --trace-tap-copy-mode=packet`): measured
+  2 313 000 / 1 971 000 / 6 621 000 / 6 069 000 ticks vs 6.4%/6.2%/6.8%/
+  5.3% faster than the old perflit+tap reference (2 471 000 / 2 102 000 /
+  7 100 000 / 6 406 000, now opt-in); event streams identical after
+  dropping the `TAP*` accounting lines, `reconcile` A–F PASS on all four
+  windows. Stats: `trace_tap_copy_buf_{delivered,delivered_bytes,dropped,
+  max_occupancy,lat_total,lat_max,lat_mean}` (copies = 1067/830/2086/1849,
+  lat_mean 1 cycle, peak FIFO occupancy 2, dropped 0). A copybuf run
+  cannot be combined with `--no-trace-tap-real` or `--trace-tap-bw`.
+* `perflit`: every copy flit is a standalone `HEAD_TAIL` packet riding a
+  fresh Local out-VC (old reference; the Local port stays 1 flit/cycle).
+  Measured 4/4 windows at vcs=1 (fidelity EXACT, A–F PASS), so the vcs>=2
+  gate applies to `packet` only. Cost: dir `requestToDir` messages ×~1.6.
+* `packet`: the copy is one multi-flit packet, so its Local out-VC stays
+  busy until the copy's TAIL. At `vcs_per_vnet=1` this closes a deadlock
+  loop (Local channel ↦ network channel ↦ Local) — measured **3 of 4
+  windows deadlock**, so the driver fatals at vcs=1 with `packet`
+  (escape hatch `--allow-unsafe-vcs1`, analysis only). Also the shape to
+  pass together with `--no-trace-tap-real` for the no-tap baseline.
+
+`--trace-tap-bw=N` (default 0, perflit only) adds N **extra tap-copy
+slots** to the Local port: a port cycle then carries 1 ordinary flit
+(data/EJECT/in-network hops, never delayed by a copy) + up to N copies
+(SA `arbitrate_outports` → crossbar → Local ext link → dir NI admission
+all widened). Measured: mixed 1+N cycles really happen, peak grants
+1+N is never reached above 2 because SA-I issues one request per inport
+per output per cycle, and it buys no makespan (taps are ~1 per 100k
+cycles per router) — `--trace-tap-bw` is a mechanism demo, not a win.
+
+`tap-shadow-fifo-design.md` holds the (unapproved) deeper fix that would
+remove the copy-vs-primary leg coupling itself (router-internal per-VC copy
+queue, 5 120 B/router at vcs=2).
 
 ## 7. Planned next steps
 

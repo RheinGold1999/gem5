@@ -591,3 +591,136 @@ tap 与依赖释放之间出现人为错拍。parallel 档无顺序问题(同拍
 
 **验证(默认配置,四窗口)**:4/4 完成、逐链路 flit 零差异、A–F PASS、
 `trace_tap_local_delivered` = 1067(= 虚拟口径计数,闭环)。
+
+### 11.5 vcs=1 + tap-real 的死锁与本节的 per-flit 修复(`--trace-tap-copy-mode=perflit`)
+
+**现象(实测)**:`--vcs-per-vnet=1 --trace-mcast-replication=serial
+--trace-tap-real`(§11.4 的 packet 形态)在四个窗口里 **3 个死锁**:
+s1-layer-a / s4-layer-a / s4-layer-b 在冻结后 50 000 周期触发
+`netifsXX: Possible network deadlock in vnet: 0`;s1-layer-b 侥幸完成。
+无 tap(`--no-trace-tap-real`)时 4/4 完成、A–F 全 PASS——印证 §11.3 的
+X2 论证(单类 XY 无环),说明问题只由 tap 副本引入。
+日志:`log/aigcic_noc/trace/vcs1_{notap,tap}_<窗口>/`。
+
+**根因(逐 flit 日志还原,`--debug-flags=RubyNetwork`)**:
+副本腿与主腿共用**同一条输入 VC**且**副本在前**(§11.4 的设计决策),
+于是同一个包在同一条 VC 上同时持有两类输出资源,构成两阶段持有:
+
+```
+输入 VC 腿序列 = copy(0) primary(0) copy(1) primary(1) …
+E1  Local 出 VC 要等该包 TAIL 副本才释放      → 一个包独占 Local 口整包时长
+E2  copy(N) 排在 primary(N-1)/primary(N) 之后 → 主腿停 ⇒ 副本流尾永不发出
+E3  输入 VC 的上游 credit 要等所有腿发完才归还 → 副本停 ⇒ 上游 link credit 不还
+```
+
+三条边合成环:**Local 通道 ↦ 网络通道 ↦ Local 通道**。实测的八步环
+(s1-layer-a,tick 787 000 冻结)在 `r1c0`/`r2c0` 之间由两条相向列广播
+(A=m00209 北向、B=m00217 南向)闭合,`dir NI 40/48` 各持有一条未完成的
+副本消息(5/6、4/6 flit)。诊断见 `tap-shadow-fifo-design.md`。
+
+**修复(M2,已实现)**:`--trace-tap-copy-mode=perflit` 让副本的**每个 flit
+被重新标记为独立的 `HEAD_TAIL_` 单 flit 包**,于是 NI 收到即回 `free`
+credit,**Local 出 VC 逐 flit 释放**(E1 消失);输入 VC 的腿序不变
+(E2/E3 仍在),但它们不再能让某个包长期独占 Local 口,环因此无法闭合。
+
+实现点:
+- `TraceReplay`/`InputUnit`:LOCAL 副本新增 `Copy::local` 标记
+  (`next == 本 router`),作为"是 tap 副本"的判据(port 解析后被缓存,
+  不能再靠 `outport == -1` 判断);
+- `SwitchAllocator::legOutvc`:`local && perflit` 的腿**恒返回 -1**,
+  迫使 `send_allowed` 每拍重新检查 `has_free_vc`;
+- `SwitchAllocator::grantLeg`:该腿**不复用**缓存的 out-VC,每 flit
+  `select_free_vc` 现取,`select_free_vc` 失败时**放弃本次授予并下拍重试**
+  (计入 `routers<i>.sw_perflit_tap_retries`,非致命),随后把克隆 flit
+  的 type 改成 `HEAD_TAIL_`;
+- `GarnetNetwork`:参数 `trace_tap_perflit`,驱动开关
+  `--trace-tap-copy-mode={packet,perflit}`(默认 `packet` = §11.4 原行为,
+  逐位不变)。
+
+**门禁调整**:`--trace-tap-real` 的 `vcs>=2` 要求现在只对
+`--trace-tap-copy-mode=packet` 生效;`perflit` 在 vcs=1 上已实测 4/4 完成,
+故 `vcs=1 + perflit` 直接可用(不再需要 `--allow-unsafe-vcs1`)。
+
+**验证(全部实测)**:
+
+| 配置 | s1-a | s1-b | s4-a | s4-b |
+|---|---|---|---|---|
+| vcs=1 + packet + tap(对照) | ✗ 死锁 | ✓ 2 542k | ✗ 死锁 | ✗ 死锁 |
+| vcs=1 + **perflit** + tap | ✓ 3 270k | ✓ 2 710k | ✓ 9 843k | ✓ 8 837k |
+| vcs=1 + notap(参照) | ✓ 2 757k | ✓ 2 349k | ✓ 8 098k | ✓ 7 553k |
+| vcs=2 + packet + tap(旧默认,现 opt-in) | ✓ 2 456k | ✓ 2 089k | ✓ 7 082k | ✓ 6 360k |
+| vcs=2 + perflit + tap | ✓ 2 471k | — | ✓ 7 100k | — |
+
+- **保真**:perflit 四窗口 `reconcile` A–F 全 PASS;`int_links*.network_link.flits`
+  与已认证的 vcs=2 基线**104 条链路零差异**;
+  `trace_tap_local_delivered`/`_bytes` 与基线完全相同
+  (s1-a 1067 / 259 056,s1-b 830 / 222 176,s4-a 2086 / 794 304,
+  s4-b 1849 / 646 784)——每字节仍是一份真实副本。
+- **回归**:`packet` 模式在 vcs=2 上 **2 456 000 ticks,与基线逐位一致**,
+  说明开关默认值不影响既有结果。
+- **代价**:副本按 flit 变成独立协议消息,dir 侧 `requestToDir.m_msg_count`
+  总量 s1-a 2695 → 4330(约 ×1.6);vcs=2 下 makespan +0.6%(s1-a)、
+  +0.25%(s4-a);vcs=1 下比 notap 慢约 15–22%(这部分主要是 vcs=1 本身的
+  VC 压力,packet 形态在 vcs=1 上根本跑不完)。
+- `sw_perflit_tap_retries` 四窗口恒为 0 ⇒ 逐 flit 释放从未出现"无 VC 可用"
+  的重试,说明 S=1 个 Local VC 已足够。
+
+**结论**:perflit 是 vcs=1 下 tap-real 的**正确性**修复(消除死锁),
+但**不是性能优化**。perflit 的定位:① 必须在 vcs=1 上跑 tap 时使用;
+② 作为"副本不得独占 Local 出 VC"这一不变式的可验证实现。要真正拿回
+吞吐须走 §11.5.1 的 copybuf(已实现并已成为默认)。
+
+### 11.5.1 M3(当前默认):`--trace-tap-copy-mode=copybuf` —— 每 input 一个副本 buffer
+
+**动机**:perflit 只是把"副本独占 Local 出 VC"的时长压到 1 flit,
+副本仍与主流共享同一条 1 flit/cycle 的 Local 通路(以及 SA 授权、
+credit、dir NI 准入)。要让"副本对主流零影响",副本必须**完全不进入**
+这条通路。
+
+**机制(已实现)**:
+- `TraceReplay::hook` 在 LOCAL tap 处不再生成 `CopyInfo` 腿,而是把刚到达
+  的 head flit 交给 `Router::pushTapCopy(inport, t_flit)`;副本在该 input
+  port 自己的 FIFO(`std::vector<std::deque<flit*>> m_tap_copy_fifos`,
+  深度 `--trace-tap-copybuf-depth=16`)里,满则**丢弃**
+  (`trace_tap_copy_buf_dropped`),**永不反压主流**。
+- `Router::drainTapCopy()`(在每个 `Router::wakeup()` 末尾)每拍从**每个**
+  非空 FIFO 取 1 条到 monitor 并删除 —— 即"local out NI 每拍从每个 buffer
+  读一条",与普通 Local outport 的 1 flit/cycle **并行**;副本不占 copy leg、
+  不占 out-VC、不请求 SA 授权、不占 credit,所以
+  `sw_perflit_tap_retries` / `sw_primary_vc_retries` 在 copybuf 下不再出现。
+- 副本是独立 `HEAD_TAIL` flit(`set_tap_copy(true)` + 自己的 Message),
+  `lat = hook→NI 读` 由 `noteTapCopyRead` 记账;`lat_mean` 实测 1 拍,
+  峰值 FIFO 占用 2(每拍每 buffer 只读 1 条)。
+
+**实现点(文件)**:`Router.hh/.cc`(`pushTapCopy`/`drainTapCopy`)、
+`TraceReplay.hh/.cc`(`deliverLocalTap(router, hr, inport, t_flit, rec)`,
+hook 签名增加 `flit *t_flit`)、`InputUnit.cc:120`
+(`m_router->traceHook(m_id, vc, tid, t_flit)`)、`Router::traceHook(...,
+flit *t_flit)`、`GarnetNetwork.py/.hh/.cc`(参数 `trace_tap_copybuf` /
+`trace_tap_copybuf_depth` + 6 个 `trace_tap_copy_buf_*` 统计 + `lat_mean`
+Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
+`InputUnit::peekTopFlit(vc)` 在空 VC 上返回 `m_buffer.front()`(UB,
+实测 `flit::clone` 里 SIGSEGV、`this` 是栈地址)——必须由 hook 透传
+`t_flit`,不能再 peek。
+
+**验证(4 窗口,默认 vcs=2 / latency=2 / serial mcast)**:
+
+| window | copybuf makespan | 无 tap(`--no-trace-tap-real --trace-tap-copy-mode=packet`) | 旧 perflit+tap 参照 | 副本数 / 字节 | reconcile |
+|---|---|---|---|---|---|
+| s1-layer-a | 2 313 000 | 2 313 000 | 2 471 000 | 1067 / 259 056 | PASS |
+| s1-layer-b | 1 971 000 | 1 971 000 | 2 102 000 | 830 / 222 176 | PASS |
+| s4-layer-a | 6 621 000 | 6 621 000 | 7 100 000 | 2086 / 794 304 | PASS |
+| s4-layer-b | 6 069 000 | 6 069 000 | 6 406 000 | 1849 / 646 784 | PASS |
+
+- **逐位一致性证明**:copybuf 与 no-tap 的 `events.txt` 去掉 `TAP_LOCAL`
+  /`TAP` 记账行后**逐字节相同**;`ext_in_link_utilization` /
+  `ext_out_link_utilization` 逐值相同;makespan 四窗口逐值相同。即"副本
+  对主流时序影响严格为零",这是把 copybuf 设为默认的验收依据。
+- 相对旧 perflit+tap 参照快 6.4% / 6.2% / 6.8% / 5.3%(副本不再挤占 Local 口
+  与协议 buffer)。
+- 副本投递保真:每字节仍是一份真实副本,计数与 perflit 基线一致。
+
+**门禁**:copybuf 需要 `--trace-tap-real`(否则 fatal,并提示 no-tap 基线
+该用 `--trace-tap-copy-mode=packet`);与 `--trace-tap-bw > 0` 互斥;
+`--trace-tap-copybuf-depth >= 1`。`--trace-tap-copy-mode=perflit` /
+`packet` 仍可显式选用(§11.5 的历史对照与 vcs=1 分析)。

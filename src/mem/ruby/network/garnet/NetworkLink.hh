@@ -61,6 +61,17 @@ class NetworkLink : public ClockedObject, public Consumer
     ~NetworkLink() = default;
 
     void setLinkConsumer(Consumer *consumer);
+    // Widened tap door (GarnetNetwork param trace_tap_bw, per-flit tap copies):
+    // flit/cycle this link accepts TAP COPY flits (flit::is_tap_copy()).
+    // 1 = the pre-existing rate; every non-tap flit keeps 1 flit/cycle at any
+    // value.
+    // Extra TAP COPY slots per cycle on top of the link's ordinary flit
+    // (0 = no extra slot: a tap copy then contends for the ordinary slot).
+    void setTapBandwidth(int bw) { m_tap_bw = (bw > 0) ? bw : 0; }
+    // Network handle for the trace_tap_bw verification counters
+    // (GarnetNetwork::noteLinkFlits): only widened Local ext-out links are
+    // registered, so a narrow link never reports a multi-flit cycle.
+    void setNetPtr(GarnetNetwork *net) { m_net = net; }
     void setSourceQueue(flitBuffer *src_queue, ClockedObject *srcClockObject);
     virtual void setVcsPerVnet(uint32_t consumerVcs);
     void setType(link_type type) { m_type = type; }
@@ -102,6 +113,8 @@ class NetworkLink : public ClockedObject, public Consumer
     // Statistical variables
     unsigned int m_link_utilized;
     std::vector<unsigned int> m_vc_load;
+    int m_tap_bw = 0;   // extra tap-copy slots/cycle (0 = share the flit)
+    GarnetNetwork *m_net = nullptr;  // only set on a widened link
 
   protected:
     uint32_t m_virt_nets;

@@ -42,6 +42,7 @@
 #include "mem/ruby/network/garnet/Router.hh"
 #include "mem/ruby/network/garnet/VirtualChannel.hh"
 #include "mem/ruby/network/garnet/flitBuffer.hh"
+#include "mem/ruby/network/garnet/router_in_network/McastRoute.hh"
 
 namespace gem5
 {
@@ -182,6 +183,12 @@ class InputUnit : public Consumer
             int dest = -1;       // its next router (one hop from here)
             NetDest net_dest;    // routing-table destination for that hop
             int cls = -1;        // XY class (row=0 / col=1; -1 = unconstrained)
+            // true = LOCAL tap copy (next == this router: the copy is
+            // ejected into this router's dir NI through the Local output
+            // port).  Only LOCAL copies are affected by trace_tap_perflit
+            // (per-flit HEAD_TAIL packets => the Local out-VC is released
+            // per flit instead of at the copy's TAIL).
+            bool local = false;
         };
         std::vector<Copy> copies;
         std::size_t copy_pos = 0;   // number of copies already sent
@@ -217,6 +224,29 @@ class InputUnit : public Consumer
         t.copy_pos = 0;
         t.primary_sent = false;
     }
+
+    // ---- router_in_network: in-router multicast admission -----------------
+    // A head flit whose plan fan-out has copies is admitted into the shared
+    // fork buffer BEFORE it is consumed: a rejected admission leaves it in
+    // the input link (no pop, no upstream credit).  The trace hook has side
+    // effects (arrival stats, tap delivery) so its result is cached per VC
+    // and reused while the admission is retried in later cycles.
+    struct McPlan
+    {
+        bool valid = false;
+        int trace_id = -1;
+        TraceReplay::HookResult hr;
+        MulticastRoutePtr route;   // built once from hr (fan-out legs)
+    };
+    std::vector<McPlan> m_mc_plan;
+    std::vector<int> m_mc_packet;  // per VC: admitted fork-buffer packet, -1
+    std::vector<int> m_mc_flits;   // flits of that packet seen so far
+    std::vector<int> m_mc_tid;     // arriving trace record of that packet
+
+    // Store reduction payload / admitted-multicast flits into their buffers
+    // without entering the ordinary input-VC path.  Returns true when the
+    // flit was fully handled here (wakeup must not consume it again).
+    bool inNetPreConsume();
 
   private:
     Router *m_router;

@@ -367,20 +367,46 @@ NetworkInterface::wakeup()
     DPRINTF(RubyNetwork, "Number of input ports: %d\n", inPorts.size());
     for (auto &iPort: inPorts) {
         NetworkLink *inNetLink = iPort->inNetLink();
-        if (inNetLink->isReady(curTick())) {
+        // Widened tap door (per-flit tap copies, GarnetNetwork trace_tap_bw):
+        // this link admits 1 + trace_tap_bw flits per cycle -- ONE ordinary
+        // flit (EJECT / DATA / in-network hop, which keeps the pre-existing
+        // 1 flit + 1 msg per cycle) plus up to trace_tap_bw TAP COPY flits,
+        // each of which is a standalone HEAD_TAIL protocol message.  The two
+        // classes use separate slots, so neither can take the other's.
+        const int tap_bw = m_net_ptr->traceTapBw();   // extra tap slots (0 =
+                                                      // no door: share the flit)
+        int sent = 0;
+        int taps = 0;
+        int others = iPort->messageEnqueuedThisCycle ? 1 : 0;
+        int admits = 0;     // flits really enqueued into the protocol buffer
+        int tap_admits = 0;
+        iPort->tapEnqueuedThisCycle = 0;
+        while (inNetLink->isReady(curTick())) {
+            flit *t_head = inNetLink->peekLink();
+            const bool tap_head = t_head->is_tap_copy() && (tap_bw > 0);
+            if (tap_head ? (taps >= tap_bw) : (others >= 1))
+                break;      // tap: up to tap_bw; anything else: exactly 1
+
             flit *t_flit = inNetLink->consumeLink();
             DPRINTF(RubyNetwork, "Recieved flit:%s\n", *t_flit);
             assert(t_flit->m_width == iPort->bitWidth());
 
             int vnet = t_flit->get_vnet();
             t_flit->set_dequeue_time(curTick());
+            const bool tap_flit = t_flit->is_tap_copy() && (tap_bw > 0);
 
             // If a tail flit is received, enqueue into the protocol buffers
             // if space is available. Otherwise, exchange non-tail flits for
             // credits.
             if (t_flit->get_type() == TAIL_ ||
                 t_flit->get_type() == HEAD_TAIL_) {
-                if (!iPort->messageEnqueuedThisCycle &&
+                // A tap copy uses its own door (up to trace_tap_bw messages
+                // per cycle, independent of the ordinary slot); an ordinary
+                // flit keeps the pre-existing one-message-per-cycle rule.
+                const bool admit = tap_flit
+                    ? (iPort->tapEnqueuedThisCycle < tap_bw)
+                    : !iPort->messageEnqueuedThisCycle;
+                if (admit &&
                     outNode_ptr[vnet]->areNSlotsAvailable(1, curTime)) {
                     // Space is available. Enqueue to protocol buffer.
                     outNode_ptr[vnet]->enqueue(t_flit->get_msg_ptr(), curTime,
@@ -396,6 +422,18 @@ NetworkInterface::wakeup()
                     // Update stats and delete flit pointer
                     incrementStats(t_flit);
                     delete t_flit;
+                    // bookkeeping: a tap copy only uses the tap door, an
+                    // ordinary message uses the single ordinary slot (so an
+                    // ordinary flit may still be admitted behind a tap copy
+                    // in the same cycle).
+                    if (tap_flit) {
+                        iPort->tapEnqueuedThisCycle++;
+                    } else {
+                        iPort->messageEnqueuedThisCycle = true;
+                    }
+                    admits++;
+                    if (tap_flit)
+                        tap_admits++;
                 } else {
                     // No space available- Place tail flit in stall queue and
                     // set up a callback for when protocol buffer is dequeued.
@@ -419,7 +457,17 @@ NetworkInterface::wakeup()
                 incrementStats(t_flit);
                 delete t_flit;
             }
+
+            sent++;
+            if (tap_flit)
+                taps++;
+            else
+                others++;
         }
+
+        // trace_tap_bw evidence: how many flits this in-port really admitted
+        // in this cycle (2+ only ever happens for per-flit tap copies).
+        m_net_ptr->noteNiAdmits(admits, tap_admits);
     }
 
     /****************** Check the incoming credit link *******/

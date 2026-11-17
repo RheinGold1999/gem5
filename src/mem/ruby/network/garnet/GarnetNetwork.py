@@ -71,6 +71,16 @@ class GarnetNetwork(RubyNetwork):
         "dir) instead of counting a virtual delivery event.  The dir pops "
         "RELAY_PUTX silently either way.  Requires trace_plan_file.",
     )
+    trace_tap_perflit = Param.Bool(
+        False,
+        "Trace-replay per-flit tap copies (requires trace_tap_real): every "
+        "flit of a tap copy is re-stamped as a standalone HEAD_TAIL packet, "
+        "so the router's Local output VC is released as soon as the NI acks "
+        "that one flit instead of at the copy's TAIL.  This removes the "
+        "packet-length hold of the Local out-VC (the deadlock at "
+        "vcs_per_vnet=1 + tap-real + serial).  Off = one packet per tap "
+        "copy (pre-existing behaviour).",
+    )
     trace_mcast_replication = Param.String(
         "off",
         "Trace-replay multicast replication mode: 'off' (legs are "
@@ -80,9 +90,105 @@ class GarnetNetwork(RubyNetwork):
         "in the same cycle).  Only affects --synthetic=trace runs whose "
         "plan has branch fan-out; everything else is byte-identical.",
     )
+    trace_tap_bw = Param.UInt32(
+        0,
+        "Trace-replay per-flit tap copies: number of EXTRA TAP COPY slots "
+        "the router's Local output port (and the Local ext link + the dir NI "
+        "behind it) adds on top of its ordinary flit.  A port cycle then "
+        "carries 1 + N flits: one ordinary flit (data responses, EJECTs, "
+        "in-network hops) in a slot tap copies can never use, plus up to N "
+        "tap copies.  0 = the pre-existing 1 flit/cycle port with no extra "
+        "slot (tap copies then contend for the ordinary slot, byte-"
+        "identical behaviour).  Requires trace_tap_perflit when N > 0.",
+    )
+    trace_tap_copybuf = Param.Bool(
+        False,
+        "Trace-replay tap copies through PER-INPUT-PORT copy buffers: at hook "
+        "time a local tap copy is cloned into the input port's own FIFO "
+        "instead of riding the tapped packet's copy legs.  The local out NI "
+        "reads one flit per buffer per cycle into a tap monitor IN PARALLEL "
+        "with the ordinary 1 flit/cycle Local port, so a pending copy never "
+        "holds the primary stream (no-tap performance is preserved exactly).  "
+        "Requires trace_tap_real; excludes trace_tap_perflit/trace_tap_bw.",
+    )
+    trace_tap_copybuf_depth = Param.UInt32(
+        16,
+        "Depth (flits) of each per-input-port tap-copy FIFO.  A copy that "
+        "finds its FIFO full is dropped and counted in "
+        "trace_tap_copy_buf_dropped (it never back-pressures the primary).",
+    )
     fault_model = Param.FaultModel(NULL, "network fault model")
     garnet_deadlock_threshold = Param.UInt32(
         50000, "network-level deadlock threshold"
+    )
+
+    # ---- in-router multicast replication (router_in_network) ------------
+    # A trace-replay head whose plan fan-out has copies is admitted into the
+    # router's shared fork buffer as ONE packet with N independent branches;
+    # each branch allocates its own output VC only when ready to send.  Off =
+    # the stock behaviour (TraceVc copy legs / tester re-injection) exactly.
+    enable_multicast = Param.Bool(
+        False, "router_in_network: enable in-router multicast replication"
+    )
+    multicast_buffer_capacity = Param.UInt32(
+        64, "router_in_network: shared fork buffer entries (flits)"
+    )
+    multicast_max_packet_flits = Param.UInt32(
+        32, "router_in_network: max flits of one admitted multicast packet"
+    )
+    multicast_max_flows = Param.UInt32(
+        16, "router_in_network: max concurrent multicast flows"
+    )
+    multicast_max_packets = Param.UInt32(
+        32, "router_in_network: max concurrent multicast packet contexts"
+    )
+    multicast_max_branches = Param.UInt32(
+        8, "router_in_network: max branches (one shared entry set) per packet"
+    )
+    multicast_flow_buffer_quota = Param.UInt32(
+        0, "router_in_network: per-flow buffer quota (0 = whole buffer)"
+    )
+    multicast_max_outstanding_flits = Param.UInt32(
+        0,
+        "router_in_network: cap on reserved+used flits per packet "
+        "(length*branches; 0 = unlimited)",
+    )
+    multicast_buffer_read_ports = Param.UInt32(
+        1, "router_in_network: fork buffer read ports (1 = one branch read/cycle)"
+    )
+    multicast_admission_policy = Param.String(
+        "full_packet",
+        "router_in_network: admission policy (v1 supports full_packet only)",
+    )
+
+    # ---- in-network reduction (router_in_network) ------------------------
+    # Contributors of a reduction tree send payload flits stamped with
+    # ReductionPacketMeta; the router combines whole payload indices as soon
+    # as all configured contributors arrived and emits the result toward the
+    # parent (or the Local NI at the root).  Off = stock behaviour exactly.
+    enable_reduction = Param.Bool(
+        False, "router_in_network: enable in-network reduction"
+    )
+    reduction_max_contexts = Param.UInt32(
+        8, "router_in_network: max concurrent reduction operations"
+    )
+    reduction_operand_buffer_bytes = Param.UInt32(
+        4096, "router_in_network: operand buffer bytes (whole-op reservation)"
+    )
+    reduction_max_packet_flits = Param.UInt32(
+        32, "router_in_network: max payload flits per operation"
+    )
+    reduction_max_contributors = Param.UInt32(
+        8, "router_in_network: max contributors (operand slots) per tree"
+    )
+    reduction_tree_config = Param.String(
+        "",
+        "router_in_network: reduction tree description, entries separated "
+        "by ';': tree=<id>,router=<r>,rank=<n>,parent=<port|->,"
+        "parent_router=<r|->,children=<p1|p2>,local=<0|1>",
+    )
+    reduction_enable_local_contributor = Param.Bool(
+        False, "router_in_network: allow this router's NI to contribute"
     )
 
 
@@ -115,6 +221,58 @@ class GarnetRouter(BasicRouter):
     )
     width = Param.UInt32(
         Parent.ni_flit_size, "bit width supported by the router"
+    )
+    enable_multicast = Param.Bool(
+        Parent.enable_multicast, "enable in-router multicast replication"
+    )
+    multicast_buffer_capacity = Param.UInt32(
+        Parent.multicast_buffer_capacity, "shared fork buffer entries"
+    )
+    multicast_max_packet_flits = Param.UInt32(
+        Parent.multicast_max_packet_flits, "max flits per multicast packet"
+    )
+    multicast_max_flows = Param.UInt32(
+        Parent.multicast_max_flows, "max concurrent multicast flows"
+    )
+    multicast_max_packets = Param.UInt32(
+        Parent.multicast_max_packets, "max concurrent multicast packets"
+    )
+    multicast_max_branches = Param.UInt32(
+        Parent.multicast_max_branches, "max branches per multicast packet"
+    )
+    multicast_flow_buffer_quota = Param.UInt32(
+        Parent.multicast_flow_buffer_quota, "per-flow buffer quota"
+    )
+    multicast_max_outstanding_flits = Param.UInt32(
+        Parent.multicast_max_outstanding_flits, "per-packet flit cap"
+    )
+    multicast_buffer_read_ports = Param.UInt32(
+        Parent.multicast_buffer_read_ports, "fork buffer read ports"
+    )
+    multicast_admission_policy = Param.String(
+        Parent.multicast_admission_policy, "multicast admission policy"
+    )
+    enable_reduction = Param.Bool(
+        Parent.enable_reduction, "enable in-network reduction"
+    )
+    reduction_max_contexts = Param.UInt32(
+        Parent.reduction_max_contexts, "max concurrent reduction operations"
+    )
+    reduction_operand_buffer_bytes = Param.UInt32(
+        Parent.reduction_operand_buffer_bytes, "operand buffer bytes"
+    )
+    reduction_max_packet_flits = Param.UInt32(
+        Parent.reduction_max_packet_flits, "max payload flits per operation"
+    )
+    reduction_max_contributors = Param.UInt32(
+        Parent.reduction_max_contributors, "max contributors per tree"
+    )
+    reduction_tree_config = Param.String(
+        Parent.reduction_tree_config, "reduction tree description"
+    )
+    reduction_enable_local_contributor = Param.Bool(
+        Parent.reduction_enable_local_contributor,
+        "allow the local NI to contribute",
     )
 
 

@@ -128,6 +128,27 @@ GarnetNetwork::GarnetNetwork(const Params &p)
                 p.trace_mcast_replication, p.vcs_per_vnet);
     }
     m_trace_tap_real = p.trace_tap_real;
+    m_trace_tap_perflit = p.trace_tap_perflit;
+    m_trace_tap_bw = p.trace_tap_bw;
+    m_trace_tap_copybuf = p.trace_tap_copybuf;
+    m_trace_tap_copybuf_depth = p.trace_tap_copybuf_depth;
+    fatal_if(p.trace_tap_perflit && !p.trace_tap_real,
+             "trace_tap_perflit requires trace_tap_real");
+    fatal_if(p.trace_tap_copybuf && !p.trace_tap_real,
+             "trace_tap_copybuf requires trace_tap_real (a copy buffer holds "
+             "real tap copies)");
+    fatal_if(p.trace_tap_copybuf && p.trace_tap_perflit,
+             "trace_tap_copybuf and trace_tap_perflit are two different tap "
+             "realizations: copybuf puts a copy in the input port's own FIFO "
+             "(no copy leg, no out-VC), perflit rides the packet's copy legs "
+             "on the Local port.  Do not combine them");
+    fatal_if(p.trace_tap_copybuf_depth == 0,
+             "trace_tap_copybuf_depth must be >= 1 flit");
+    fatal_if(p.trace_tap_bw > 0 && !p.trace_tap_perflit,
+             "trace_tap_bw=%d requires trace_tap_perflit: in packet mode a "
+             "tap copy is one multi-flit packet holding a packet-length "
+             "out-VC, so the Local door cannot hand out several copies per "
+             "cycle", p.trace_tap_bw);
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setMcastMode(m_trace_mcast_mode);
@@ -343,6 +364,15 @@ GarnetNetwork::makeExtOutLink(SwitchID src, NodeID global_dest,
     } else {
         m_nis[local_dest]->addInPort(net_link, credit_link);
     }
+
+    // Widened tap door (per-flit tap copies): the router->NI link carries the
+    // ordinary flit PLUS up to trace_tap_bw TAP COPY slots per cycle.  Only
+    // meaningful on an unbridged ext-out link: with a bridge the router's out
+    // queue feeds the bridge instead, so the knob silently stays at 1
+    // flit/cycle there (the bridge path is not used by AIGCIC_NOC).
+    net_link->setTapBandwidth(m_trace_tap_perflit ? (int)m_trace_tap_bw : 0);
+    if (m_trace_tap_perflit && m_trace_tap_bw > 0)
+        net_link->setNetPtr(this);   // trace_tap_bw verification counters
 
     if (garnet_link->intBridgeEn) {
         DPRINTF(RubyNetwork, "Enable internal bridge for %s\n",
@@ -629,6 +659,95 @@ GarnetNetwork::regStats()
             statistics::oneline)
         ;
 
+    // trace_tap_bw verification: cycles in which one router output port
+    // handed out 2+ flits (Local ports: 1 ordinary flit + up to tap copies),
+    // the peak per port, mixed cycles (both classes in the same cycle: proof
+    // that a tap copy no longer takes the ordinary flit's slot), the peak on
+    // the Local ext link and at the dir NI in-port, and the invariant counter
+    // (2+ ordinary flits in one port cycle -- must stay 0 at any
+    // trace_tap_bw).
+    m_tap_bw_outport_multi_grant_cycles
+        .name(name() + ".trace_tap_bw_outport_multi_grant_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which one router output port granted 2+ flits "
+              "(1 ordinary flit + tap copies)");
+    m_tap_bw_outport_max_grants
+        .name(name() + ".trace_tap_bw_outport_max_grants")
+        .flags(statistics::nozero)
+        .desc("peak flits granted by one router output port in one cycle "
+              "(ceiling is 1 + trace_tap_bw)");
+    m_tap_bw_outport_nontap_multi_grant_cycles
+        .name(name() + ".trace_tap_bw_outport_nontap_multi_grant_cycles")
+        .flags(statistics::nozero)
+        .desc("correctness invariant: cycles with 2+ ordinary (non-tap) grants "
+              "on one port (must be 0 -- ordinary traffic keeps 1 flit/cycle "
+              "per port)");
+    m_tap_bw_outport_mixed_grant_cycles
+        .name(name() + ".trace_tap_bw_outport_mixed_grant_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which one port granted an ordinary flit AND a tap "
+              "copy (separate slots: neither class can delay the other)");
+    m_tap_bw_link_multi_flit_cycles
+        .name(name() + ".trace_tap_bw_link_multi_flit_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which one Local ext-out link moved 2+ flits");
+    m_tap_bw_link_max_flits
+        .name(name() + ".trace_tap_bw_link_max_flits")
+        .flags(statistics::nozero)
+        .desc("peak flits moved by one Local ext-out link in one cycle");
+    m_tap_bw_ni_multi_admit_cycles
+        .name(name() + ".trace_tap_bw_ni_multi_admit_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which one NI in-port admitted 2+ flits (tap copies)");
+    m_tap_bw_ni_max_admits
+        .name(name() + ".trace_tap_bw_ni_max_admits")
+        .flags(statistics::nozero)
+        .desc("peak flits admitted by one NI in-port in one cycle");
+    m_tap_bw_eject_waited_cycles
+        .name(name() + ".trace_tap_bw_eject_waited_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which ordinary traffic was still queued at a Local "
+              "outport but no ordinary flit left it (own slot idle: blocked by "
+              "out-VC/credit, not by tap copies)");
+    m_tap_bw_tap_waited_cycles
+        .name(name() + ".trace_tap_bw_tap_waited_cycles")
+        .flags(statistics::nozero)
+        .desc("cycles in which tap copies were still queued at a Local outport "
+              "but none left it (own slot idle: blocked by out-VC/credit)");
+
+    // trace_tap_copybuf: per-input-port copy FIFOs, read by the local out NI
+    // at one flit per buffer per cycle in parallel with the ordinary port.
+    m_tap_copy_buf_delivered
+        .name(name() + ".trace_tap_copy_buf_delivered")
+        .flags(statistics::nozero)
+        .desc("tap copy flits read out of their input-port FIFO by the NI");
+    m_tap_copy_buf_delivered_bytes
+        .name(name() + ".trace_tap_copy_buf_delivered_bytes")
+        .flags(statistics::nozero)
+        .desc("bytes of the tap copies read out of the buffers");
+    m_tap_copy_buf_dropped
+        .name(name() + ".trace_tap_copy_buf_dropped")
+        .flags(statistics::nozero)
+        .desc("tap copies dropped because their input-port FIFO was full "
+              "(a copy never back-pressures the primary stream)");
+    m_tap_copy_buf_max_occupancy
+        .name(name() + ".trace_tap_copy_buf_max_occupancy")
+        .flags(statistics::nozero)
+        .desc("peak occupancy of one input-port tap-copy FIFO (flits)");
+    m_tap_copy_buf_lat_total
+        .name(name() + ".trace_tap_copy_buf_lat_total")
+        .flags(statistics::nozero)
+        .desc("summed hook->NI-read latency of tap copies (ticks)");
+    m_tap_copy_buf_lat_max
+        .name(name() + ".trace_tap_copy_buf_lat_max")
+        .flags(statistics::nozero)
+        .desc("max hook->NI-read latency of a tap copy (ticks)");
+    m_tap_copy_buf_lat_mean
+        .name(name() + ".trace_tap_copy_buf_lat_mean")
+        .desc("mean hook->NI-read latency of a tap copy (cycles)");
+    m_tap_copy_buf_lat_mean = m_tap_copy_buf_lat_total /
+        m_tap_copy_buf_delivered;
+
     // Traffic distribution
     for (int source = 0; source < m_routers.size(); ++source) {
         m_data_traffic_distribution.push_back(
@@ -650,6 +769,80 @@ GarnetNetwork::regStats()
         }
     }
 }
+
+void
+GarnetNetwork::noteOutportGrants(int grants, int tap_grants)
+{
+    if (grants < 1)
+        return;
+    const int other_grants = grants - tap_grants;
+    if (grants >= 2) {
+        m_tap_bw_outport_multi_grant_cycles++;
+        if (m_tap_bw_outport_max_grants.value() < (double)grants)
+            m_tap_bw_outport_max_grants = grants;
+        if (other_grants >= 2)
+            m_tap_bw_outport_nontap_multi_grant_cycles++;
+        if (tap_grants >= 1 && other_grants >= 1)
+            m_tap_bw_outport_mixed_grant_cycles++;
+    }
+}
+
+void
+GarnetNetwork::noteLinkFlits(int flits)
+{
+    if (flits >= 2) {
+        m_tap_bw_link_multi_flit_cycles++;
+        if (m_tap_bw_link_max_flits.value() < (double)flits)
+            m_tap_bw_link_max_flits = flits;
+    }
+}
+
+void
+GarnetNetwork::noteNiAdmits(int admits, int tap_admits)
+{
+    if (admits >= 2) {
+        m_tap_bw_ni_multi_admit_cycles++;
+        if (m_tap_bw_ni_max_admits.value() < (double)admits)
+            m_tap_bw_ni_max_admits = admits;
+    }
+}
+
+void
+GarnetNetwork::notePortContention(bool eject_waited, bool tap_waited)
+{
+    // Each class owns its slot(s) on the port (1 ordinary + trace_tap_bw tap
+    // copies), so a flit still queued after the arbitration was blocked by a
+    // shared out-VC / credit, never by the other class.  These counters make
+    // that distinction measurable.
+    if (eject_waited)
+        m_tap_bw_eject_waited_cycles++;
+    if (tap_waited)
+        m_tap_bw_tap_waited_cycles++;
+}
+
+void
+GarnetNetwork::noteTapCopyQueued(int fifo_occupancy)
+{
+    if (m_tap_copy_buf_max_occupancy.value() < (double)fifo_occupancy)
+        m_tap_copy_buf_max_occupancy = fifo_occupancy;
+}
+
+void
+GarnetNetwork::noteTapCopyDropped()
+{
+    m_tap_copy_buf_dropped++;
+}
+
+void
+GarnetNetwork::noteTapCopyRead(int bytes, Tick latency)
+{
+    m_tap_copy_buf_delivered++;
+    m_tap_copy_buf_delivered_bytes += bytes;
+    m_tap_copy_buf_lat_total += latency;
+    if (m_tap_copy_buf_lat_max.value() < (double)latency)
+        m_tap_copy_buf_lat_max = latency;
+}
+
 
 void
 GarnetNetwork::collateStats()

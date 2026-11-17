@@ -91,10 +91,14 @@ flit::clone()
     f->m_route = m_route;
     f->m_type = m_type;                // head/body/tail preserved
     f->m_outport = m_outport;
+    f->m_tap_copy = m_tap_copy;
     f->src_delay = src_delay;
     f->m_width = m_width;
     f->msgSize = msgSize;
     f->m_stage = m_stage;
+    f->m_in_net_kind = m_in_net_kind;
+    f->m_red_meta = m_red_meta;
+    f->m_red_flit = m_red_flit;
     return f;
 }
 

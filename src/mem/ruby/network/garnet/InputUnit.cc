@@ -52,6 +52,10 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
     m_num_buffer_reads.resize(m_num_vcs/m_vc_per_vnet);
     m_num_buffer_writes.resize(m_num_vcs/m_vc_per_vnet);
     m_trace_vc.resize(m_num_vcs);
+    m_mc_plan.resize(m_num_vcs);
+    m_mc_packet.assign(m_num_vcs, -1);
+    m_mc_flits.assign(m_num_vcs, 0);
+    m_mc_tid.assign(m_num_vcs, -1);
     for (int i = 0; i < m_num_buffer_reads.size(); i++) {
         m_num_buffer_reads[i] = 0;
         m_num_buffer_writes[i] = 0;
@@ -88,11 +92,215 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
  * record's burst fully delivered at this router).
  */
 
+
+// router_in_network pre-consume stage: reduction payload storage and
+// multicast fork-buffer admission/streaming.  Everything here happens BEFORE
+// the flit is popped off the input link, and the upstream input VC receives
+// exactly one credit per flit consumed (free on the packet tail), so the
+// producer is released as soon as its data is buffered -- it never waits for
+// the other branches / contributors / the operator.
+bool
+InputUnit::inNetPreConsume()
+{
+    flit *peek = m_in_link->peekLink();
+    if (peek == nullptr)
+        return false;
+
+    const int vc = peek->get_vc();
+    if (vc < 0 || vc >= (int)m_mc_packet.size())
+        return false;
+    const bool last = (peek->get_type() == TAIL_ ||
+                       peek->get_type() == HEAD_TAIL_);
+    auto *mu = m_router->getMulticastUnit();
+    auto *ru = m_router->getReductionUnit();
+
+    // (1) reduction contributor payload: a flit stamped with reduction
+    // metadata on a port this router's tree lists as a contributor.
+    if (ru->enabled() && peek->get_in_net_kind() == InNetKind::Reduction &&
+        ru->handlesInport(m_id)) {
+        bool consumed = false;
+        ru->contribute(m_id, peek, consumed);
+        if (!consumed) {
+            // operand buffer full: hold the flit, retry next cycle.  The
+            // contributor's VC absorbs the backpressure; nothing is dropped.
+            m_router->schedule_wakeup(Cycles(1));
+            return true;
+        }
+        m_in_link->consumeLink();
+        increment_credit(vc, last, curTick());
+        delete peek;
+        if (m_in_link->isReady(curTick()))
+            m_router->schedule_wakeup(Cycles(1));
+        return true;
+    }
+
+    // (2) body/tail of an already admitted multicast packet: stream it into
+    // the shared fork buffer (branch read pointers advance independently).
+    if (mu->enabled() && m_mc_packet[vc] >= 0) {
+        const int pkt = m_mc_packet[vc];
+        m_in_link->consumeLink();
+        peek->set_in_net_kind(InNetKind::Multicast);
+        peek->increment_hops();
+        peek->set_enter_cycle(m_router->curCycle());
+        const bool stored = mu->storeFlit(pkt, peek);
+        assert(stored);
+        m_mc_flits[vc]++;
+        if (last) {
+            mu->noteTailStored(pkt);
+            const int tid = m_mc_tid[vc];
+            if (m_router->traceEnabled() && tid >= 0) {
+                panic_if(m_mc_flits[vc] != m_router->traceExpectedFlits(tid),
+                         "Router[%d]: multicast burst of rec %d delivered %d "
+                         "flits, plan expects %d", m_id, tid, m_mc_flits[vc],
+                         m_router->traceExpectedFlits(tid));
+                m_router->traceArrival(m_id, vc, tid);
+            }
+            m_mc_packet[vc] = -1;
+            m_mc_flits[vc] = 0;
+            m_mc_tid[vc] = -1;
+            m_mc_plan[vc].valid = false;
+        }
+        increment_credit(vc, last, curTick());
+        if (m_in_link->isReady(curTick()))
+            m_router->schedule_wakeup(Cycles(1));
+        return true;
+    }
+
+    // (3) head flit of a trace stream with a fan-out plan: full-packet
+    // admission into the fork buffer.
+    const bool is_head = (peek->get_type() == HEAD_ ||
+                          peek->get_type() == HEAD_TAIL_);
+    if (!mu->enabled() || !is_head || !m_router->traceEnabled() ||
+        peek->get_in_net_kind() != InNetKind::None)
+        return false;
+
+    const int tid = peek->get_route().trace_id;
+    if (tid < 0)
+        return false;
+
+    McPlan &plan = m_mc_plan[vc];
+    if (plan.valid && plan.trace_id != tid)
+        plan.valid = false;
+    if (!plan.valid) {
+        // First look at this head: run the trace hook ONCE on the peeked flit
+        // (it only reads the flit: tap copies are cloned) and cache it.
+        plan.hr = m_router->traceHook(m_id, vc, tid, peek);
+        plan.trace_id = tid;
+        plan.route = nullptr;
+        plan.valid = true;
+    }
+
+    if (plan.hr.action != TraceReplay::HOOK_REWRITE || plan.hr.copies.empty()) {
+        // no fan-out: the ordinary path consumes it and reuses the cache
+        return false;
+    }
+
+    if (!plan.route) {
+        auto route = std::make_shared<MulticastRoute>();
+        const RouteInfo &r = peek->get_route();
+        route->flow_id = (uint32_t)r.src_ni;
+        route->vnet = vc / m_vc_per_vnet;
+        // One shared fork buffer means every branch must carry the same
+        // number of flits; the plan must agree (a mismatch is a plan bug).
+        const uint32_t flits = (uint32_t)m_router->traceExpectedFlits(tid);
+        route->packet_flits = flits;
+
+        MulticastBranch primary;
+        primary.outport = plan.hr.outport;
+        primary.dest_router = plan.hr.next;
+        primary.dest_ni = r.dest_ni;
+        primary.net_dest = plan.hr.net_dest;
+        primary.cls = plan.hr.cls;
+        primary.trace_id = plan.hr.cont;
+        primary.local = false;
+        route->branches.push_back(primary);
+        panic_if((uint32_t)m_router->traceExpectedFlits(plan.hr.cont) != flits,
+                 "Router[%d]: fan-out leg %d has %d flits but the arriving "
+                 "burst has %d: a shared fork buffer requires equal lengths",
+                 m_id, plan.hr.cont,
+                 m_router->traceExpectedFlits(plan.hr.cont), flits);
+
+        for (const auto &c : plan.hr.copies) {
+            MulticastBranch br;
+            br.local = (c.next == m_router->get_id());
+            br.outport = br.local ? -1
+                                  : m_router->traceOutportForNext(c.next);
+            br.dest_router = c.next;
+            br.dest_ni = r.dest_ni;
+            br.net_dest = c.net_dest;
+            br.cls = c.cls;
+            br.trace_id = c.cont;
+            route->branches.push_back(br);
+            panic_if((uint32_t)m_router->traceExpectedFlits(c.cont) != flits,
+                     "Router[%d]: copy leg %d has %d flits but the arriving "
+                     "burst has %d", m_id, c.cont,
+                     m_router->traceExpectedFlits(c.cont), flits);
+        }
+        plan.route = route;
+    }
+
+    int pkt = -1;
+    const McAdmitResult res = mu->admit(
+        plan.route->flow_id, plan.route->packet_flits,
+        (int)plan.route->branches.size(), m_id, vc, pkt);
+    if (res != McAdmitResult::Admitted) {
+        // Full-packet admission refused: the head stays in the link, no
+        // credit is returned, nothing is partially admitted.  The cached
+        // hook result survives, so the retry has no side effects.
+        m_router->schedule_wakeup(Cycles(1));
+        return true;
+    }
+
+    // Admit: consume the head and hand its ownership to the fork buffer.
+    m_in_link->consumeLink();
+    peek->set_in_net_kind(InNetKind::Multicast);
+    peek->increment_hops();
+    peek->set_enter_cycle(m_router->curCycle());
+    // The branch descriptors must exist before the FIRST flit is stored:
+    // the fork-buffer entry's ref_count is the number of branches that must
+    // send it (storeFlit reads p.branches.size()).
+    const bool routed = mu->setRoute(pkt, *plan.route);
+    assert(routed);
+    const bool stored = mu->storeFlit(pkt, peek);
+    assert(stored);
+    m_mc_packet[vc] = pkt;
+    m_mc_flits[vc] = 1;
+    m_mc_tid[vc] = tid;
+    plan.valid = false;
+    plan.route = nullptr;
+
+    if (last) {
+        mu->noteTailStored(pkt);
+        if (m_router->traceEnabled() && tid >= 0) {
+            panic_if(m_mc_flits[vc] != m_router->traceExpectedFlits(tid),
+                     "Router[%d]: multicast burst of rec %d delivered %d "
+                     "flits, plan expects %d", m_id, tid, m_mc_flits[vc],
+                     m_router->traceExpectedFlits(tid));
+            m_router->traceArrival(m_id, vc, tid);
+        }
+        m_mc_packet[vc] = -1;
+        m_mc_flits[vc] = 0;
+        m_mc_tid[vc] = -1;
+    }
+    increment_credit(vc, last, curTick());
+    if (m_in_link->isReady(curTick()))
+        m_router->schedule_wakeup(Cycles(1));
+    return true;
+}
+
 void
 InputUnit::wakeup()
 {
     flit *t_flit;
     if (m_in_link->isReady(curTick())) {
+
+        // ---- router_in_network: pre-consume stage -------------------------
+        // Reduction payload and admitted multicast flits are stored into
+        // their buffer BEFORE the flit is consumed off the link, so a
+        // rejected admission never pops (never loses) the flit and never
+        // returns upstream credit for it.
+        if (inNetPreConsume())
+            return;
 
         t_flit = m_in_link->consumeLink();
         DPRINTF(RubyNetwork, "Router[%d] Consuming:%s Width: %d Flit:%s\n",
@@ -116,8 +324,18 @@ InputUnit::wakeup()
             set_vc_active(vc, curTick());
 
             if (trace && tid >= 0) {
-                TraceReplay::HookResult hr =
-                    m_router->traceHook(m_id, vc, tid);
+                McPlan &plan = m_mc_plan[vc];
+                TraceReplay::HookResult hr;
+                if (plan.valid && plan.trace_id == tid) {
+                    // The hook already ran (and cached its side effects) when
+                    // this head was first considered for multicast admission;
+                    // running it twice would double-count arrivals / taps.
+                    hr = plan.hr;
+                    plan.valid = false;
+                } else {
+                    plan.valid = false;
+                    hr = m_router->traceHook(m_id, vc, tid, t_flit);
+                }
                 if (hr.action == TraceReplay::HOOK_REWRITE) {
                     // cut-through relay: rewrite the destination and this
                     // stream's identity; route directly to the pre-computed
@@ -146,7 +364,8 @@ InputUnit::wakeup()
                         // several "Local" output ports (one per ext link),
                         // and only the routing table knows which one leads
                         // to the dir the net_dest names.
-                        cp.outport = (c.next == m_router->get_id())
+                        cp.local = (c.next == m_router->get_id());
+                        cp.outport = cp.local
                                          ? -1
                                          : m_router->traceOutportForNext(
                                                c.next);

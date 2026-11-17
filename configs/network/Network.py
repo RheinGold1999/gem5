@@ -151,6 +151,115 @@ def define_options(parser):
         help="""SimpleNetwork links uses a separate physical
             channel for each virtual network""",
     )
+    parser.add_argument(
+        "--enable-multicast",
+        action="store_true",
+        default=False,
+        help="""router_in_network: enable in-router multicast replication.
+            Off = stock Garnet behaviour (trace copy legs / tester re-injection).
+            Requires an even vcs_per_vnet >= 2 when enabled.""",
+    )
+    parser.add_argument(
+        "--multicast-buffer-capacity",
+        type=int,
+        default=64,
+        help="router_in_network: shared fork buffer entries (flits).",
+    )
+    parser.add_argument(
+        "--multicast-max-packet-flits",
+        type=int,
+        default=32,
+        help="router_in_network: max flits of one admitted multicast packet.",
+    )
+    parser.add_argument(
+        "--multicast-max-flows",
+        type=int,
+        default=16,
+        help="router_in_network: max concurrent multicast flows.",
+    )
+    parser.add_argument(
+        "--multicast-max-packets",
+        type=int,
+        default=32,
+        help="router_in_network: max concurrent multicast packet contexts.",
+    )
+    parser.add_argument(
+        "--multicast-max-branches",
+        type=int,
+        default=8,
+        help="router_in_network: max branches per multicast packet.",
+    )
+    parser.add_argument(
+        "--multicast-flow-buffer-quota",
+        type=int,
+        default=0,
+        help="router_in_network: per-flow buffer quota (0 = whole buffer).",
+    )
+    parser.add_argument(
+        "--multicast-max-outstanding-flits",
+        type=int,
+        default=0,
+        help="""router_in_network: cap on reserved+used flits per packet
+            (length*branches; 0 = unlimited).""",
+    )
+    parser.add_argument(
+        "--multicast-buffer-read-ports",
+        type=int,
+        default=1,
+        help="router_in_network: fork buffer read ports.",
+    )
+    parser.add_argument(
+        "--multicast-admission-policy",
+        type=str,
+        default="full_packet",
+        help="router_in_network: multicast admission policy (v1 only "
+             "supports full_packet).",
+    )
+    parser.add_argument(
+        "--enable-reduction",
+        action="store_true",
+        default=False,
+        help="""router_in_network: enable in-network reduction.  Off = stock
+            Garnet behaviour exactly.""",
+    )
+    parser.add_argument(
+        "--reduction-max-contexts",
+        type=int,
+        default=8,
+        help="router_in_network: max concurrent reduction operations.",
+    )
+    parser.add_argument(
+        "--reduction-operand-buffer-bytes",
+        type=int,
+        default=4096,
+        help="router_in_network: operand buffer bytes per router.",
+    )
+    parser.add_argument(
+        "--reduction-max-packet-flits",
+        type=int,
+        default=32,
+        help="router_in_network: max payload flits per operation.",
+    )
+    parser.add_argument(
+        "--reduction-max-contributors",
+        type=int,
+        default=8,
+        help="router_in_network: max contributors per tree.",
+    )
+    parser.add_argument(
+        "--reduction-tree-config",
+        type=str,
+        default="",
+        help="""router_in_network: reduction trees, ';'-separated entries:
+            tree=<id>,router=<r>,rank=<n>,parent=<port|->,
+            parent_router=<r|->,children=<p1|p2>,local=<0|1>.""",
+    )
+    parser.add_argument(
+        "--reduction-enable-local-contributor",
+        action="store_true",
+        default=False,
+        help="router_in_network: allow the local NI to contribute.",
+    )
 
 
 def create_network(options, ruby):
@@ -206,6 +315,39 @@ def init_network(options, network, InterfaceClass):
         network.routing_algorithm = options.routing_algorithm
         network.garnet_deadlock_threshold = options.garnet_deadlock_threshold
         network.switch_arbiter = options.switch_arbiter
+
+        network.enable_multicast = getattr(options, "enable_multicast", False)
+        network.multicast_buffer_capacity = getattr(
+            options, "multicast_buffer_capacity", 64)
+        network.multicast_max_packet_flits = getattr(
+            options, "multicast_max_packet_flits", 32)
+        network.multicast_max_flows = getattr(
+            options, "multicast_max_flows", 16)
+        network.multicast_max_packets = getattr(
+            options, "multicast_max_packets", 32)
+        network.multicast_max_branches = getattr(
+            options, "multicast_max_branches", 8)
+        network.multicast_flow_buffer_quota = getattr(
+            options, "multicast_flow_buffer_quota", 0)
+        network.multicast_max_outstanding_flits = getattr(
+            options, "multicast_max_outstanding_flits", 0)
+        network.multicast_buffer_read_ports = getattr(
+            options, "multicast_buffer_read_ports", 1)
+        network.multicast_admission_policy = getattr(
+            options, "multicast_admission_policy", "full_packet")
+        network.enable_reduction = getattr(options, "enable_reduction", False)
+        network.reduction_max_contexts = getattr(
+            options, "reduction_max_contexts", 8)
+        network.reduction_operand_buffer_bytes = getattr(
+            options, "reduction_operand_buffer_bytes", 4096)
+        network.reduction_max_packet_flits = getattr(
+            options, "reduction_max_packet_flits", 32)
+        network.reduction_max_contributors = getattr(
+            options, "reduction_max_contributors", 8)
+        network.reduction_tree_config = getattr(
+            options, "reduction_tree_config", "")
+        network.reduction_enable_local_contributor = getattr(
+            options, "reduction_enable_local_contributor", False)
 
         # Create Bridges and connect them to the corresponding links
         for intLink in network.int_links:

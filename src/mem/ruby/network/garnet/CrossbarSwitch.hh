@@ -65,6 +65,18 @@ class CrossbarSwitch : public Consumer
         switchBuffers[inport].insert(t_flit);
     }
 
+    // router_in_network: internal traffic (multicast branch replicas,
+    // reduction results) enters its own per-output-port slot.  The slot is
+    // drained like an input port (up to maxCopiesPerInport per cycle), so an
+    // internal flit never displaces an ordinary one in the crossbar buffers.
+    inline void
+    update_sw_winner_internal(int outport, flit *t_flit)
+    {
+        // m_internal_base = the router's input-port count, set in init():
+        // internal traffic owns one extra slot per output port.
+        switchBuffers[m_internal_base + outport].insert(t_flit);
+    }
+
     inline double get_crossbar_activity() { return m_crossbar_activity; }
 
     bool functionalRead(Packet *pkt, WriteMask &mask);
@@ -74,6 +86,7 @@ class CrossbarSwitch : public Consumer
   private:
     Router *m_router;
     int m_num_vcs;
+    int m_internal_base = 0;
     double m_crossbar_activity;
     std::vector<flitBuffer> switchBuffers;
 };

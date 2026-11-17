@@ -55,7 +55,10 @@ CrossbarSwitch::CrossbarSwitch(Router *router)
 void
 CrossbarSwitch::init()
 {
-    switchBuffers.resize(m_router->get_num_inports());
+    // One buffer per input port plus one internal slot per output port for
+    // router_in_network traffic (multicast branches / reduction results).
+    m_internal_base = m_router->get_num_inports();
+    switchBuffers.resize(m_internal_base + m_router->get_num_outports());
 }
 
 /*
