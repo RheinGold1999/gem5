@@ -95,6 +95,7 @@ Router::Router(const Params &p)
     mp.max_outstanding_flits = p.multicast_max_outstanding_flits;
     mp.buffer_read_ports = p.multicast_buffer_read_ports;
     mp.admission_policy = p.multicast_admission_policy;
+    mp.tap_abandon_cycles = p.multicast_tap_abandon_cycles;
     m_multicast_unit = std::make_unique<MulticastUnit>(this, mp);
 
     ReductionParams rp;
@@ -118,6 +119,9 @@ Router::Router(const Params &p)
              (m_vc_per_vnet < 2 || (m_vc_per_vnet % 2) != 0),
              "enable_multicast requires an even vcs_per_vnet >= 2 (got %d)",
              m_vc_per_vnet);
+    fatal_if(p.trace_tap_branch && !p.enable_multicast,
+             "trace_tap_branch requires enable_multicast: the tap copy is an "
+             "extra LOCAL branch of the fork buffer");
 }
 
 void

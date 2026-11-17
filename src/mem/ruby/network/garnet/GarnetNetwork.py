@@ -117,6 +117,24 @@ class GarnetNetwork(RubyNetwork):
         "finds its FIFO full is dropped and counted in "
         "trace_tap_copy_buf_dropped (it never back-pressures the primary).",
     )
+    trace_tap_branch = Param.Bool(
+        False,
+        "Trace-replay tap copies ride the in-router multicast engine as an "
+        "extra LOCAL branch: the copy is a real multi-flit packet ejected "
+        "through the Local output port (out-VC, credit, unified output "
+        "arbitration) instead of a per-input-port FIFO.  Requires "
+        "trace_tap_real and enable_multicast; excludes "
+        "trace_tap_copybuf/trace_tap_perflit.",
+    )
+    multicast_tap_abandon_cycles = Param.UInt32(
+        0,
+        "With trace_tap_branch: cycles a LOCAL (tap) multicast branch may "
+        "stay blocked on an out-VC/downstream credit before it is abandoned "
+        "(its remaining fork-buffer references are dropped without sending, "
+        "counted in multicast_tap_branch_abandoned/multicast_tap_flits_dropped). "
+        "0 = never abandon (a stuck tap branch pins its packet's buffer "
+        "entries and eventually back-pressures admission).",
+    )
     fault_model = Param.FaultModel(NULL, "network fault model")
     garnet_deadlock_threshold = Param.UInt32(
         50000, "network-level deadlock threshold"
@@ -251,6 +269,14 @@ class GarnetRouter(BasicRouter):
     )
     multicast_admission_policy = Param.String(
         Parent.multicast_admission_policy, "multicast admission policy"
+    )
+    multicast_tap_abandon_cycles = Param.UInt32(
+        Parent.multicast_tap_abandon_cycles,
+        "cycles a blocked local (tap) branch may wait before abandonment",
+    )
+    trace_tap_branch = Param.Bool(
+        Parent.trace_tap_branch,
+        "tap copies ride the multicast engine as an extra LOCAL branch",
     )
     enable_reduction = Param.Bool(
         Parent.enable_reduction, "enable in-network reduction"

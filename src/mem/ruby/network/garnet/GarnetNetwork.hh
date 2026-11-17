@@ -269,6 +269,10 @@ class GarnetNetwork : public Network
     // never take a copy leg, an out-VC, an SA grant or a credit: the primary
     // stream behaves exactly as with taps off.
     bool traceTapCopyBuf() const { return m_trace_tap_copybuf; }
+    // A tap copy rides the multicast engine as an extra LOCAL branch (a real
+    // multi-flit packet through the Local output port), see
+    // MulticastUnit/MulticastParams::tap_abandon_cycles.
+    bool traceTapBranch() const { return m_trace_tap_branch; }
     int traceTapCopyBufDepth() const
     {
         return (int)m_trace_tap_copybuf_depth;
@@ -286,6 +290,7 @@ class GarnetNetwork : public Network
     uint32_t m_trace_tap_bw = 1;
     bool m_trace_tap_copybuf = false;
     uint32_t m_trace_tap_copybuf_depth = 16;
+    bool m_trace_tap_branch = false;
 
     // Configuration
     int m_num_rows;

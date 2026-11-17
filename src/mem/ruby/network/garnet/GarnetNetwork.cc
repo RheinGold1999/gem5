@@ -132,6 +132,22 @@ GarnetNetwork::GarnetNetwork(const Params &p)
     m_trace_tap_bw = p.trace_tap_bw;
     m_trace_tap_copybuf = p.trace_tap_copybuf;
     m_trace_tap_copybuf_depth = p.trace_tap_copybuf_depth;
+    m_trace_tap_branch = p.trace_tap_branch;
+    fatal_if(p.trace_tap_branch && !p.trace_tap_real,
+             "trace_tap_branch requires trace_tap_real (the branch carries a "
+             "real copy of the tapped stream)");
+    fatal_if(p.trace_tap_branch && !p.enable_multicast,
+             "trace_tap_branch requires enable_multicast (the tap copy is an "
+             "extra LOCAL branch of the in-router multicast engine)");
+    fatal_if(p.trace_tap_branch && p.trace_tap_copybuf,
+             "trace_tap_branch and trace_tap_copybuf are two different tap "
+             "realizations: the buffer clones at hook time into a private "
+             "FIFO (no out-VC, never ejected), the branch sends a real "
+             "multi-flit packet through the Local port");
+    fatal_if(p.trace_tap_branch && p.trace_tap_perflit,
+             "trace_tap_branch and trace_tap_perflit are two different tap "
+             "realizations (a branch keeps the Local out-VC for the whole "
+             "copy, perflit reshapes every flit into HEAD_TAIL)");
     fatal_if(p.trace_tap_perflit && !p.trace_tap_real,
              "trace_tap_perflit requires trace_tap_real");
     fatal_if(p.trace_tap_copybuf && !p.trace_tap_real,

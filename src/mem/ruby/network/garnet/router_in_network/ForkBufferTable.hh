@@ -217,6 +217,9 @@ class ForkBufferTable
             }
         }
         assert(slot >= 0);
+        for (uint32_t i = 0; i < p.length; i++) {
+            assert((int)i == (int)flit_index || p.entries[i] != slot);
+        }
         Entry &e = m_entries[slot];
         e.valid = true;
         e.packet = packet;
@@ -242,8 +245,17 @@ class ForkBufferTable
         assert(e.ref_count > 0);
         e.ref_count--;
         if (e.ref_count == 0) {
+            // The slot is about to be recycled: drop the packet's flit ->
+            // slot mapping too, otherwise a later dropRef() of the same flit
+            // (or of a branch still holding it) would hit the recycled entry
+            // and steal/corrupt another flit's reference count.
+            const int pkt = e.packet;
+            const int flit = e.flit_index;
             e.valid = false;
             e.packet = -1;
+            e.flit_index = 0;
+            e.ref_count = 0;
+            m_packets[pkt].entries[flit] = -1;
             m_used--;
             return true;
         }

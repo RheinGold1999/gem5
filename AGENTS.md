@@ -343,6 +343,21 @@ output port into the dir NI. Three shapes exist, `--trace-tap-copy-mode`:
   fresh Local out-VC (old reference; the Local port stays 1 flit/cycle).
   Measured 4/4 windows at vcs=1 (fidelity EXACT, A–F PASS), so the vcs>=2
   gate applies to `packet` only. Cost: dir `requestToDir` messages ×~1.6.
+* `branch`: the copy rides the **in-router multicast engine** as an extra
+  LOCAL branch of the tapped packet (`--enable-multicast` required; the
+  copybuf/perflit/bw shapes are rejected). Shared fork buffer, then a real
+  multi-flit packet through the Local output port with its own out-VC,
+  credit and unified-arbitration turn — one VC per copy instead of one per
+  flit, and no per-input-port FIFO. Same tap count/bytes as copybuf
+  (1067/830/2086/1849 copies). Costs **2.4%–4.0% makespan** vs copybuf
+  (2 379 000 / 2 032 000 / 6 847 000 / 6 196 000 vs 2 306 000 / 1 954 000 /
+  6 627 000 / 6 050 000 with `--enable-multicast` in both columns): every
+  tapped stream now enters the engine (packets admitted 427/349/793/711)
+  and each copy serialises on the Local port instead of draining in
+  parallel. `--multicast-tap-abandon-cycles=N` (default 4096, 0 = never)
+  is the only lossy path: a LOCAL branch blocked N cycles drops its
+  remaining fork-buffer references (`multicast_tap_branch_abandoned` /
+  `multicast_tap_flits_dropped`; in-network branches are never dropped).
 * `packet`: the copy is one multi-flit packet, so its Local out-VC stays
   busy until the copy's TAIL. At `vcs_per_vnet=1` this closes a deadlock
   loop (Local channel ↦ network channel ↦ Local) — measured **3 of 4

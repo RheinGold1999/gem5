@@ -64,6 +64,13 @@ struct MulticastParams
     int max_outstanding_flits = 0;  // 0 = unlimited
     int buffer_read_ports = 1;      // reserved for v2; v1 = 1 flit/branch/cycle
     std::string admission_policy = "full_packet";
+    // A LOCAL branch (trace tap copy) that stays blocked this long on an
+    // out-VC / downstream credit is abandoned: its remaining fork-buffer
+    // references are dropped without sending.  0 = never abandon.  This is
+    // what keeps a stuck tap from pinning buffer entries (and eventually
+    // back-pressuring admission) the way the copybuf FIFO's drop policy
+    // avoids.
+    int tap_abandon_cycles = 0;
 };
 
 /** Per-branch state.  One read pointer per branch -- never shared. */
@@ -79,6 +86,9 @@ struct McBranchState
     NetDest net_dest;
     int dest_router = -1;
     int trace_id = -1;
+    bool local = false;        // LOCAL leg (trace tap copy): abandonable
+    uint64_t wait_cycles = 0;  // blocked-on-VC/credit cycles since last send
+    bool abandoned = false;
     uint32_t read_index = 0;   // next flit index this branch sends
     bool head_sent = false;
     bool tail_sent = false;
@@ -153,6 +163,8 @@ class MulticastUnit : public InternalTrafficSource
     uint64_t m_packets_received = 0;
     uint64_t m_packets_admitted = 0;
     uint64_t m_packets_completed = 0;
+    uint64_t m_tap_abandoned = 0;
+    uint64_t m_tap_flits_dropped = 0;
     uint64_t m_admission_stall_cycles = 0;
     uint64_t m_admission_failures = 0;
     uint64_t m_buffer_stall_cycles = 0;
@@ -167,6 +179,10 @@ class MulticastUnit : public InternalTrafficSource
 
     void compactBranches();
     void releasePacket(int pkt);
+    int liveBranches(const McPacketState& p) const;
+    bool packetDone(const McPacketState& p) const;
+    void abandonBranch(int pkt_idx, int br_idx);
+    std::vector<std::pair<int, int>> m_abandon_pending;
     int resolveOutport(const McBranchState& br, int vnet);
     bool branchReady(const McBranchState& br, const McPacketState& pkt,
                      uint32_t* flit_index) const;
@@ -188,6 +204,8 @@ class MulticastUnit : public InternalTrafficSource
         statistics::Scalar branch_output_vc_wait_cycles;
         statistics::Scalar branch_credit_stall_cycles;
         statistics::Scalar buffer_refcount_updates;
+        statistics::Scalar tap_branch_abandoned;
+        statistics::Scalar tap_flits_dropped;
         statistics::Scalar buffer_high_watermark;
         statistics::Scalar buffer_occupancy_avg;
         void regStats(const std::string& prefix);

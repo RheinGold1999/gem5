@@ -122,7 +122,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--trace-tap-copy-mode",
-    choices=["packet", "perflit", "copybuf"],
+    choices=["packet", "perflit", "copybuf", "branch"],
     default="copybuf",
     help="Shape of a real tap copy at the router's Local output port.  "
          "'packet' (pre-existing): the copy of a tapped stream is one "
@@ -138,7 +138,13 @@ parser.add_argument(
          "ordinary 1 flit/cycle Local port -- the copy takes no copy leg, "
          "out-VC, SA grant or credit, so the primary stream keeps exact "
          "no-tap timing (no-tap makespan is reproduced bit for bit).  "
-         "Requires --trace-tap-real; excludes --trace-tap-bw.",
+         "Requires --trace-tap-real; excludes --trace-tap-bw.  'branch': the "
+         "copy rides the in-router multicast engine as an extra LOCAL branch "
+         "of the tapped packet (requires --enable-multicast): it shares the "
+         "fork buffer with the other legs, then sends a real multi-flit "
+         "packet through the Local output port with its own out-VC / "
+         "credit / unified-arbitration turn -- one VC per copy instead of "
+         "one per flit, and no per-input-port FIFO at all.",
 )
 parser.add_argument(
     "--trace-tap-bw",
@@ -525,14 +531,31 @@ if args.synthetic == "trace":
               "for the whole packet; at vcs=1 3 of 4 benchmark windows "
               "deadlock). Use --trace-tap-copy-mode=perflit, or pass "
               "--allow-unsafe-vcs1 to override for deadlock analysis only.")
-    if args.enable_multicast and args.trace_tap_copy_mode == "perflit":
+    if args.trace_tap_copy_mode == "branch":
+        if not args.trace_tap_real:
+            fatal("--trace-tap-copy-mode=branch requires --trace-tap-real "
+                  "(a branch carries a real copy of the tapped stream).")
+        if not args.enable_multicast:
+            fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
+                  "(the tap copy is an extra LOCAL branch of the fork "
+                  "buffer); use copybuf for a tap without the engine.")
+        if args.trace_tap_bw > 0:
+            fatal("--trace-tap-copy-mode=branch cannot be combined with "
+                  "--trace-tap-bw: a branch copy is one multi-flit packet "
+                  "holding a packet-length Local out-VC, so the Local door "
+                  "cannot hand out several copies per cycle.")
+    if (args.enable_multicast and args.trace_tap_copy_mode
+            in ("perflit", "packet")):
         # In-router multicast takes over the in-network fan-out of exactly the
-        # streams the per-flit tap rewrites; local tap legs stay on the copybuf
-        # FIFO, so the two copy shapes cannot be mixed.
-        fatal("--enable-multicast requires --trace-tap-copy-mode=copybuf "
-              "(local tap legs are delivered through the copy buffer; the "
-              "per-flit tap shape belongs to the legacy multicast-off "
-              "reference runs).")
+        # streams the per-flit tap rewrites; a real tap copy must be either
+        # the copy buffer or an explicit LOCAL branch, so the legacy copy
+        # shapes cannot be mixed in.
+        fatal("--enable-multicast requires --trace-tap-copy-mode="
+              "copybuf|branch (got '%s'): the per-flit tap shape belongs to "
+              "the multicast-off reference runs, and a real Local tap leg "
+              "must be an explicit branch (--trace-tap-copy-mode=branch) "
+              "rather than a TraceVc copy leg.",
+              args.trace_tap_copy_mode)
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
@@ -875,6 +898,10 @@ if args.synthetic == "trace":
     system.ruby.network.trace_tap_bw = args.trace_tap_bw
     system.ruby.network.trace_tap_copybuf = (
         args.trace_tap_copy_mode == "copybuf")
+    system.ruby.network.trace_tap_branch = (
+        args.trace_tap_copy_mode == "branch")
+    system.ruby.network.multicast_tap_abandon_cycles = (
+        args.multicast_tap_abandon_cycles)
     system.ruby.network.trace_tap_copybuf_depth = args.trace_tap_copybuf_depth
     system.trace_scheduler = TraceScheduler(
         plan_file=args.trace_plan,

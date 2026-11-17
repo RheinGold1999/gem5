@@ -724,3 +724,41 @@ Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
 该用 `--trace-tap-copy-mode=packet`);与 `--trace-tap-bw > 0` 互斥;
 `--trace-tap-copybuf-depth >= 1`。`--trace-tap-copy-mode=perflit` /
 `packet` 仍可显式选用(§11.5 的历史对照与 vcs=1 分析)。
+
+### 11.5.2 可选:`--trace-tap-copy-mode=branch` —— 拷贝作为组播分支
+
+`--enable-multicast` 打开时,tap 拷贝可以走 router 内组播引擎:不克隆进
+input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork buffer,
+再以真正的多 flit 包从 **Local 输出端口**发出(自己的 out-VC / credit /
+统一仲裁)。数据通路不需新代码(`deliverLocalTap` 在 copybuf 关闭时本来
+就会把 Local `CopyInfo` 放进 `HookResult.copies`),branch 模式是显式门禁
++ 放弃策略。
+
+**门禁**(config 期 fatal):需要 `--trace-tap-real` 与 `--enable-multicast`;
+与 `--trace-tap-copybuf*` / `--trace-tap-perflit` / `--trace-tap-bw > 0`
+互斥。开组播时 `packet` / `perflit` 被拒绝,只能 `copybuf|branch`。
+
+**放弃**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有 LOCAL
+分支可放弃;阻塞超过阈值即丢弃该分支尚未发出的引用(计数
+`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`),网络内
+分支永不丢弃。s4-layer-a 阈值 8 实测:12 分支放弃、81 flit 丢弃、793 包
+全部完成、reconcile PASS、makespan 6 829 000。
+
+**对照**(两列都开 `--enable-multicast`,其余参数相同):
+
+| window | copybuf | branch | 差 | reconcile | 每链路 flit |
+|---|---|---|---|---|---|
+| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% | PASS | EXACT 13633 |
+| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% | PASS | EXACT 11920 |
+| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% | PASS | EXACT 47636 |
+| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% | PASS | EXACT 42904 |
+
+慢的原因是每个被 tap 的流都进入组播引擎(admitted 427/349/793/711)、每个
+拷贝变成多 flit 包在 Local 口串行;copybuf 则与普通端口并行。tap 拷贝走
+Local **ext** link,不改变 `int_links`,所以每链路计数仍 EXACT。
+组播引擎不是瓶颈:0 次 admission 失败、默认阈值下 0 放弃、每 router 峰值
+占用 2/2/5/5。
+
+**注**:§11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同)是**不开
+组播**的基线;上表两列都开了组播,所以 copybuf 数值略有不同
+(2 306 000 vs 2 313 000 等)。

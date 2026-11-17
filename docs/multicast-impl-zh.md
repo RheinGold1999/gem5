@@ -1,0 +1,551 @@
+# Garnet 路由器内组播（in-router multicast）工作原理
+
+本文说明 `--enable-multicast` 打开时,一个 fan-out（一进多出）数据包在 Garnet 路由器里
+**如何被共享 fork buffer 接住、如何由每个分支独立发送、如何与正常流量共享出端口**。
+只讲组播;归约（reduction）是独立模块,见 `docs/multicast-reduction-router-impl.md`。
+
+相关代码（全部在 `src/mem/ruby/network/garnet/` 下）:
+
+| 文件 | 作用 |
+|---|---|
+| `router_in_network/MulticastUnit.{hh,cc}` | 组播引擎:准入、存 flit、分支调度、发包、统计 |
+| `router_in_network/ForkBufferTable.hh` | 纯记账的 fork buffer（容量 / 预留 / 引用计数 / 配额） |
+| `router_in_network/McastRoute.hh` | 从 trace plan 得到的 fan-out 描述（主分支 + 各拷贝分支） |
+| `InputUnit.{hh,cc}` | 消费侧接入点:`inNetPreConsume()` 里的 peek→准入→存 flit |
+| `SwitchAllocator.{hh,cc}` | 统一出端口仲裁:normal / multicast / reduction 三类共享一个端口 |
+| `CrossbarSwitch.{hh,cc}` | 每个出端口多出的一块 internal switch buffer,承载引擎产生的 flit |
+| `Router.{hh,cc}` | 持有两个引擎,`grant_internal_switch()` 把 flit 送进 crossbar |
+| `flit.{hh,cc}` | `InNetKind` 标记（None / Multicast / Reduction） |
+
+---
+
+## 1. 开关语义
+
+`--enable-multicast`（默认 **off**）只是让"路由器内复制"这条通路存在:
+
+* **off**:没有任何 flit 带 `InNetKind::Multicast`,组播引擎不接收 flit、不申请出 VC、
+  不参与仲裁;每个 flit 走原生 Garnet 的 crossbar 通路。四个默认 trace 窗口的
+  makespan / 逐链路 flit 数与改动前**逐 tick 相同**,这是"关闭即原生"的硬证据。
+* **on**:只有 **trace hook 判定为 fan-out（`HookResult.copies` 非空）的包**进入
+  引擎;其余所有流量（合成流量、无 fan-out 的 trace 流、跨 die 流量）仍走原生通路。
+
+也就是说开关本身不改变任何既有流量的路径,改变的只是"需要复制的那部分包"由谁复制:
+以前由 `TraceVc` + SwitchAllocator 的多 leg 复制,现在由 fork buffer + 分支完成。
+
+---
+
+## 2. 为什么要在 router 内做:两种复制方式的差别
+
+原来的 trace 复制（`--trace-mcast-replication`）是**在输入 VC 上按 leg 逐 flit 复制**:
+同一个 flit 被克隆出 N 份、分别申请各自的出 VC,然后原 flit 只有在所有 leg 都发完后
+才被弹出、才归还输入 VC 的 credit。由此带来两个结构性限制:
+
+1. 输入 VC 被"最慢的 leg"拖住:某条 leg 没有出 VC 或没有下游 credit 时,整个包的
+   剩余 flit 无法继续进入路由器,输入 VC 长期占用,形成队头阻塞;
+2. 多 flit 包 × 多 leg 时,复制在输入 VC 上串行化,无法与"别的新包进入"重叠。
+
+router 内组播把这两件事解耦:**flit 只存一份（共享 fork buffer）,credit 存进来就还,
+复制动作延后到每个分支真正发送时**。每多一个分支只多一次"读 buffer + 发包",不再多
+一份 buffer 占用。
+
+---
+
+## 3. 三层数据结构
+
+### 3.1 Flow（流）
+
+```c++
+struct FlowCtx {
+    bool     valid;
+    uint32_t id;
+    uint32_t used;     // 该流当前占用的 entry 数
+    uint32_t quota;    // 该流的 buffer 配额
+    uint32_t packets;  // 该流进行中的 packet 数
+};
+```
+
+v1 的 `flow_id` = 源 NI 号（`route.src_ni`）。`quota` 来自
+`--multicast-flow-buffer-quota`,0 表示"配额 = 整个 buffer"。配额的作用是防止一条
+大流把共享 buffer 全部占满,使其它流永远无法准入。
+
+### 3.2 Packet（包上下文）
+
+```c++
+struct PacketCtx {
+    bool     valid;
+    uint32_t flow;
+    uint32_t length;      // 该包的 flit 数（来自 plan: traceExpectedFlits）
+    uint32_t reserved;    // 已为该包预留但尚未落盘的 entry 数
+    uint32_t arrived;     // 已落盘的 flit 数
+    uint32_t branches;    // 分支数（= ref_count 初值）
+    int      inport, vc;  // 来源端口 / 输入 VC（仅用于诊断）
+};
+```
+
+`reserved` 与 `arrived` 分开计数,是为了让"整包预留"和"逐 flit 落盘"可以互相独立地
+被检查:`reserved` 是还没来的那部分容量,`arrived` 是已经在 buffer 里的部分。
+
+### 3.3 Branch（分支）——每个分支一个独立状态
+
+```c++
+struct McBranchState {
+    int      pkt, branch_id;
+    int      outport;           // -1 = 由 routing table 按 net_dest 解析
+    int      resolved_outport;
+    int      outvc;             // 本分支独占的出 VC,-1 = 尚未分配
+    int      vnet, cls;
+    NetDest  net_dest;
+    int      dest_router, trace_id;
+    uint32_t read_index;        // 本分支自己的读指针（绝不共享）
+    bool     head_sent, tail_sent;
+};
+```
+
+分支 0 是"主延续"（原始 packet 的 route）,分支 1..N 是拷贝 leg。
+**每个分支一个 `read_index`**——这是整个设计的关键:慢分支慢在自己身上,
+不会把别的分支的读指针一起拖住。一个共享读指针会直接退化成"最慢者决定全体",
+规范里明确禁止。
+
+### 3.4 Entry（fork buffer 的一项）
+
+```c++
+struct Entry {
+    bool     valid;
+    int      packet;
+    uint32_t flit_index;
+    int      ref_count;   // 还有几个分支需要发这一 flit
+};
+```
+
+flit 本体存在 `MulticastUnit::m_slot_data[slot]`,`Entry` 只做记账。
+**一个 entry 只被真正发送时才会减引用**:`ref_count` 从 `branches` 开始,每被一个分支
+发出去一次减 1,减到 0 才释放 `flit*`。被仲裁器"看中"（grant）不算消费。
+
+---
+
+## 4. 一个 fan-out 包的完整生命周期
+
+### 4.1 到达:先 peek,后决定
+
+`InputUnit::wakeup()` 的第一步就是 `inNetPreConsume()`,它**在 `consumeLink()` 之前**
+用 `m_in_link->peekLink()` 拿到队头 flit。原因很实在:
+
+* 若先弹出再发现"buffer 不够 / 描述符不够",flit 已经离开链路、上游 credit 已经
+  归还,这个包要么被丢弃要么被拆成半个——两者都违反"绝不部分准入";
+* 所以准入必须在"消费"之前完成。被拒时 flit 仍留在链路里,不归还 credit
+  （上游 VC 继续背压）,下一拍再看一次。
+
+### 4.2 读取 fan-out 计划（hook 只跑一次）
+
+fan-out 计划来自 `Router::traceHook()`,但 hook 有副作用（`TraceReplay::deliverLocalTap`
+会打 `TAP_LOCAL` 事件、把本地 tap 拷贝推进 copybuf FIFO）。因此 hook 结果按
+`(inport, vc)` 缓存在 `InputUnit::m_mc_plan[vc]` 里:
+
+```c++
+struct McPlan {
+    bool      valid;
+    int       trace_id;
+    TraceReplay::HookResult hr;
+    MulticastRoutePtr       route;   // 由 hr 构造一次,复用
+};
+```
+
+* 首次看到某个 head:跑一次 hook,缓存 `hr`;若 `hr.action != HOOK_REWRITE` 或
+  `hr.copies` 为空（无 fan-out）,直接交回原生的消费路径（原生路径也会复用这份缓存,
+  所以 hook 仍然只跑一次）;
+* 由 `hr` 构造 `MulticastRoute`:主分支来自 `hr` 自身的 `{outport, next, net_dest, cls, cont}`,
+  每个 copy leg 一条 `{local = (next == 本路由器), outport = local ? -1 : traceOutportForNext(next),
+  dest_router = next, net_dest, cls, trace_id = cont}`;
+* **一致性检查**:`packet_flits = traceExpectedFlits(该 head 的 rec)`,每个 leg 的
+  `traceExpectedFlits(cont)` 必须等于它,否则 panic。共享 buffer 只存一份 flit,
+  所有分支按同一个 flit 序列发送,长度不同在语义上就不可表达（这是 plan 的错误,
+  不是运行时可妥协的情况）。
+
+### 4.3 整包准入（atomic）
+
+`ForkBufferTable::admit(flow, flits, branches, inport, vc, &pkt)` 按顺序检查,
+**任何一项失败都直接返回,且不改动任何状态**:
+
+| 顺序 | 检查 | 失败码 |
+|---|---|---|
+| 1 | `0 < flits <= multicast_max_packet_flits` | `BadPacketLength` |
+| 2 | `branches >= 1` | `NoBranch` |
+| 3 | `max_outstanding_flits > 0` 时要求 `flits × branches <= max_outstanding_flits` | `TooManyOutstanding` |
+| 4 | 本流配额:`used + flits <= quota`（且新流必须能装下自己的整包） | `FlowQuota` |
+| 5 | 共享 buffer:`used + reserved + flits <= capacity` | `NoEntries` |
+| 6 | packet 上下文槽 / branch 描述符槽 / flow 槽 | `NoPacketSlot` / `NoBranchSlot` / `NoFlowSlot` |
+
+全部通过后一次性提交:`m_reserved += flits`、`flow.used += flits`、
+`flow.packets++`、占用 packet 槽、分支计数写入。
+
+要点:
+
+* **容量检查按整包做**,不是按 flit 做。一个 8-flit 的包在 buffer 只剩 4 项时
+  根本不会被接纳,绝不会出现"前 4 个 flit 在 buffer 里、后 4 个卡在链路里"的半包。
+* **`max_packet_flits` 是硬上限**:超过它的包直接拒绝,不截断、不降级。
+  （因此配置时必须保证 `multicast_max_packet_flits <= multicast_buffer_capacity`,
+  否则所有超长包都必然被拒。这是配置约束,不是静默行为。）
+* 被拒后 `InputUnit` 的动作:保持 head 在链路中、**不归还 credit**、`schedule_wakeup(1)`
+  下一拍重试,复用缓存的 plan（hook 不再跑）。这就是规范允许的队头阻塞:
+  这一个输入 VC 停住,但不影响其它 VC / 其它端口。
+
+### 4.4 落盘:head + body/tail 逐 flit 进 buffer
+
+准入成功后,head 被 `consumeLink()` 弹出并交给引擎;
+
+```c++
+mu->setRoute(pkt, *plan.route);   // 必须先装分支描述符
+mu->storeFlit(pkt, head);         // 再存第一个 flit
+```
+
+**顺序不能反**:`storeFlit()` 里 entry 的 `ref_count` 取的是 `p.branches.size()`,
+如果先存 flit 后 `setRoute`,第一个 entry 的 `ref_count` 会是 0,一发送就断言失败
+（这正是第一次 `--enable-multicast` 跑崩的原因:
+`ForkBufferTable.hh:242 Assertion 'e.ref_count > 0' failed`）。
+
+此后每个 body/tail 到达时走 `inNetPreConsume()` 的第二条分支:
+
+```c++
+if (mu->enabled() && m_mc_packet[vc] >= 0) {
+    consumeLink();
+    mu->storeFlit(pkt, flit);          // 存一份,所有权转移给 buffer
+    if (tail) { mu->noteTailStored(pkt); ... }
+    increment_credit(vc, last, curTick());   // 立刻归还输入 VC credit
+    ...
+}
+```
+
+每个 flit 落盘后**立即**归还一个上游 credit:输入 VC 的释放与分支进度完全解耦。
+tail 到达时检查实际 flit 数与 plan 一致（`Router[%d]: multicast burst of rec %d
+delivered %d flits, plan expects %d`）,并打点 `traceArrival()`。
+
+### 4.5 分支发送（每个分支自己的节拍）
+
+分支调度在每个出端口的仲裁周期里发生（见第 5 节）。`MulticastUnit::collectRequests()`
+挑选"当前可发"的分支:
+
+```c++
+if (!pkt.valid || br.tail_sent)          return false;
+if (br.read_index >= pkt.arrived)        return false;   // flit 还没到
+if (pkt.slot_of_flit[br.read_index] < 0) return false;
+```
+
+然后检查资源,并**区分两种等待并分别计数**:
+
+* `br.outvc < 0` → 需要 `OutputUnit::has_free_vc(vnet, cls)`,没有就
+  `branch_output_vc_wait_cycles++`（出 VC 不够）;
+* `br.outvc >= 0` → 需要 `OutputUnit::has_credit(br.outvc)`,没有就
+  `branch_credit_stall_cycles++`（下游 credit 不够）。
+
+两条都是"本分支自己等",别的分支照常前进。
+
+**出 VC 只在真正要发 head 时申请**,绝不在准入时给所有分支预占 VC:
+
+```c++
+if (outvc < 0) {
+    outvc = out_unit->select_free_vc(vnet, cls);   // 现在就分配
+    if (outvc < 0) return nullptr;                 // 失败:什么都不改
+    br.outvc = outvc;
+}
+```
+
+分配后这个 VC 归该分支独占,直到它的 TAIL 发出、由下游 free-VC 机制回收。
+分支从不绕过 Garnet 的 VC 分配,也不自己维护 credit 计数:所有 credit 操作都通过
+`OutputUnit::decrement_credit()` / `increment_credit()`。
+
+### 4.6 提交:Grant ≠ Send ≠ Commit
+
+`commit(req)` 会**重新校验**一次（因为 `collectRequests` 之后到真正发包之间可能
+过了一个仲裁步骤）:
+
+1. 分支仍然 ready（`branchReady`）;
+2. 出 VC 仍可用（新分配成功,或已有 VC 仍有 credit）;
+3. 全部满足才做真正的发送动作:
+   ```c++
+   flit* nf = src->clone(m ? m->clone() : MsgPtr());
+   route.trace_id = br.trace_id;  route.dest_router = br.dest_router;
+   route.net_dest = br.net_dest;
+   nf->set_route(route); nf->set_outport(port); nf->set_vc(outvc);
+   nf->advance_stage(ST_, m_router->curCycle());
+   out_unit->decrement_credit(outvc);
+   if (m_table.dropRef(slot)) { m_slot_data[slot] = nullptr; delete src; }
+   br.read_index++;
+   if (idx == 0)            br.head_sent = true;
+   if (idx + 1 == length)   br.tail_sent = true;
+   m_router->grant_internal_switch(InNetKind::Multicast, nf);
+   ```
+
+失败路径全部是 `return nullptr`,**不推进 `read_index`、不减 `ref_count`、不动
+round-robin 指针、不消费 credit**。所以"仲裁器看中了但没发出去"不会造成任何
+状态漂移。
+
+每个分支拿到的是**独立的 `flit` 和独立的 `Message` 克隆**（`m->clone()`）:
+`OutputUnit` 里存的是裸 flit 指针,而 gem5 的 enqueue/dequeue 记账是按 `Message`
+对象做的,所以每个副本必须有自己的一份（与原有 tap-copy 逐副本 clone 的做法一致）。
+主分支克隆自原始 `MsgPtr`,拷贝分支各有一份独立 `Message`。
+
+### 4.7 引用计数与释放
+
+* 存 flit 时 `ref_count = branches`;
+* 每个分支成功发出一份 → `dropRef(slot)` 减 1,`buffer_refcount_updates++`;
+* `ref_count == 0` → 释放 `flit*`（`delete`）,slot 回到池子;
+* 某分支发出 TAIL（`idx + 1 == length`）→ `tail_sent = true`;
+* **所有分支都 `tail_sent`** → `m_table.releasePacket(pkt)`（归还该包剩余预留下
+  若有）、清空分支表、`packets_completed++`、`compactBranches()` 重排扁平分支
+  列表并把每个端口的 RR 指针取模修正。
+
+因此一个 flit 的死亡时机是"最后一个需要它的分支发完",而不是"任何一个分支发完"。
+
+---
+
+## 5. 统一出端口仲裁
+
+引擎没有自己的出端口通路:所有 flit（normal / multicast branch / reduction result）
+都经过 `SwitchAllocator::arbitrate_outports()` 的**同一个每端口仲裁**,
+每端口每拍最多一个 grant。
+
+### 5.1 三类轮转
+
+```c++
+int rot = m_internal_rr[outport] % 3;   // 0: normal 先,1: multicast 先,2: reduction 先
+InNetKind first  = (rot == 1) ? Multicast : Reduction;
+InNetKind second = (rot == 1) ? Reduction : Multicast;
+internal_granted = grantInternal(outport, first) ||
+                   grantInternal(outport, second);
+```
+
+* `rot != 0` 时先给出端口内部的 multicast / reduction 请求一次机会;
+* 内部请求得到 grant 后,本拍不再走 normal 的 crossbar 请求循环
+  （`while (!internal_granted && ...)`）;
+* `rot == 0` 时先给 normal;若 normal 本拍一个都没发出去
+  （`!internal_granted && sent == 0`）,再让内部请求补位——这样 normal 流量
+  不会被组播/归约长期饿死;
+* `m_internal_rr[outport]` 每拍轮转,三类轮流优先。
+
+### 5.2 请求与提交
+
+`grantInternal(outport, kind)`:
+
+```c++
+if (!unit->enabled()) return false;
+if (unit->empty())    return false;
+std::vector<InternalOutputRequest> reqs;
+unit->collectRequests(outport, reqs, 1);   // 最多 1 个,保证端口一 flit/拍
+if (reqs.empty()) return false;
+m_internal_requests++;
+flit *f = unit->commit(reqs[0]);
+if (f == nullptr) { m_internal_stall_cycles++; return false; }
+m_output_arbiter_activity++;
+```
+
+`collectRequests()` 里已经按"端口匹配 + 分支 ready + VC/credit 可用"筛选过,
+`commit()` 再校验一次。这就是规范要求的 Grant / Send / Commit 三段:
+在本实现里是同步调用链（grant 的那一拍就完成 send+commit）,但三者语义分开写,
+失败路径不产生任何副作用。
+
+### 5.3 internal switch buffer
+
+`grant_internal_switch()` 不经过 `arbitrate_inports` 的正常输入端口请求,
+而是直接把 flit 放进该出端口独立的 internal slot:
+
+```c++
+crossbarSwitch.update_sw_winner_internal(t_flit->get_outport(), t_flit);
+schedule_wakeup(Cycles(1));
+```
+
+`CrossbarSwitch::init()` 把 `switchBuffers` 扩容为
+`m_internal_base(=输入端口数) + 出端口数`,internal flit 落在
+`switchBuffers[m_internal_base + outport]`,`wakeup()` 与 normal 的 switch buffer
+同一套逻辑（等一拍 → `LT_` → `OutputUnit::insert_flit()`）,所以在出端口之后
+的行为与普通 flit 完全一致,仍受下游 credit 与 free-VC 机制约束。
+
+---
+
+## 6. 配置参数（组播相关）
+
+| 选项 | 默认 | 含义 |
+|---|---|---|
+| `--enable-multicast` | off | 打开组播引擎 |
+| `--multicast-buffer-capacity` | 64 | 共享 fork buffer 的 entry 数 |
+| `--multicast-max-packet-flits` | 32 | 单包 flit 上限（必须 ≤ capacity） |
+| `--multicast-max-flows` | 16 | 并发流上限 |
+| `--multicast-max-packets` | 32 | 并发 packet 上下文上限 |
+| `--multicast-max-branches` | 8 | 并发分支描述符上限 |
+| `--multicast-flow-buffer-quota` | 0 | 每流配额（0 = 整个 buffer） |
+| `--multicast-max-outstanding-flits` | 0 | `flits×branches` 上限（0 = 不限） |
+| `--multicast-buffer-read-ports` | 1 | v1 保留（每分支每拍 1 flit） |
+| `--multicast-admission-policy` | full_packet | v1 只支持 `full_packet`,其它值 fatal |
+
+额外的硬性检查（`Router` 构造时）:
+
+* `--enable-multicast` 要求 **`--vcs-per-vnet` 为 ≥2 的偶数**。分支按 class 分离出 VC
+  （行方向 leg 占偶数偏移、列方向 leg 占奇数偏移）,
+  非偶数 VC 无法做到,直接 fatal。
+* `--enable-multicast` 只允许 `--trace-tap-copy-mode=copybuf|branch`(其余
+  perflit/packet 直接 driver fatal):本地 tap 拷贝要么走 copybuf FIFO,要么
+  显式成为“额外的 LOCAL 分支”(branch);per-flit packet 是"组播关闭"时代的
+  参照实现。
+* `--enable-reduction` 必须给 `--reduction-tree-config`,否则 driver fatal
+  （没有树就没有任何端口能成为贡献者,打开等于静默无效）。
+
+---
+
+## 7. 统计
+
+只有 `--enable-multicast` 打开时才会注册（关闭时 `stats.txt` 里没有任何新增行,
+所以关闭态的数字与原生完全可比）:
+
+`multicast_packets_received` / `_admitted` / `_completed`、
+`multicast_admission_failures`、`multicast_admission_stall_cycles`、
+`multicast_buffer_stall_cycles`、`multicast_buffer_high_watermark`、
+`multicast_buffer_occupancy_avg`、`multicast_buffer_refcount_updates`、
+`multicast_active_flows` / `_packets` / `_branches`、
+`multicast_branch_stall_cycles`、`multicast_branch_flits_sent`、
+`multicast_branch_output_vc_wait_cycles`、`multicast_branch_credit_stall_cycles`。
+
+另加路由器级的统一仲裁计数:`out_arb_internal_requests`、
+`out_arb_multicast_grants`、`out_arb_reduction_grants`、`out_arb_internal_stall_cycles`。
+
+诊断含义:
+
+* `admission_failures > 0` → buffer / 配额 / 描述符不足,包被整包拒绝(输入 VC 阻塞);
+* `branch_output_vc_wait_cycles` 高 → 出 VC 是瓶颈（该端口 vnet/class 的 VC 太少）;
+* `branch_credit_stall_cycles` 高 → 下游 input buffer 满（真正的下游背压）;
+* `buffer_high_watermark` 贴近 capacity → 共享 buffer 是瓶颈;
+* `out_arb_internal_stall_cycles` 高 = 内部请求拿到轮转机会却 commit 失败（VC/credit 缺失）。
+
+---
+
+## 8. 死锁分析（组播部分）
+
+路由器内部新增的资源链:
+
+```
+输入 VC ──(存 flit, 立即还 credit)──▶ fork buffer entry ──▶ 分支 read pointer
+                                                        └──▶ 分支出 VC ──▶ 下游输入 VC
+```
+
+* **输入 VC → fork buffer 是单向的**:flit 一落盘就归还上游 credit,输入 VC 的释放
+  不等任何分支进度,因此这条边不可能与"分支等资源"形成环。
+* **fork buffer 不是"持有等下游"的资源**:分支只在**还没拿到**出 VC 时等待,
+  绝不会"拿着一个出 VC 等另一个出 VC";一个分支同时最多拥有一个出 VC。
+* **出 VC 持有到 TAIL**:与普通 Garnet 包完全一样,由下游 free-VC credit 回收,
+  没有引入新的持有期或新的 VC 依赖方向。
+* **仲裁不产生"占用等待"**:每端口每拍至多一个 grant,候选请求本身不持有资源
+  （请求只是候选,commit 才分配/消费）,失败的 grant 不推进任何指针。
+
+系统级风险与应对:
+
+* **准入失败造成的 HOL**:被拒的 head 占住一个输入 VC。这是规范接受的代价;
+  v2 的 escape-VC / 专用 VNet 方案在实测的四个窗口里并不需要
+  （admission 失败数为 0）。
+* **单树 rank 序（`parent.rank < child.rank`）只是单树无环论证**,不是全网死锁证明;
+  四个窗口 + 合成压测无死锁,这只是证据,不是证明（完整证明需要规范里列出的
+  escape-VC / dedicated-VNet 构造）。
+
+---
+
+## 9. 验证结果
+
+### 9.1 主机单测（不需要 gem5 二进制）
+
+`tests/router_in_network/test_fork_buffer.cc`（M1 一进二、M4 buffer < packet 整包拒绝、
+M5 buffer == packet 接纳、M6 流配额、M7 并发包/无部分准入/描述符耗尽、
+outstanding 上限、refcount 生命周期）:
+
+```
+g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffer.cc && /tmp/t_fork
+# FORK BUFFER: all checks passed
+```
+
+### 9.2 trace replay（默认 trace `noc-trace-4x6-xy`,repeat=1）
+
+| 窗口 | 关闭（参考） | `--enable-multicast` | reconcile | 逐链路 flit |
+|---|---|---|---|---|
+| s1-layer-a | 2 313 000 | 2 306 000 | A–F PASS | EXACT（13633） |
+| s1-layer-b | 1 971 000 | 1 954 000 | A–F PASS | EXACT（11920） |
+| s4-layer-a | 6 621 000 | 6 627 000 | A–F PASS | EXACT（47636） |
+| s4-layer-b | 6 069 000 | 6 050 000 | A–F PASS | EXACT（42904） |
+
+* 关闭态与参考**逐 tick 相同**（makespan、逐链路 flit、reconcile）;
+* 打开态 per-link flit 与 `records.csv` 推导的静态计划完全一致:组播引擎只是改变了
+  **复制发生在哪里**,没有增减网络上的 flit 总数;
+* s1-layer-a 的引擎计数:23 包 received/admitted/completed、78 次分支发送、
+  78 次 refcount 更新、峰值 buffer 占用 2、出 VC 等待 34 拍、**admission 失败 0**。
+
+makespan 略快/略慢几拍,来源是分支独立推进改变了 flit 的发送时序,不改变总量。
+
+---
+
+## 10. 已知限制
+
+1. **必须等长**:共享 buffer 的语义要求一个包的所有分支 flit 数一致;
+   不一致在 `InputUnit` 里直接 panic（plan 错误）。
+2. **`buffer_read_ports` 保留**:v1 每拍每分支最多发 1 flit,端口仲裁已经保证
+   每端口每拍 1 个 grant。
+3. **仅 `full_packet` 准入**;流配额是静态的（规范允许 v1 这样做）。
+4. **fan-out 计划来自 trace hook**:没有 trace plan（纯合成流量）时不会有
+   `HookResult.copies`,组播引擎即使打开也不会被触发。要让合成流量产生 fan-out,
+   需要在网络层协议/Tester 里显式构造 `MulticastRoute`。
+5. **本地 tap 拷贝有两种实现**:默认 `copybuf`(hook 时克隆进 input 端口自己的
+   FIFO,不占 Local 口/out-VC/credit,makespan 与 no-tap 逐 tick 相同);
+   `--trace-tap-copy-mode=branch` 则把拷贝当作被 tap 包的**额外 LOCAL 分支**
+   走组播引擎(共享 fork buffer,真正以多 flit 包从 Local 口发出,占用自己的
+   out-VC/credit/统一仲裁)。组播打开时 perflit/packet 被 driver 拒绝。
+   branch 比 copybuf 慢 2.4%–4.0%(见 §11)。
+6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 4096,
+   0=永不放弃)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
+   因此 trace 的 fan-out 永远完整。放弃是唯一的“有损”路径(有统计计数)。
+7. 长时间高压压测不构成形式化死锁证明(见第 8 节)。
+
+---
+
+## 11. tap 拷贝作为组播分支(`--trace-tap-copy-mode=branch`)
+
+`--enable-multicast` 打开后,tap 拷贝有第二种实现:不克隆进 input 端口 FIFO,
+而是作为被 tap 包的**一条额外的 LOCAL 分支**进入 fork buffer,与网络内分支
+共享同一份数据,然后以真正的多 flit 包从 **Local 输出端口**发出(自己的
+out-VC、credit、统一输出仲裁)。数据通路**不需要新代码**:`deliverLocalTap`
+在 copybuf 关闭时本来就会把一条 Local `CopyInfo` 放进 `HookResult.copies`,
+branch 模式 = 显式的门禁 + 放弃(abandon)策略。
+
+**门禁**(全部在 config 期 fatal):需要 `--trace-tap-real` 与
+`--enable-multicast`;与 `--trace-tap-copybuf*`、`--trace-tap-perflit`、
+`--trace-tap-bw > 0` 互斥。copybuf 的 `trace_tap_copy_buf_*` 统计在 branch
+下为 nan/缺失,投递计数仍是 `trace_tap_local_delivered`(四窗口 1067/830/
+2086/1849 个拷贝,259 056/222 176/794 304/646 784 字节,与 copybuf 完全一致)。
+
+**放弃策略**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有
+**LOCAL** 分支可能被放弃。它在 out-VC 或下游 credit 上阻塞超过阈值后,把这个
+分支对“尚未发出的每个 flit”的引用统一 drop(引用归零即释放 entry,不影响
+其它分支),标记 `tail_sent`,全部分支结束时释放包;计数
+`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`。尚未到达的
+flit 在 store 时按“还活着的分支数”记 `ref_count`,自动排除已放弃分支。
+s4-layer-a 用阈值 8 实测:12 个分支被放弃、丢弃 81 个 flit,793 个包全部
+完成,reconcile A–F PASS,makespan 6 829 000(不放弃时 6 847 000)。
+
+**slot 复用**(实测踩到的坑):entry 一旦 refcount 归零就会被**同一包的后续
+flit**复用(全包预留只保证空间,不保证实体常驻),因此 `dropRef()` 必须同时
+清掉包内 `flit → slot` 映射,单元侧的 `slot_of_flit[]` 也一样。否则分支的
+`dropRef` 会命中被复用的 entry、改掉别的 flit 的引用计数——这是 branch 模式
+最初的崩溃点(`ForkBufferTable::releasePacket` 的
+`idx < 0 || !m_entries[idx].valid`)。
+
+**性能对照**(两列都开 `--enable-multicast`,同一 plan / repeat / sim-cycles;
+四窗口都过 reconcile A–F 与 per-link flits EXACT):
+
+| window | copybuf | branch | branch 相对 copybuf |
+|---|---|---|---|
+| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% |
+| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% |
+| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% |
+| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% |
+
+原因:branch 下**每个**被 tap 的流都进入组播引擎(admitted 从
+23/22/73/73 涨到 427/349/793/711,branch flits 从 78/76/298/298 涨到
+2331/1938/6378/5198),每个 tap 拷贝变成多 flit 包在 Local 口上与 EJECT /
+普通 flit 串行;copybuf 则是与普通端口**并行**排空。组播引擎本身不是瓶颈:
+0 次 admission 失败、默认 4096 下无放弃、每 router 峰值占用 2/2/5/5
+(求和后的 high watermark 74/81/291/234);分支 out-VC / credit 等待分别是
+223/182/382/286 与 323/351/2909/2162 拍。tap 拷贝走 Local **ext** link,
+不改变 `int_links` 计数,所以 per-link flits 仍 EXACT。

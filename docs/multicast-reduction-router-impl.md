@@ -425,6 +425,70 @@ Multicast stats on s1-layer-a (`--enable-multicast`): 23 packets
 received/admitted/completed, 78 branch flits sent, 78 refcount updates, peak
 buffer occupancy 2, 34 cycles of branch out-VC wait, 0 admission failures.
 
+### 9.3 Tap copies as a multicast branch (`--trace-tap-copy-mode=branch`)
+
+With `--enable-multicast` the tap copy can ride the multicast engine instead of
+the copy buffer. `TraceReplay::deliverLocalTap` already puts a Local `CopyInfo`
+into `HookResult.copies` whenever copybuf is off, so **no new datapath was
+needed**: the branch mode is (a) a driver/network gate that makes the shape
+explicit and safe, and (b) an abandonment policy so a stuck tap cannot pin the
+fork buffer forever.
+
+* **Shape.** The copy is one extra branch of the tapped packet, sharing the
+  fork buffer with the in-network legs and then sent as a real multi-flit
+  packet through the **Local output port** — own out-VC (class `-1`), credit,
+  unified output arbitration. Nothing is cloned at hook time and there is no
+  per-input-port FIFO. Tap legs are byte-identical in count to copybuf
+  (`trace_tap_local_delivered` 1067/830/2086/1849, 259 056/222 176/794 304/
+  646 784 bytes on the four windows).
+* **Gates** (all fatal at config time): requires `--trace-tap-real` and
+  `--enable-multicast`; excludes `--trace-tap-copybuf*`, `--trace-tap-perflit`
+  and `--trace-tap-bw > 0`. A branch holds the Local out-VC for the whole copy
+  (like `packet` mode), and `--enable-multicast` itself already requires an
+  even `vcs_per_vnet >= 2`. With `--enable-multicast` the legacy `packet` /
+  `perflit` shapes are rejected: a real Local tap leg must be an explicit
+  branch.
+* **Abandonment** (`--multicast-tap-abandon-cycles`, default 4096, `0` = never):
+  only **LOCAL** branches are abandonable. After that many cycles blocked on an
+  out-VC or a downstream credit, the branch drops its reference on every flit
+  it will never send (entries are freed when the last reference goes away, so
+  the primary/in-network legs are unaffected), is marked `tail_sent`, and the
+  packet is released once all branches are done. Counted in
+  `multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`. Flits that
+  had not arrived yet are stored with `ref_count` = live branches, i.e. the
+  abandoned branch is excluded at store time. Measured on s4-layer-a with a
+  threshold of 8: 12 branches abandoned, 81 flits dropped, all 793 packets
+  completed, reconcile A–F PASS, makespan 6 829 000 (vs 6 847 000 without
+  abandonment).
+* **Slot recycling.** Because a freed fork-buffer entry can be reused for a
+  *later flit of the same packet* (reservation guarantees space, not residency),
+  `dropRef()` clears the packet's `flit → slot` mapping together with the
+  entry, and so does the unit's `slot_of_flit[]`. Without that, a branch's
+  `dropRef` can hit a recycled entry and corrupt another flit's refcount
+  (this was the first crash of the branch mode: the fork-buffer assert
+  `idx < 0 || !m_entries[idx].valid` in `releasePacket`).
+
+Comparison, `--enable-multicast` in both columns, identical plan/repeat and
+`--sim-cycles`, all four windows validated (reconcile A–F PASS, per-link flits
+EXACT — tap copies travel the Local **ext** link, so `int_links` are unaffected):
+
+| window | copybuf | branch | branch vs copybuf |
+|---|---|---|---|
+| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% |
+| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% |
+| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% |
+| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% |
+
+Why the (small) cost: every tapped stream now enters the engine, so packets
+admitted go from 23/22/73/73 to 427/349/793/711 per window and branch flits
+sent from 78/76/298/298 to 2331/1938/6378/5198 — each tap copy becomes a
+multi-flit packet serialised on the Local port against EJECTs and normal
+flits, whereas copybuf copies drain in parallel with the ordinary port. The
+engine is never the bottleneck: 0 admission failures, no abandonment at the
+4096 default, peak per-router buffer occupancy 2/2/5/5 (summed high watermark
+74/81/291/234). Branch out-VC / credit waits are 223/182/382/286 and
+323/351/2909/2162 cycles respectively.
+
 Both-off reproduces the reference **exactly** (makespan + per-link flits +
 reconcile), i.e. the disabled path is the stock router.
 
@@ -448,3 +512,7 @@ reconcile), i.e. the disabled path is the stock router.
    the contributor's template message; a protocol-side consumer (and the
    message de-duplication it implies) is follow-up work.
 6. Long stress runs are not a formal deadlock proof (§6).
+7. `--multicast-tap-abandon-cycles` is the only lossy path: an abandoned tap
+   copy loses its remaining flits (counted) instead of back-pressuring the
+   primary stream. Abandonment applies to LOCAL branches only — in-network
+   branches are never dropped, so a trace stream's fan-out is always complete.

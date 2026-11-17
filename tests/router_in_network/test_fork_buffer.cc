@@ -181,6 +181,49 @@ test_outstanding_limit()
           McAdmitResult::TooManyOutstanding);
 }
 
+static void
+test_slot_recycling()
+{
+    std::printf("M: freed entry reused while the packet is still in flight\n");
+    ForkBufferTable t(2, 4, 2, 4, 4, 0, 0);
+    int p = -1;
+    // A two-flit packet reserves both entries; the first entry is freed as
+    // soon as every branch has sent flit 0, so the entry is legitimately
+    // reused for flit 1 (reservation guarantees space, not residency).
+    CHECK(t.admit(1, 2, 2, 0, 0, p) == McAdmitResult::Admitted);
+    int s0 = t.store(p, 0, 2);
+    CHECK(s0 >= 0);
+    CHECK(t.dropRef(s0) == false);
+    CHECK(t.dropRef(s0) == true);
+    CHECK(!t.entry(s0).valid);
+    int s1 = t.store(p, 1, 2);
+    CHECK(s1 >= 0);
+    // the recycled slot's refcount belongs to flit 1 only
+    CHECK(t.entry(s1).ref_count == 2);
+    CHECK(t.dropRef(s1) == false);
+    CHECK(t.dropRef(s1) == true);
+    t.releasePacket(p);
+    CHECK(t.used() == 0);
+    CHECK(t.reserved() == 0);
+    CHECK(t.activePackets() == 0);
+
+    // The same with one branch: the slot of a fully sent packet is reused
+    // for the next packet, and its refcount belongs to the new flit only.
+    int q = -1;
+    int r = -1;
+    CHECK(t.admit(2, 1, 1, 0, 0, q) == McAdmitResult::Admitted);
+    int r0 = t.store(q, 0, 1);
+    CHECK(t.dropRef(r0) == true);
+    t.releasePacket(q);
+    CHECK(t.admit(3, 1, 1, 0, 0, r) == McAdmitResult::Admitted);
+    int r1 = t.store(r, 0, 1);
+    CHECK(r1 >= 0 && t.entry(r1).ref_count == 1);
+    CHECK(t.dropRef(r1) == true);
+    t.releasePacket(r);
+    CHECK(t.activePackets() == 0);
+    CHECK(t.used() == 0 && t.reserved() == 0);
+}
+
 int
 main()
 {
@@ -189,6 +232,7 @@ main()
     test_flow_quota();
     test_no_partial_admission();
     test_outstanding_limit();
+    test_slot_recycling();
     if (g_failures) {
         std::printf("FORK BUFFER: %d failure(s)\n", g_failures);
         return 1;

@@ -90,6 +90,7 @@ MulticastUnit::setRoute(int pkt, const MulticastRoute& route)
         br.net_dest = src.net_dest;
         br.dest_router = src.dest_router;
         br.trace_id = src.trace_id;
+        br.local = src.local;
         p.branches.push_back(br);
         m_branches.push_back(std::make_pair(pkt, b));
     }
@@ -107,7 +108,9 @@ MulticastUnit::storeFlit(int pkt, flit* f)
         return false;
     }
     const uint32_t idx = p.arrived;
-    const int slot = m_table.store(pkt, idx, p.branches.size());
+    // ref_count excludes branches already abandoned: they will never send this
+    // flit, so counting them would leak the entry.
+    const int slot = m_table.store(pkt, idx, liveBranches(p));
     assert(slot >= 0 && m_slot_data[slot] == nullptr);
     m_slot_data[slot] = f;
     p.slot_of_flit[idx] = slot;
@@ -158,7 +161,19 @@ MulticastUnit::collectRequests(int outport,
                                std::vector<InternalOutputRequest>& out,
                                int max)
 {
-    if (!m_params.enabled || m_branches.empty())
+    if (!m_params.enabled)
+        return;
+
+    // Local (tap) branches that hit their abandonment threshold are retired
+    // here, before the branch list is walked: abandoning can complete a packet
+    // and compact the flat branch list, which a walker must not observe.
+    if (!m_abandon_pending.empty()) {
+        std::vector<std::pair<int, int>> pending;
+        pending.swap(m_abandon_pending);
+        for (const auto& a : pending)
+            abandonBranch(a.first, a.second);
+    }
+    if (m_branches.empty())
         return;
 
     const int n = (int)m_branches.size();
@@ -187,11 +202,21 @@ MulticastUnit::collectRequests(int outport,
             if (!out_unit->has_free_vc(br.vnet, br.cls)) {
                 m_stats.branch_output_vc_wait_cycles++;
                 m_stats.branch_stall_cycles++;
+                br.wait_cycles++;
+                if (br.local && m_params.tap_abandon_cycles > 0 &&
+                    br.wait_cycles >= (uint64_t)m_params.tap_abandon_cycles) {
+                    m_abandon_pending.push_back(std::make_pair(pkt_idx, br_idx));
+                }
                 continue;
             }
         } else if (!out_unit->has_credit(br.outvc)) {
             m_stats.branch_credit_stall_cycles++;
             m_stats.branch_stall_cycles++;
+            br.wait_cycles++;
+            if (br.local && m_params.tap_abandon_cycles > 0 &&
+                br.wait_cycles >= (uint64_t)m_params.tap_abandon_cycles) {
+                m_abandon_pending.push_back(std::make_pair(pkt_idx, br_idx));
+            }
             continue;
         }
 
@@ -267,12 +292,16 @@ MulticastUnit::commit(const InternalOutputRequest& req)
     // The entry's reference is dropped only here, after the send is decided:
     // a grant that never reaches this point commits nothing.
     if (m_table.dropRef(slot)) {
+        // Clear the mapping together with the entry: the slot is free to be
+        // recycled for a later flit index immediately.
+        pkt.slot_of_flit[idx] = -1;
         m_slot_data[slot] = nullptr;
         delete src;
     }
     m_stats.buffer_refcount_updates++;
 
     br.read_index++;
+    br.wait_cycles = 0;
     if (idx == 0)
         br.head_sent = true;
     if (idx + 1 == pkt.length)
@@ -286,15 +315,8 @@ MulticastUnit::commit(const InternalOutputRequest& req)
             "flit %d/%d on outport %d outvc %d\n", m_router->get_id(),
             br_idx, pkt_idx, idx, pkt.length, port, outvc);
 
-    // Release the packet once every branch has sent its tail flit.
-    bool done = true;
-    for (const auto& b : pkt.branches) {
-        if (!b.tail_sent) {
-            done = false;
-            break;
-        }
-    }
-    if (done) {
+    // Release the packet once every branch has sent (or abandoned) its tail.
+    if (packetDone(pkt)) {
         m_table.releasePacket(pkt_idx);
         pkt.valid = false;
         pkt.branches.clear();
@@ -305,6 +327,80 @@ MulticastUnit::commit(const InternalOutputRequest& req)
         // re-based in compactBranches().
     }
     return nf;
+}
+
+int
+MulticastUnit::liveBranches(const McPacketState& p) const
+{
+    // Only branches that will still send this (not yet stored) flit count:
+    // a branch that already sent its TAIL, or was abandoned, never gets
+    // another ref and would otherwise leak the entry.
+    int n = 0;
+    for (const auto& b : p.branches) {
+        if (!b.abandoned && !b.tail_sent)
+            n++;
+    }
+    return n;
+}
+
+bool
+MulticastUnit::packetDone(const McPacketState& p) const
+{
+    for (const auto& b : p.branches) {
+        if (!b.tail_sent)
+            return false;
+    }
+    return true;
+}
+
+void
+MulticastUnit::abandonBranch(int pkt_idx, int br_idx)
+{
+    McPacketState& pkt = m_packets[pkt_idx];
+    if (!pkt.valid || br_idx >= (int)pkt.branches.size())
+        return;
+    McBranchState& br = pkt.branches[br_idx];
+    if (br.abandoned || br.tail_sent)
+        return;
+
+    // Drop this branch's reference on every flit it will never send.  Flits
+    // that have not arrived yet are covered by liveBranches() at store time,
+    // so the entry they create will start without this reference.
+    for (uint32_t idx = br.read_index; idx < pkt.length; idx++) {
+        const int slot = pkt.slot_of_flit[idx];
+        if (slot < 0)
+            continue;
+        assert(m_slot_data[slot] != nullptr);
+        m_stats.buffer_refcount_updates++;
+        if (m_table.dropRef(slot)) {
+            pkt.slot_of_flit[idx] = -1;
+            delete m_slot_data[slot];
+            m_slot_data[slot] = nullptr;
+        }
+        m_tap_flits_dropped++;
+        m_stats.tap_flits_dropped++;
+    }
+
+    br.abandoned = true;
+    br.tail_sent = true;
+    br.read_index = pkt.length;
+    m_tap_abandoned++;
+    m_stats.tap_branch_abandoned++;
+
+    DPRINTF(RubyNetwork, "Router %d: LOCAL multicast branch %d of packet %d "
+            "abandoned after %llu blocked cycles (%llu flits dropped)\n",
+            m_router->get_id(), br_idx, pkt_idx,
+            (unsigned long long)br.wait_cycles,
+            (unsigned long long)m_tap_flits_dropped);
+
+    if (packetDone(pkt)) {
+        m_table.releasePacket(pkt_idx);
+        pkt.valid = false;
+        pkt.branches.clear();
+        pkt.slot_of_flit.clear();
+        m_stats.packets_completed++;
+        compactBranches();
+    }
 }
 
 void
@@ -377,6 +473,9 @@ MulticastUnit::MCStats::regStats(const std::string& prefix)
         prefix + ".multicast_branch_credit_stall_cycles");
     buffer_refcount_updates.name(
         prefix + ".multicast_buffer_refcount_updates");
+    tap_branch_abandoned.name(
+        prefix + ".multicast_tap_branch_abandoned");
+    tap_flits_dropped.name(prefix + ".multicast_tap_flits_dropped");
     buffer_high_watermark.name(prefix + ".multicast_buffer_high_watermark");
     buffer_occupancy_avg.name(prefix + ".multicast_buffer_occupancy_avg");
 }
@@ -393,6 +492,8 @@ MulticastUnit::resetStats()
     m_cycles = 0;
     m_occupancy_sum = 0;
     m_high_watermark = 0;
+    m_tap_abandoned = 0;
+    m_tap_flits_dropped = 0;
 }
 
 } // namespace garnet
