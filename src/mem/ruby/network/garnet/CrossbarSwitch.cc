@@ -74,22 +74,20 @@ CrossbarSwitch::wakeup()
             "at time: %lld\n",
             m_router->get_id(), m_router->curCycle());
 
-    // Copies drained per input port per cycle: 1 normally.  With in-router
-    // multicast replication in "parallel" mode the SA grants every leg of a
-    // fan-out in the same cycle, so the crossbar has to forward all of them
-    // in that same cycle (each copy carries its own outport) -- otherwise
-    // the legs would be staggered by one cycle each, i.e. "serial".
-    const int max_copies = m_router->get_net_ptr()->maxCopiesPerInport();
-
+    // One flit per input port per cycle: in-router fork is carried by the
+    // multicast engine (a branch request enters the switch through the
+    // internal slot in update_sw_winner_internal), never by draining several
+    // copies of one input VC.
     for (auto& switch_buffer : switchBuffers) {
-        for (int n = 0; n < max_copies; n++) {
+            // An empty / not-yet-ready buffer must not stop the scan: every
+            // input port (and every internal slot) is drained independently.
             if (!switch_buffer.isReady(curTick())) {
-                break;
+                continue;
             }
 
             flit *t_flit = switch_buffer.peekTopFlit();
             if (!t_flit->is_stage(ST_, curTick())) {
-                break;
+                continue;
             }
 
             int outport = t_flit->get_outport();
@@ -110,7 +108,6 @@ CrossbarSwitch::wakeup()
             // the 1 cycle the flit occupies the router.
             m_router->add_flit_router_latency(
                 (uint64_t)m_router->curCycle() - t_flit->get_enter_cycle() + 1);
-        }
     }
 }
 

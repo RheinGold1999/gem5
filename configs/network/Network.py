@@ -156,8 +156,10 @@ def define_options(parser):
         action="store_true",
         default=False,
         help="""router_in_network: enable in-router multicast replication.
-            Off = stock Garnet behaviour (trace copy legs / tester re-injection).
-            Requires an even vcs_per_vnet >= 2 when enabled.""",
+            Off = stock Garnet behaviour (a plan with a fan-out then
+            fatals: in-router fork is the only multicast replication in
+            this build).  Requires vcs_per_vnet >= 2 when enabled (a
+            branch needs an output VC of its own).""",
     )
     parser.add_argument(
         "--multicast-buffer-capacity",

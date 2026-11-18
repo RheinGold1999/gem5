@@ -263,9 +263,6 @@ class NetworkInterface : public ClockedObject, public Consumer
           // Queue for stalled flits
           std::deque<flit *> m_stall_queue;
           bool messageEnqueuedThisCycle;
-          // Widened tap door (trace_tap_bw): tap copies admitted this cycle
-          // (reset per wakeup; ordinary flits are still limited to one).
-          int tapEnqueuedThisCycle = 0;
       private:
           std::vector<int> _vnets;
           flitBuffer *_outCreditQueue;

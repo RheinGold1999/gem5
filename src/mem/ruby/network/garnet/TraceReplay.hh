@@ -74,17 +74,17 @@ class TraceReplay
   public:
     enum HookAction { HOOK_NORMAL, HOOK_REWRITE, HOOK_EJECT };
 
-    // One fan-out copy realized in-network (trace_mcast_replication != off).
-    // The FIRST copy rides `HookResult::outport/next/net_dest` (the primary
+    // One fan-out copy realized in-network (enable_multicast).  The FIRST
+    // copy rides `HookResult::outport/next/net_dest` (the primary
     // continuation); the rest are listed in `HookResult::copies` and the
-    // router replicates the stream to each of them.
+    // in-router multicast engine replicates the stream to each of them.
     struct CopyInfo
     {
         int cont = -1;       // global tid of the copy's record
         int next = -1;       // its destination router (one hop from here);
                              // next == this router => a LOCAL (tap) leg
         NetDest net_dest;    // routing-table destination for that hop
-        int cls = -1;        // XY class of this leg (row=0/col=1; -1 = none)
+        int cls = -1;        // VC class of this leg (-1 = unconstrained)
     };
 
     struct HookResult
@@ -100,9 +100,10 @@ class TraceReplay
         // 'next', or the local dir for EJECT); travels with every rewrite
         // exactly like dest_router.
         NetDest net_dest;
-        // In-router replication (mode != off): extra fan-out copies.  Empty
-        // means "no replication" -- either not a branch, or mode == off
-        // (legs are then re-injected by the owning tester, as before).
+        // In-router replication (engine on): extra fan-out copies.  Empty
+        // means "no replication" -- either not a branch, or the engine is
+        // off (the legs are then re-injected by the owning tester) -- or
+        // the fork is not replication-eligible (see ArrivalEntry).
         std::vector<CopyInfo> copies;
     };
 
@@ -110,16 +111,18 @@ class TraceReplay
 
     void setScheduler(TraceScheduler *sched) { m_scheduler = sched; }
 
-    // In-router multicast replication mode (GarnetNetwork param
-    // trace_mcast_replication): 0 = off (tester re-injects the legs),
-    // 1 = serial, 2 = parallel (in-router replication, see CopyInfo).
-    void setMcastMode(int mode) { m_mcast_mode = mode; }
-    int mcastMode() const { return m_mcast_mode; }
+    // Who realizes a plan fan-out: with the in-router multicast engine
+    // enabled (--enable-multicast) the router replicates, so the hook emits
+    // the fan-out as `HookResult::copies`; otherwise the owning tester
+    // re-injects every branch leg as its own stream.  There is no third
+    // mode: in-network replication exists only in the router engine.
+    void setReplicationInRouter(bool on) { m_rep_in_router = on; }
+    bool replicationInRouter() const { return m_rep_in_router; }
 
     // Real tap delivery (GarnetNetwork param trace_tap_real): tap copies are
     // ejected through the Local output port (a Local leg in the fan-out
-    // list, emitted FIRST in serial mode) into the NI and the dir, instead
-    // of a virtual tapDelivered event.
+    // list, emitted FIRST) into the NI and the dir, instead of a virtual
+    // tapDelivered event.
     void setTapReal(bool on) { m_tap_real = on; }
     bool tapReal() const { return m_tap_real; }
 
@@ -236,7 +239,7 @@ class TraceReplay
         // packet wait on row AND col resources at the same time, which the
         // dimension-order (row->col) deadlock argument does not cover -- the
         // s4 windows deadlock that way.  Mixed-axis forks keep the
-        // tester-leg fallback.
+        // tester-leg fallback, even with the engine on.
         bool replicate = false;
         std::vector<TraceCont> conts;  // empty = terminal (normal eject)
         bool tap = false;              // arriving router is a msg dst
@@ -283,6 +286,7 @@ class TraceReplay
     int m_n_rows = 0;
     int m_flit_bytes = 128;      // plan META flit_bytes (drain-flit accounting)
     long m_rep_base = 0;         // global tid base of the current repetition
+    int m_forks = 0;             // fan-out points in the loaded plan
 
     std::vector<TraceRec> m_recs;
     std::vector<ArrivalEntry> m_arrival;   // indexed by arriving record
@@ -291,7 +295,7 @@ class TraceReplay
     std::vector<NetDest> m_local_dest;     // per-router local dir destination
 
     TraceScheduler *m_scheduler = nullptr;
-    int m_mcast_mode = 0;   // 0 = off, 1 = serial, 2 = parallel
+    bool m_rep_in_router = false;   // the router engine realizes fan-out
     bool m_tap_real = false;
 };
 

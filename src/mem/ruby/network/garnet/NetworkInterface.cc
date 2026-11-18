@@ -367,46 +367,27 @@ NetworkInterface::wakeup()
     DPRINTF(RubyNetwork, "Number of input ports: %d\n", inPorts.size());
     for (auto &iPort: inPorts) {
         NetworkLink *inNetLink = iPort->inNetLink();
-        // Widened tap door (per-flit tap copies, GarnetNetwork trace_tap_bw):
-        // this link admits 1 + trace_tap_bw flits per cycle -- ONE ordinary
-        // flit (EJECT / DATA / in-network hop, which keeps the pre-existing
-        // 1 flit + 1 msg per cycle) plus up to trace_tap_bw TAP COPY flits,
-        // each of which is a standalone HEAD_TAIL protocol message.  The two
-        // classes use separate slots, so neither can take the other's.
-        const int tap_bw = m_net_ptr->traceTapBw();   // extra tap slots (0 =
-                                                      // no door: share the flit)
-        int sent = 0;
-        int taps = 0;
+        // One flit per cycle per in-port (the pre-existing rate): fork copies
+        // are ordinary packets emitted by the multicast engine -- a tap copy
+        // is either an engine branch or a copybuf FIFO read, never a widened
+        // link admission.
         int others = iPort->messageEnqueuedThisCycle ? 1 : 0;
-        int admits = 0;     // flits really enqueued into the protocol buffer
-        int tap_admits = 0;
-        iPort->tapEnqueuedThisCycle = 0;
         while (inNetLink->isReady(curTick())) {
-            flit *t_head = inNetLink->peekLink();
-            const bool tap_head = t_head->is_tap_copy() && (tap_bw > 0);
-            if (tap_head ? (taps >= tap_bw) : (others >= 1))
-                break;      // tap: up to tap_bw; anything else: exactly 1
-
+            if (others >= 1)
+                break;
             flit *t_flit = inNetLink->consumeLink();
             DPRINTF(RubyNetwork, "Recieved flit:%s\n", *t_flit);
             assert(t_flit->m_width == iPort->bitWidth());
 
             int vnet = t_flit->get_vnet();
             t_flit->set_dequeue_time(curTick());
-            const bool tap_flit = t_flit->is_tap_copy() && (tap_bw > 0);
 
             // If a tail flit is received, enqueue into the protocol buffers
             // if space is available. Otherwise, exchange non-tail flits for
             // credits.
             if (t_flit->get_type() == TAIL_ ||
                 t_flit->get_type() == HEAD_TAIL_) {
-                // A tap copy uses its own door (up to trace_tap_bw messages
-                // per cycle, independent of the ordinary slot); an ordinary
-                // flit keeps the pre-existing one-message-per-cycle rule.
-                const bool admit = tap_flit
-                    ? (iPort->tapEnqueuedThisCycle < tap_bw)
-                    : !iPort->messageEnqueuedThisCycle;
-                if (admit &&
+                if (!iPort->messageEnqueuedThisCycle &&
                     outNode_ptr[vnet]->areNSlotsAvailable(1, curTime)) {
                     // Space is available. Enqueue to protocol buffer.
                     outNode_ptr[vnet]->enqueue(t_flit->get_msg_ptr(), curTime,
@@ -422,18 +403,7 @@ NetworkInterface::wakeup()
                     // Update stats and delete flit pointer
                     incrementStats(t_flit);
                     delete t_flit;
-                    // bookkeeping: a tap copy only uses the tap door, an
-                    // ordinary message uses the single ordinary slot (so an
-                    // ordinary flit may still be admitted behind a tap copy
-                    // in the same cycle).
-                    if (tap_flit) {
-                        iPort->tapEnqueuedThisCycle++;
-                    } else {
-                        iPort->messageEnqueuedThisCycle = true;
-                    }
-                    admits++;
-                    if (tap_flit)
-                        tap_admits++;
+                    iPort->messageEnqueuedThisCycle = true;
                 } else {
                     // No space available- Place tail flit in stall queue and
                     // set up a callback for when protocol buffer is dequeued.
@@ -458,16 +428,8 @@ NetworkInterface::wakeup()
                 delete t_flit;
             }
 
-            sent++;
-            if (tap_flit)
-                taps++;
-            else
-                others++;
+            others++;
         }
-
-        // trace_tap_bw evidence: how many flits this in-port really admitted
-        // in this cycle (2+ only ever happens for per-flit tap copies).
-        m_net_ptr->noteNiAdmits(admits, tap_admits);
     }
 
     /****************** Check the incoming credit link *******/
@@ -674,31 +636,22 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
 }
 
 // Looking for a free output vc.
-// XY-CLASS MODE (trace_mcast_replication == "parallel", vcs_per_vnet >= 2):
-// row legs use VC offset 0, col legs VC offset 1; every stream starts at
-// class 0 (rows first) and only upgrades at a row->col turn, so the class
-// never decreases and the two-class channel graph is acyclic (dateline-style
-// argument; the compiler's class-CDG check validates it per window).
-// Otherwise (segmented mode / replication off) the allocation is
-// unconstrained: trace streams never change axis in-flight, so the
-// per-direction channel DAGs alone make even vcs_per_vnet == 1 safe.
+// There is no VC-class mapping: in-router fork (the multicast engine) is the
+// only replication, and a branch allocates a plain free VC of its vnet
+// (OutputUnit::select_free_vc(vnet)).  Injection is therefore unconstrained
+// for every stream -- trace and synthetic alike -- and the channel dependency
+// graph is validated per window by the plan compiler's CDG check.
 int
 NetworkInterface::calculateVC(int vnet, bool trace)
 {
-    // trace streams must START in the row class (class 0).  At vcs==1 the
-    // single class is both row and col (unconstrained); with >=2 classes the
-    // injection must pick an even offset (class 0), otherwise a stream could
-    // be born in an odd (col-class) VC and later take a row leg -- a class
-    // decrease, which is the one thing the deadlock argument cannot tolerate.
-    const bool xy_class = trace && m_vc_per_vnet >= 2;
+    // 'trace' no longer implies a class restriction; kept in the signature
+    // because callers pass it and future policy may key on it again.
+    (void)trace;
     for (int i = 0; i < m_vc_per_vnet; i++) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;
         if (m_vc_allocator[vnet] == m_vc_per_vnet)
             m_vc_allocator[vnet] = 0;
-        // class 0 owns the even offsets of this vnet (0,2,4,...)
-        if (xy_class && (delta % 2) != 0)
-            continue;
 
         if (outVcState[(vnet*m_vc_per_vnet) + delta].isInState(
                     IDLE_, curTick())) {

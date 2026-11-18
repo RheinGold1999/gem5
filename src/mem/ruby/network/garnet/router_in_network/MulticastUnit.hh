@@ -82,7 +82,6 @@ struct McBranchState
     int resolved_outport = -1;
     int outvc = -1;         // owned output VC (-1: not allocated yet)
     int vnet = 0;
-    int cls = -1;
     NetDest net_dest;
     int dest_router = -1;
     int trace_id = -1;

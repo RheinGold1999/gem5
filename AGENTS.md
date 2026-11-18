@@ -283,111 +283,70 @@ around columns 1-3 plus the funnel dir's single response-injection port
 ~180). Pure-NoC latency stays at 10-13 cycle medians throughout.
 
 **Trace-replay baseline (default trace `noc-trace-4x6-xy`, repeat=1,
-XY turn mode — the current reference; legacy numbers are historical only):**
+XY turn mode — the current reference).**
 
-| window | rewrites | EJECT (all reduce merges) | drains | branch legs | makespan (ticks) |
-|---|---|---|---|---|---|
-| s1-layer-a | 2633 | 344 | 164 | 69 | 2 313 000 |
-| s1-layer-b | 2080 | 344 | 164 | 49 | 1 971 000 |
-| s4-layer-a | 6052 | 1421 | 701 | 73 | 6 621 000 |
-| s4-layer-b | 5499 | 1421 | 701 | 49 | 6 069 000 |
+This build has exactly ONE replication mechanism: the in-router multicast
+engine. A fan-out in the plan is realized by `MulticastUnit` (fork buffer +
+independent branches); the legacy copy-leg replication
+(`--trace-mcast-replication=serial|parallel`), the `perflit`/`packet` tap
+shapes and `--trace-tap-bw` are GONE. Consequence: a plan containing a
+fan-out with `--enable-multicast` off now **fatals at load** ("in-router
+fork is the only multicast replication in this build"), so the old
+multicast-off reference numbers cannot be reproduced from this build.
 
-These are the **current driver defaults** (`vcs_per_vnet=2`,
-`router_latency=2`, `trace-mcast-replication=serial`,
-`--trace-tap-copy-mode=copybuf`), i.e. tap copies never touch the Local
-port; makespan is bit-identical to no-tap. The pre-copybuf reference
-(`--trace-tap-copy-mode=perflit`, copies eject through the Local port)
-was 2 471 000 / 2 102 000 / 7 100 000 / 6 406 000; the even older
-vcs=1/latency=1/mcast-off table (2622/355/175/149 and 2 333 000 …) is
-historical only.
+Current numbers (driver defaults `vcs_per_vnet=2`, `router_latency=2`,
+`--enable-multicast`, tap `copybuf`), all four windows: reconcile A–F PASS,
+per-link flits EXACT (13 633 / 11 920 / 47 636 / 42 904), 0 admission
+failures, 0 abandoned branches:
 
-multicast / unicast EJECT = 0 (all their turns are rewritten in-network).
-In-router multicast replication defaults to **serial**
-(`--trace-mcast-replication={off,serial,parallel}`); it requires
-`--vcs-per-vnet >= 2` AND even (row legs own the even VC offsets of a vnet,
-col legs the odd ones — the driver fatals otherwise). Class mapping is
-**parallel-only**: `serial` grants one leg per cycle so a packet never waits
-on both dimensions at once (no deadlock without classes, verified: serial +
-cross-axis multi-flit + vcs=2 completes); `parallel` grants all legs in the
-same cycle and therefore NEEDS the disjoint classes — cross-dimension
-multi-flit replication without them deadlocks (measured on s4-layer-a/b).
-Verified for all 4 windows × 3 modes at vcs=2 and 4: per-link flits
-identical to `links.csv`, reconcile A–F PASS. **Driver defaults are now
-`vcs_per_vnet=2`, `router_latency=2`, `trace-mcast-replication=serial`**
-(2-stage router: a flit waits latency−1 cycles in the input VC before SA);
-the old vcs=1/latency=1 numbers correspond to
-`--vcs-per-vnet=1 --router-latency=1 --trace-mcast-replication=off`.
-per-window compile gates: F17 `0 violation`, single-class CDG acyclic
-(76 nodes / 111 edges), `links.csv` + `summary.json` EXACT.
+| window | copybuf (default) | branch (tap as a branch) |
+|---|---|---|
+| s1-layer-a | 2 167 000 | 2 072 000 |
+| s1-layer-b | 1 822 000 | 1 779 000 |
+| s4-layer-a | 6 431 000 | 6 318 000 |
+| s4-layer-b | 5 888 000 | 5 780 000 |
 
-**Tap delivery (`--trace-tap-real`, default true)** — see spec §11.4/§11.5:
-the copy of a tapped stream is a real eject through the router's Local
-output port into the dir NI. Three shapes exist, `--trace-tap-copy-mode`:
+`branch` is now 3.8–4.4 % FASTER than copybuf (the reverse of the old
+copy-leg build): both shapes tap the same streams, but a tap copy that rides
+the fork buffer is admitted once with the packet and needs no separate
+per-input-port FIFO drain, while the primary stream is unaffected in both
+shapes. Tap copies are identical (1067 / 830 / 2086 / 1849, 259 056 /
+222 176 / 794 304 / 646 784 bytes).
+
+Historical (pre-removal, copy legs still present — NOT reproducible):
+multicast off 2 313 000 / 1 971 000 / 6 621 000 / 6 069 000; engine+copybuf
+2 306 000 / 1 954 000 / 6 627 000 / 6 050 000; branch tap 2 379 000 /
+2 032 000 / 6 847 000 / 6 196 000; perflit 2 471 000 / 2 102 000 /
+7 100 000 / 6 406 000.
+
+No VC classes exist any more: trace injection is unconstrained
+(`NetworkInterface::calculateVC` no longer restricts to even offsets), and a
+branch takes a plain free out-VC of its vnet. `--enable-multicast` therefore
+requires `vcs_per_vnet >= 2` (a branch must not share the primary's only
+out-VC; `--allow-unsafe-vcs1` bypasses for analysis). The old
+`--trace-mcast-replication` class machinery and the "even vcs" rationale are
+historical; the vcs=1 experiment (4/4 windows, no deadlock, 2 757 000 /
+2 349 000 / 8 098 000 / 7 553 000 with `--allow-unsafe-vcs1`) was run while
+classes still existed and is kept in
+`docs/multicast-reduction-router-impl.md` §6.1 as evidence, not a proof.
+
+Tap delivery (`--trace-tap-real`, default true) — two shapes,
+`--trace-tap-copy-mode`:
 
 * `copybuf` (**default**, `--trace-tap-copybuf-depth=16`): the copy is
   cloned at hook time into the FIFO of the input port the stream arrived
-  on, takes **no** copy leg / out-VC / SA grant / credit, and is read by
-  the local out NI at one flit per buffer per cycle **in parallel** with
-  the ordinary 1 flit/cycle Local port. A full FIFO drops (counted), never
-  back-pressures the primary. Makespan is **bit-identical to no-tap**
-  (`--no-trace-tap-real --trace-tap-copy-mode=packet`): measured
-  2 313 000 / 1 971 000 / 6 621 000 / 6 069 000 ticks vs 6.4%/6.2%/6.8%/
-  5.3% faster than the old perflit+tap reference (2 471 000 / 2 102 000 /
-  7 100 000 / 6 406 000, now opt-in); event streams identical after
-  dropping the `TAP*` accounting lines, `reconcile` A–F PASS on all four
-  windows. Stats: `trace_tap_copy_buf_{delivered,delivered_bytes,dropped,
-  max_occupancy,lat_total,lat_max,lat_mean}` (copies = 1067/830/2086/1849,
-  lat_mean 1 cycle, peak FIFO occupancy 2, dropped 0). A copybuf run
-  cannot be combined with `--no-trace-tap-real` or `--trace-tap-bw`.
-* `perflit`: every copy flit is a standalone `HEAD_TAIL` packet riding a
-  fresh Local out-VC (old reference; the Local port stays 1 flit/cycle).
-  Measured 4/4 windows at vcs=1 (fidelity EXACT, A–F PASS), so the vcs>=2
-  gate applies to `packet` only. Cost: dir `requestToDir` messages ×~1.6.
-* `branch`: the copy rides the **in-router multicast engine** as an extra
-  LOCAL branch of the tapped packet (`--enable-multicast` required; the
-  copybuf/perflit/bw shapes are rejected). Shared fork buffer, then a real
-  multi-flit packet through the Local output port with its own out-VC,
-  credit and unified-arbitration turn — one VC per copy instead of one per
-  flit, and no per-input-port FIFO. Same tap count/bytes as copybuf
-  (1067/830/2086/1849 copies). Costs **2.4%–4.0% makespan** vs copybuf
-  (2 379 000 / 2 032 000 / 6 847 000 / 6 196 000 vs 2 306 000 / 1 954 000 /
-  6 627 000 / 6 050 000 with `--enable-multicast` in both columns): every
-  tapped stream now enters the engine (packets admitted 427/349/793/711)
-  and each copy serialises on the Local port instead of draining in
-  parallel. `--multicast-tap-abandon-cycles=N` (default 0 = never, i.e.
-  lossless; N>0 opts into the only lossy path): a LOCAL branch that has not sent a flit yet and
-  is blocked N cycles waiting for a Local out-VC drops its remaining
-  fork-buffer references (`multicast_tap_branch_abandoned` /
-  `multicast_tap_flits_dropped`; in-network branches are never dropped,
-  and a branch that already owns an out-VC keeps waiting for its TAIL
-  credit — forcing it idle would desynchronise the downstream VC).
-* `vcs_per_vnet=1` (no VC classes, i.e. `--trace-mcast-replication=serial`)
-  is gated by `--enable-multicast` (class offsets would alias the next
-  vnet's VC); `--allow-unsafe-vcs1` bypasses the gate for deadlock analysis.
-  Measured at vcs=1, latency=2, 4/4 windows × copybuf+branch: **no
-  deadlock observed**, reconcile A–F PASS + per-link flits EXACT; makespan
-  off/copybuf/branch = 2 757 000/2 720 000/2 870 000 (s1-layer-a),
-  2 349 000/2 318 000/2 421 000 (s1-layer-b), 8 098 000/8 202 000/8 516 000
-  (s4-layer-a), 7 553 000/7 503 000/7 838 000 (s4-layer-b). Contention is
-  real (branch out-VC waits 3057 / credit stalls 3365 on s4-layer-a) but no
-  cycle closed: 0 admission failures, 0 abandoned branches. The gate stays
-  (classes would alias; Local-branch-vs-EJECT hold-and-wait is not proven
-  deadlock-free). See `docs/multicast-reduction-router-impl.md` §6.1.
-* `packet`: the copy is one multi-flit packet, so its Local out-VC stays
-  busy until the copy's TAIL. At `vcs_per_vnet=1` this closes a deadlock
-  loop (Local channel ↦ network channel ↦ Local) — measured **3 of 4
-  windows deadlock**, so the driver fatals at vcs=1 with `packet`
-  (escape hatch `--allow-unsafe-vcs1`, analysis only). Also the shape to
-  pass together with `--no-trace-tap-real` for the no-tap baseline.
-
-`--trace-tap-bw=N` (default 0, perflit only) adds N **extra tap-copy
-slots** to the Local port: a port cycle then carries 1 ordinary flit
-(data/EJECT/in-network hops, never delayed by a copy) + up to N copies
-(SA `arbitrate_outports` → crossbar → Local ext link → dir NI admission
-all widened). Measured: mixed 1+N cycles really happen, peak grants
-1+N is never reached above 2 because SA-I issues one request per inport
-per output per cycle, and it buys no makespan (taps are ~1 per 100k
-cycles per router) — `--trace-tap-bw` is a mechanism demo, not a win.
+  on, takes no out-VC / SA grant / credit, and is drained by the local out
+  NI at one flit per buffer per cycle in parallel with the ordinary Local
+  port. A full FIFO drops (counted), never back-pressures the primary.
+* `branch`: the copy rides the in-router multicast engine as an extra
+  LOCAL branch of the tapped packet; it shares the fork buffer (no
+  per-input-port FIFO), owns a real Local out-VC while sending, and is
+  admitted only when the packet is. `--multicast-tap-abandon-cycles=N`
+  (default 0 = never, lossless; N>0 is the only lossy path) drops a LOCAL
+  branch that has put no flit on the wire yet and waited N cycles for a
+  Local out-VC (`multicast_tap_branch_abandoned` /
+  `multicast_tap_flits_dropped`). A branch that owns an out-VC is never
+  abandoned (Garnet frees the VC only via the downstream TAIL free-signal).
 
 `tap-shadow-fifo-design.md` holds the (unapproved) deeper fix that would
 remove the copy-vs-primary leg coupling itself (router-internal per-VC copy

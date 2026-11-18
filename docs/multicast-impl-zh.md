@@ -378,13 +378,13 @@ schedule_wakeup(Cycles(1));
 
 额外的硬性检查（`Router` 构造时）:
 
-* `--enable-multicast` 要求 **`--vcs-per-vnet` 为 ≥2 的偶数**。分支按 class 分离出 VC
-  （行方向 leg 占偶数偏移、列方向 leg 占奇数偏移）,
-  非偶数 VC 无法做到,直接 fatal。
-* `--enable-multicast` 只允许 `--trace-tap-copy-mode=copybuf|branch`(其余
-  perflit/packet 直接 driver fatal):本地 tap 拷贝要么走 copybuf FIFO,要么
-  显式成为“额外的 LOCAL 分支”(branch);per-flit packet 是"组播关闭"时代的
-  参照实现。
+* `--enable-multicast` 要求 **`--vcs-per-vnet >= 2`**(已经没有任何 VC class 映射;
+  分支取该 vnet 的一个空闲 out-VC,不能与主流的唯一 VC 共用)。`--allow-unsafe-vcs1`
+  只为死锁分析保留。
+* `--enable-multicast` 只允许 `--trace-tap-copy-mode=copybuf|branch`。
+  旧的 serial/parallel 复制以及 perflit/packet/`--trace-tap-bw` 已经从本分支删除
+  (见 §12):fan-out 只由 router 内的组播引擎实现,因此带 fan-out 的 plan 在
+  关闭 `--enable-multicast` 时会直接在 plan 加载期 fatal。
 * `--enable-reduction` 必须给 `--reduction-tree-config`,否则 driver fatal
   （没有树就没有任何端口能成为贡献者,打开等于静默无效）。
 
@@ -443,20 +443,19 @@ schedule_wakeup(Cycles(1));
   四个窗口 + 合成压测无死锁,这只是证据,不是证明（完整证明需要规范里列出的
   escape-VC / dedicated-VNet 构造）。
 
-### 8.1 `vcs_per_vnet=1` 且不使用 VC class —— 实测结论（仍然被门禁拦住）
+### 8.1 `vcs_per_vnet=1` —— 实测过一次,门禁保留
 
-分支的出 VC 用 `select_free_vc(vnet, cls)` 分配:行的腿是 class 0、列的腿是
-class 1,分别落在同一个 vnet 的 VC 区间的偶数/奇数偏移上 —— 这正是
-`enable_multicast` 在奇数 `vcs_per_vnet` 或 1 时直接 fatal 的原因。当
-`vcs_per_vnet=1` 时偏移算术退化: `cls=1` 会映射到**下一个 vnet** 的唯一 VC,
-于是两个 vnet 会共用同一个出 VC 和同一个 credit 计数。默认的
-`--trace-mcast-replication=serial` 给每条腿打 `cls=-1`,走
-`select_free_vc(vnet)`,不会发生这种串号;剩下的只是一个纯粹的
-"持有并等待"结构: LOCAL tap 分支可能把它所在 vnet 唯一的 Local 出 VC
-一直持有到 TAIL,而同一个 vnet 的普通 EJECT 正好需要这个 VC。
+当前版本**没有 VC class**:分支用 `select_free_vc(vnet)` 取该 vnet 的空闲
+out-VC,trace 注入也不再限制在偶数偏移(`calculateVC` 已去掉 class 限制)。
+`vcs_per_vnet=1` 剩下的是一个纯粹的"持有并等待"结构:LOCAL tap 分支可能把
+该 vnet 唯一的 Local 出 VC 一直持有到 TAIL,而同一 vnet 的普通 EJECT 正好
+需要这个 VC。因此 `--enable-multicast` 要求 `vcs_per_vnet >= 2`;
+`--allow-unsafe-vcs1` 只绕开 Router 构造函数的门禁(每个 run 打一条警告),
+仅用于死锁分析。
 
-用新加的 `--allow-unsafe-vcs1`(只绕开 Router 构造函数的门禁,每个 run 打一条
-警告)在 serial 复制、`router_latency=2`、其余默认配置下实测:
+下表是**删除 copy-leg 之前**测的(当时还有行/列 class,serial 给每条腿打
+`cls=-1`),保留作为"这四组窗口在 vcs=1 下没有闭合成环"的证据,不是证明;
+旧的 class 偏移串号论证随 class 一起作废。
 
 | window | 引擎关闭 | copybuf + multicast | branch + multicast |
 |---|---|---|---|
@@ -473,12 +472,9 @@ admission 失败数、被放弃的 tap 分支数都是 0;分支出 VC/credit 等
 是 1472 / 420(s1-layer-a)与 3057 / 3365(s4-layer-a),copybuf 模式下 s4-layer-a
 只有 89 / 15。
 
-结论:**没有观察到 `vcs_per_vnet=1`(无 class)下的死锁**;此时 branch 相对
-copybuf 的代价(+3.6 %…+4.0 % makespan)与 `vcs_per_vnet=2` 时(+2.4 %…+4.0 %)
-同量级。门禁保留的理由:(a) 只要有一条腿带 `cls >= 0`
-(即 `--trace-mcast-replication=parallel`),class 偏移串号立刻是错的;
-(b) LOCAL 分支与同 vnet EJECT 的持有等待环是真实存在的,这组窗口只是证据、
-不是证明。`--allow-unsafe-vcs1` 只用于死锁分析与实验,不要用来出参考数据。
+结论:**没有观察到 `vcs_per_vnet=1` 下的死锁**;门禁保留的理由是 LOCAL 分支与
+同 vnet EJECT 的持有等待环真实存在,这组窗口只是证据、不是证明。
+`--allow-unsafe-vcs1` 只用于死锁分析与实验,不要用来出参考数据。
 
 ---
 
@@ -497,20 +493,23 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 
 ### 9.2 trace replay（默认 trace `noc-trace-4x6-xy`,repeat=1）
 
-| 窗口 | 关闭（参考） | `--enable-multicast` | reconcile | 逐链路 flit |
+组播引擎是本版本**唯一**的复制路径:带 fan-out 的 plan 在关闭
+`--enable-multicast` 时会 fatal,所以旧的"关闭态"参考列不再可跑。
+
+| 窗口 | 默认（copybuf） | branch tap | reconcile | 逐链路 flit |
 |---|---|---|---|---|
-| s1-layer-a | 2 313 000 | 2 306 000 | A–F PASS | EXACT（13633） |
-| s1-layer-b | 1 971 000 | 1 954 000 | A–F PASS | EXACT（11920） |
-| s4-layer-a | 6 621 000 | 6 627 000 | A–F PASS | EXACT（47636） |
-| s4-layer-b | 6 069 000 | 6 050 000 | A–F PASS | EXACT（42904） |
+| s1-layer-a | 2 167 000 | 2 072 000 | A–F PASS | EXACT（13633） |
+| s1-layer-b | 1 822 000 | 1 779 000 | A–F PASS | EXACT（11920） |
+| s4-layer-a | 6 431 000 | 6 318 000 | A–F PASS | EXACT（47636） |
+| s4-layer-b | 5 888 000 | 5 780 000 | A–F PASS | EXACT（42904） |
 
-* 关闭态与参考**逐 tick 相同**（makespan、逐链路 flit、reconcile）;
 * 打开态 per-link flit 与 `records.csv` 推导的静态计划完全一致:组播引擎只是改变了
-  **复制发生在哪里**,没有增减网络上的 flit 总数;
-* s1-layer-a 的引擎计数:23 包 received/admitted/completed、78 次分支发送、
-  78 次 refcount 更新、峰值 buffer 占用 2、出 VC 等待 34 拍、**admission 失败 0**。
-
-makespan 略快/略慢几拍,来源是分支独立推进改变了 flit 的发送时序,不改变总量。
+  **复制发生在哪里**,没有增减网络上的 flit 总数;reconcile A–F 全 PASS。
+* s1-layer-a 的引擎计数(copybuf):56 包 received/admitted/completed、152 次
+  分支发送、152 次 refcount 更新、峰值 buffer 占用 4、出 VC 等待 13 拍、
+  **admission 失败 0**;s4-layer-a:184 包、552 分支 flit、68 拍 credit 停顿。
+* 无引擎时(stock router)仍与改动前一致:合成流量两开关都关闭时注入 flit 数
+  434 不变,stats.txt 里没有 `multicast_*`/`reduction_*`。
 
 ---
 
@@ -524,12 +523,12 @@ makespan 略快/略慢几拍,来源是分支独立推进改变了 flit 的发送
 4. **fan-out 计划来自 trace hook**:没有 trace plan（纯合成流量）时不会有
    `HookResult.copies`,组播引擎即使打开也不会被触发。要让合成流量产生 fan-out,
    需要在网络层协议/Tester 里显式构造 `MulticastRoute`。
-5. **本地 tap 拷贝有两种实现**:默认 `copybuf`(hook 时克隆进 input 端口自己的
-   FIFO,不占 Local 口/out-VC/credit,makespan 与 no-tap 逐 tick 相同);
-   `--trace-tap-copy-mode=branch` 则把拷贝当作被 tap 包的**额外 LOCAL 分支**
-   走组播引擎(共享 fork buffer,真正以多 flit 包从 Local 口发出,占用自己的
-   out-VC/credit/统一仲裁)。组播打开时 perflit/packet 被 driver 拒绝。
-   branch 比 copybuf 慢 2.4%–4.0%(见 §11)。
+5. **本地 tap 拷贝只有两种实现**:默认 `copybuf`(hook 时克隆进 input 端口
+   自己的 FIFO,不占 Local 口/out-VC/credit)与 `--trace-tap-copy-mode=branch`
+   (拷贝作为被 tap 包的**额外 LOCAL 分支**走组播引擎,共享 fork buffer,
+   真正以多 flit 包从 Local 口发出,占用自己的 out-VC/credit/统一仲裁)。
+   旧的 perflit/packet/`--trace-tap-bw` 已删除(见 §12)。本版本 branch 比
+   copybuf **快** 1.8%–4.4%(见 §11)。
 6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 0
    = 永不放弃,即拷贝无损;N>0 才选择有损)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
    因此 trace 的 fan-out 永远完整。放弃是唯一的“有损”路径(有统计计数)。
@@ -547,8 +546,8 @@ out-VC、credit、统一输出仲裁)。数据通路**不需要新代码**:`deli
 branch 模式 = 显式的门禁 + 放弃(abandon)策略。
 
 **门禁**(全部在 config 期 fatal):需要 `--trace-tap-real` 与
-`--enable-multicast`;与 `--trace-tap-copybuf*`、`--trace-tap-perflit`、
-`--trace-tap-bw > 0` 互斥。copybuf 的 `trace_tap_copy_buf_*` 统计在 branch
+`--enable-multicast`;tap 形状只有 `copybuf` 与 `branch` 两种(perflit /
+packet / `--trace-tap-bw` 已随 copy-leg 一起删除)。copybuf 的 `trace_tap_copy_buf_*` 统计在 branch
 下为 nan/缺失,投递计数仍是 `trace_tap_local_delivered`(四窗口 1067/830/
 2086/1849 个拷贝,259 056/222 176/794 304/646 784 字节,与 copybuf 完全一致)。
 
@@ -584,16 +583,40 @@ flit**复用(全包预留只保证空间,不保证实体常驻),因此 `dropRef(
 
 | window | copybuf | branch | branch 相对 copybuf |
 |---|---|---|---|
-| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% |
-| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% |
-| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% |
-| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% |
+| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% |
+| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% |
+| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% |
+| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% |
 
-原因:branch 下**每个**被 tap 的流都进入组播引擎(admitted 从
-23/22/73/73 涨到 427/349/793/711,branch flits 从 78/76/298/298 涨到
-2331/1938/6378/5198),每个 tap 拷贝变成多 flit 包在 Local 口上与 EJECT /
-普通 flit 串行;copybuf 则是与普通端口**并行**排空。组播引擎本身不是瓶颈:
-0 次 admission 失败、默认 0(永不放弃)下无放弃、每 router 峰值占用 2/2/5/5
-(求和后的 high watermark 74/81/291/234);分支 out-VC / credit 等待分别是
-223/182/382/286 与 323/351/2909/2162 拍。tap 拷贝走 Local **ext** link,
-不改变 `int_links` 计数,所以 per-link flits 仍 EXACT。
+两种形状都过四窗口 reconcile A–F 与 per-link flits EXACT,tap 拷贝数完全一致
+(1067/830/2086/1849,259 056/222 176/794 304/646 784 字节)。
+
+本版本 branch 比 copybuf **略快**(与 copy-leg 时代 branch 慢 2.4%–4.0% 相反):
+走 fork buffer 的 tap 拷贝与包一起被准入一次,不需要额外排空的 input-port
+FIFO,其 flit 与主流一起排序;而 Local 口串行化本来就要与 EJECT 共享。
+组播引擎本身不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下无放弃、
+每 router 峰值占用 2/2/5/5。tap 拷贝走 Local **ext** link,不改变 `int_links`
+计数,所以 per-link flits 仍 EXACT。
+
+---
+
+## 12. 旧复制方式的删除(serial/parallel、perflit、packet、tap-bw)
+
+本分支只保留"router 内组播引擎"一种 fork 方式。删除的内容:
+
+* `TraceReplay` 的 class 映射(`cls_row`/`cls_col`)以及 allocator 里所有
+  `HookResult.copies` 的 copy-leg 消费者;`hr.copies` 现在只承载引擎分支
+  (网络内 leg + 可选 LOCAL tap 分支)。
+* `InputUnit::TraceVc` 的复制状态(`copies`/`copy_pos`/`primary_sent`/
+  `replicating`/`nextLeg()`/`flitDone()`),TraceVc 只剩 `{rec, dest, flits}`。
+* `SwitchAllocator`:`PortRequest.leg`、`legOutport()`/`legOutvc()`、
+  `grantLeg(...)`、并行多 leg 请求、tap-bw 槽位逻辑、perflit/primary 重试计数;
+  `arbitrate_outports()` 每端口每拍 1 个普通 flit + 统一仲裁的 1 个 internal
+  请求,`grant()` 回到 stock 路径。
+* `CrossbarSwitch` 的 `maxCopiesPerInport()` 多拷贝排空、`NetworkLink` 的
+  tap bandwidth(`--trace-tap-bw`)、`NetworkInterface` 加宽的 tap door /
+  `noteNiAdmits`、`flit::set_tap_copy()`、`GarnetNetwork` 的 tap-bw/note*
+  钩子,以及 `perflit`/`packet` 两种 tap 形状。
+* `NetworkInterface::calculateVC` 去掉"trace 必须从偶数偏移注入"的 class
+  遗留限制(已无 class),这也是本版本参考 makespan 比 copy-leg 版快
+  2.4%–6.5% 的原因之一。

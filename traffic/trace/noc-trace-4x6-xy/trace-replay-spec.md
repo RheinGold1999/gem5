@@ -22,7 +22,8 @@
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
 **在评估、未批准:** router 内 reduce 合并缓冲(§11.1-④),不得据此实现。
-(multicast 复制已实现,见 §11.2/§11.3 的 `--trace-mcast-replication`。)
+(multicast 由 router 内组播引擎实现,见 §11;旧的
+`--trace-mcast-replication` 已删除。)
 
 规格未覆盖处:取与 `AGENTS.md` 冻结设计一致的最小附加改动;仍不确定时**停下来问用户**。
 
@@ -226,12 +227,12 @@ router 钩子不直接调 tester。
 | 部件 | 内容 |
 |---|---|
 | `tools/trace_plan/compile_trace_plan.py` | plan 编译器 + 单类/类 CDG 检查 + 对账 + **F16 边分类** + **F17 XY 维序(`--require-xy`,默认 on)** |
-| `src/mem/ruby/network/garnet/TraceReplay.{hh,cc}` | plan 加载、释放组、钩子行为表(§5.1/5.2)、**`turn_allowed()`(X1)**、**`--trace-mcast-replication` 的腿表/COPY(§11.2/11.3)** |
-| `src/mem/ruby/network/garnet/InputUnit.cc` 等 | 头 flit 钩子接入(REWRITE/EJECT/terminal)、`TraceVc::copies[]`、`RouteInfo::trace_id` 随流携带 |
-| `src/mem/ruby/network/garnet/SwitchAllocator.{hh,cc}` | SA 请求列表化(§11.2)、`grantLeg()`、副本腿按 cls 分配(§11.3) |
-| `src/mem/ruby/network/garnet/OutputUnit.cc` | 类受限 `select_free_vc/has_free_vc`(偶/奇 stride,§11.3) |
-| `src/mem/ruby/network/garnet/CrossbarSwitch.cc` | 每 inport 每拍 pop 上限(§11.2) |
-| `src/mem/ruby/network/garnet/NetworkInterface.cc` | `calculateVC` 类0 注入约束(§11.3) |
+| `src/mem/ruby/network/garnet/TraceReplay.{hh,cc}` | plan 加载、释放组、钩子行为表(§5.1/5.2)、**`turn_allowed()`(X1)**、fan-out 计划(`HookResult.copies` → router 内组播引擎,§11) |
+| `src/mem/ruby/network/garnet/InputUnit.cc` 等 | 头 flit 钩子接入(REWRITE/EJECT/terminal)、引擎准入(peek→admit)、`RouteInfo::trace_id` 随流携带 |
+| `src/mem/ruby/network/garnet/router_in_network/*` | fork buffer / 分支发送 / 归约引擎(唯一复制路径,§11) |
+| `src/mem/ruby/network/garnet/SwitchAllocator.{hh,cc}` | 每端口统一仲裁(普通 flit + internal 请求,§11) |
+| `src/mem/ruby/network/garnet/CrossbarSwitch.cc` | 每 inport 每拍 1 flit + internal slot |
+| `src/mem/ruby/network/garnet/NetworkInterface.cc` | `calculateVC` 无 class 约束(trace/合成都一样) |
 | `src/mem/ruby/network/garnet/Router.{hh,cc}` | `traceHook` / `traceOutportForNext`(四方向) |
 | `src/mem/ruby/protocol/AIGCIC_NOC-*.sm` | `RELAY_PUTX`:L1 转发 vnet0 + 本地完成;dir 静默 pop |
 | `src/mem/ruby/structures/TraceScheduler.*` | §5.4 协议 |
@@ -242,11 +243,11 @@ router 钩子不直接调 tester。
 
 ## 6. 统计与分析口径
 
-**默认配置(2025-11-07 起)**:`--vcs-per-vnet=2`、`--router-latency=2`
-(flit 在输入 VC 等 latency−1 拍再进 SA)、`--trace-mcast-replication=serial`。
-下文 §6 基准表与 §11 的数字凡未注明者均按各自运行时的 config.ini 为准;
-复现旧基线(vcs=1/latency=1/off)需显式传
-`--vcs-per-vnet=1 --router-latency=1 --trace-mcast-replication=off`。
+**默认配置(当前分支)**:`--vcs-per-vnet=2`、`--router-latency=2`
+(flit 在输入 VC 等 latency−1 拍再进 SA)、`--enable-multicast`(带 fan-out
+的 plan 必须打开)、tap 形状 `copybuf`。下文 §6 基准表与 §11 的数字凡未注明者
+均按各自运行时的 config.ini 为准;旧基线(vcs=1/latency=1/off)用的
+`--trace-mcast-replication` 已删除,不再可复现。
 
 **ni_src 门状态(trace 模式语义)**:held rec 永不出 tester 门,因此——
 
@@ -308,11 +309,11 @@ tap_delivered(+bytes) / branch_legs`。
    逐条零差异;ni_src 三态与运行周期自洽(idle+xfer+busy = 周期 ±1)。
 6. **全量**:四窗口 × `--trace-repeat` 扫描 + 报告(对照 §6 基准表)。
 
-**已达成(2025-11-07)**:四窗口编译 0 violation / EXACT;四窗口冒烟全部
-WINDOW_DONE、断言零触发;`reconcile_event_log.py` **A–F 全 PASS**;
-multicast EJECT 由旧 segmented 模式 200/165/455 降为 **0**;
-三种复制模式 × 四窗口(off/serial/parallel)与 vcs=2/4 下 12+ 组运行
-全部通过对账(§11.2/§11.3)。
+**已达成**:四窗口编译 0 violation / EXACT;四窗口冒烟全部 WINDOW_DONE、
+断言零触发;`reconcile_event_log.py` **A–F 全 PASS**;multicast EJECT 由旧
+segmented 模式 200/165/455 降为 **0**。当前分支只有 router 内组播引擎
+(旧的 off/serial/parallel 三档与 copy-leg 已删除,§11);四窗口 × copybuf/branch
+全部 reconcile A–F PASS + 逐链路 flit EXACT。
 
 ---
 
@@ -376,11 +377,15 @@ python3 tools/trace_plan/reconcile_event_log.py \
 
 ## 11. router 内复制与暂存(已实现:multicast 复制;未实现:reduce 合并缓冲)
 
-> 状态:**multicast 网内复制已实现**(§11.2 serial/parallel;§11.3 类模式);
+> 状态:**multicast 网内复制已实现**,且现行实现只有一种:router 内组播引擎
+> (§11.2 的 serial/parallel 复制 **已从本分支删除**,perflit/packet/tap-bw
+> 也一并删除;§11.2/§11.3/§11.5 保留为历史记录,数字不可用当前 build 复现)。
 > **reduce 暂存仍为讨论稿未实现**(§11.1-④),不得据此写代码。
-> §11.0/§11.1 是最初评估记录(供追溯);最终形态见 §11.2/§11.3。
-> **cls 生效档位修正(2025-11-07)**:类映射仅在 **parallel** 档启用;
-> off/serial 档所有 VC 等价(见 §11.2 的 serial 免疫性说明)。
+> §11.0/§11.1 是最初评估记录(供追溯)。
+> 现行语义:带 fan-out 的 plan 必须开 `--enable-multicast`(否则加载期 fatal),
+> 分支按该 vnet 的空闲 out-VC 发送,不再有 VC class;tap 只有 `copybuf`/`branch`
+> 两种形状(§11.5.2)。现行参考 makespan(copybuf):2 167 000 / 1 822 000 /
+> 6 431 000 / 5 888 000,branch:2 072 000 / 1 779 000 / 6 318 000 / 5 780 000。
 
 ### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
 
@@ -418,6 +423,10 @@ python3 tools/trace_plan/reconcile_event_log.py \
   公平仲裁,"暂不可发"仅指资源条件,不得含协议条件(否则 lockstep 退化为取消)。
 
 ### 11.2 复制落地(2025-11-07):上游原地复制,`--trace-mcast-replication`
+
+> **历史记录(已删除)**:serial/parallel 复制与 `--trace-mcast-replication`
+> 已从 `multicast-reduction-router` 分支删除,fan-out 只由 router 内组播引擎
+> 实现。以下内容用于追溯旧数字,当前 build 无法复现。
 
 **实现形态(不是 temp buffer + mux,而是上游原地复制)**:
 
@@ -594,6 +603,9 @@ tap 与依赖释放之间出现人为错拍。parallel 档无顺序问题(同拍
 
 ### 11.5 vcs=1 + tap-real 的死锁与本节的 per-flit 修复(`--trace-tap-copy-mode=perflit`)
 
+> **历史记录(已删除)**:`perflit`/`packet`/`--trace-tap-bw` 已随 copy-leg
+> 一起删除;当前 tap 形状只有 `copybuf`(默认)与 `branch`(见 §11.5.2)。
+
 **现象(实测)**:`--vcs-per-vnet=1 --trace-mcast-replication=serial
 --trace-tap-real`(§11.4 的 packet 形态)在四个窗口里 **3 个死锁**:
 s1-layer-a / s4-layer-a / s4-layer-b 在冻结后 50 000 周期触发
@@ -735,8 +747,8 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 + 放弃策略。
 
 **门禁**(config 期 fatal):需要 `--trace-tap-real` 与 `--enable-multicast`;
-与 `--trace-tap-copybuf*` / `--trace-tap-perflit` / `--trace-tap-bw > 0`
-互斥。开组播时 `packet` / `perflit` 被拒绝,只能 `copybuf|branch`。
+tap 形状只有 `copybuf|branch` 两种(perflit / packet / `--trace-tap-bw`
+已随旧复制路径删除)。
 
 **放弃**(`--multicast-tap-abandon-cycles`,**默认 0 = 永不放弃**;N>0 才
 有损):只有 LOCAL
@@ -751,17 +763,18 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 
 | window | copybuf | branch | 差 | reconcile | 每链路 flit |
 |---|---|---|---|---|---|
-| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% | PASS | EXACT 13633 |
-| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% | PASS | EXACT 11920 |
-| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% | PASS | EXACT 47636 |
-| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% | PASS | EXACT 42904 |
+| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% | PASS | EXACT 13633 |
+| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% | PASS | EXACT 11920 |
+| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% | PASS | EXACT 47636 |
+| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% | PASS | EXACT 42904 |
 
-慢的原因是每个被 tap 的流都进入组播引擎(admitted 427/349/793/711)、每个
-拷贝变成多 flit 包在 Local 口串行;copybuf 则与普通端口并行。tap 拷贝走
+当前版本 branch 比 copybuf **略快**(旧 copy-leg 版是 branch 慢 2.4%–4.0%):
+走 fork buffer 的 tap 拷贝随包一起准入、不需要额外排空的 input-port FIFO,
+flit 与主流一起排序;Local 口串行化本来就要与 EJECT 共享。tap 拷贝走
 Local **ext** link,不改变 `int_links`,所以每链路计数仍 EXACT。
 组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、每 router 峰值
 占用 2/2/5/5。
 
-**注**:§11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同)是**不开
-组播**的基线;上表两列都开了组播,所以 copybuf 数值略有不同
-(2 306 000 vs 2 313 000 等)。
+**注**:旧 §11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同,2 313 000
+等)是"引擎关闭"时代的基线;当前带 fan-out 的 plan 关闭引擎会在加载期
+fatal,那组数字只作历史对照。

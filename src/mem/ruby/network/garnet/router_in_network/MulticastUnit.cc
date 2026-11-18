@@ -86,7 +86,6 @@ MulticastUnit::setRoute(int pkt, const MulticastRoute& route)
         br.branch_id = b;
         br.outport = src.outport;
         br.vnet = route.vnet;
-        br.cls = src.cls;
         br.net_dest = src.net_dest;
         br.dest_router = src.dest_router;
         br.trace_id = src.trace_id;
@@ -199,7 +198,7 @@ MulticastUnit::collectRequests(int outport,
 
         auto* out_unit = m_router->getOutputUnit(port);
         if (br.outvc < 0) {
-            if (!out_unit->has_free_vc(br.vnet, br.cls)) {
+            if (!out_unit->has_free_vc(br.vnet)) {
                 m_stats.branch_output_vc_wait_cycles++;
                 m_stats.branch_stall_cycles++;
                 br.wait_cycles++;
@@ -228,7 +227,6 @@ MulticastUnit::collectRequests(int outport,
         req.output_port = port;
         req.output_vc = br.outvc;
         req.vnet = br.vnet;
-        req.cls = br.cls;
         req.context_id = ((uint64_t)pkt_idx << 32) | (uint32_t)br_idx;
         req.request_id = br.read_index;
         out.push_back(req);
@@ -266,7 +264,7 @@ MulticastUnit::commit(const InternalOutputRequest& req)
 
     int outvc = br.outvc;
     if (outvc < 0) {
-        outvc = out_unit->select_free_vc(br.vnet, br.cls);
+        outvc = out_unit->select_free_vc(br.vnet);
         if (outvc < 0)
             return nullptr;   // no free VC this cycle: nothing committed
         br.outvc = outvc;
@@ -286,6 +284,11 @@ MulticastUnit::commit(const InternalOutputRequest& req)
     route.dest_router = br.dest_router;
     route.net_dest = br.net_dest;
     nf->set_route(route);
+    // The clone inherits the SOURCE flit's stamp (the stored copy carries
+    // InNetKind::Multicast); what leaves the router is ordinary downstream
+    // traffic again, so a fan-out at a later router is seen by the engine
+    // there, not by the plain path.
+    nf->set_in_net_kind(InNetKind::None);
     nf->set_outport(port);
     nf->set_vc(outvc);
     nf->advance_stage(ST_, m_router->curCycle());

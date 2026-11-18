@@ -122,46 +122,20 @@ parser.add_argument(
 )
 parser.add_argument(
     "--trace-tap-copy-mode",
-    choices=["packet", "perflit", "copybuf", "branch"],
+    choices=["copybuf", "branch"],
     default="copybuf",
     help="Shape of a real tap copy at the router's Local output port.  "
-         "'packet' (pre-existing): the copy of a tapped stream is one "
-         "multi-flit packet whose Local out-VC stays busy until the copy's "
-         "TAIL flit.  'perflit': every flit of the copy is sent "
-         "as a standalone HEAD_TAIL packet, so the Local out-VC is released "
-         "as soon as the NI acks that flit (removes the packet-length Local "
-         "VC hold that closes the deadlock loop at --vcs-per-vnet=1 + "
-         "--trace-mcast-replication=serial).  'copybuf' (default): the copy is "
-         "cloned into a PER-INPUT-PORT buffer at hook time and read by the "
-         "local "
-         "out NI at one flit per buffer per cycle, IN PARALLEL with the "
-         "ordinary 1 flit/cycle Local port -- the copy takes no copy leg, "
-         "out-VC, SA grant or credit, so the primary stream keeps exact "
-         "no-tap timing (no-tap makespan is reproduced bit for bit).  "
-         "Requires --trace-tap-real; excludes --trace-tap-bw.  'branch': the "
-         "copy rides the in-router multicast engine as an extra LOCAL branch "
-         "of the tapped packet (requires --enable-multicast): it shares the "
-         "fork buffer with the other legs, then sends a real multi-flit "
-         "packet through the Local output port with its own out-VC / "
-         "credit / unified-arbitration turn -- one VC per copy instead of "
-         "one per flit, and no per-input-port FIFO at all.",
-)
-parser.add_argument(
-    "--trace-tap-bw",
-    type=int,
-    default=0,
-    metavar="N",
-    help="EXTRA TAP COPY slots the router's Local output port adds per "
-         "cycle, on top of its ordinary flit, in "
-         "--trace-tap-copy-mode=perflit (default 0 = no extra slot, the "
-         "pre-existing 1 flit/cycle port).  A port cycle carries 1 + N "
-         "flits: ONE ordinary flit (data responses, EJECTs, in-network "
-         "hops) in a slot tap copies can never use, plus up to N tap "
-         "copies (they leave the Local port, ride the Local ext link and "
-         "are admitted at the dir NI at up to N per cycle).  So a tap copy "
-         "never delays an EJECT and ordinary traffic stays at 1 flit/cycle.  "
-         "At N > 0 the same cycle needs N free Local out-VCs, i.e. "
-         "--vcs-per-vnet >= N.",
+         "'copybuf' (default): the copy is cloned into a PER-INPUT-PORT "
+         "buffer at hook time and read by the local out NI at one flit per "
+         "buffer per cycle, IN PARALLEL with the ordinary 1 flit/cycle Local "
+         "port -- the copy takes no out-VC, SA grant or credit, so the "
+         "primary stream keeps exact no-tap timing (no-tap makespan is "
+         "reproduced bit for bit).  'branch': the copy rides the in-router "
+         "multicast engine as an extra LOCAL branch of the tapped packet "
+         "(requires --enable-multicast): it shares the fork buffer with the "
+         "other legs, then sends a real multi-flit packet through the Local "
+         "output port with its own out-VC / credit / unified-arbitration "
+         "turn.  Both shapes require --trace-tap-real.",
 )
 parser.add_argument(
     "--trace-tap-copybuf-depth",
@@ -173,17 +147,6 @@ parser.add_argument(
          "finds its buffer full is dropped (counted in "
          "trace_tap_copy_buf_dropped): a pending copy never back-pressures "
          "the primary stream.",
-)
-parser.add_argument(
-    "--trace-mcast-replication",
-    choices=["off", "serial", "parallel"],
-    default="serial",
-    help="In-router multicast replication for --synthetic=trace.  "
-         "'off': fan-out legs are re-injected by the owning tester "
-         "(pre-existing behaviour).  'serial': the router replicates the "
-         "stream itself, one leg granted per cycle.  'parallel': all legs "
-         "of a fan-out are granted and forwarded in the same cycle.  Only "
-         "affects traces whose plan has branch fan-out.",
 )
 parser.add_argument(
     "--trace-repeat",
@@ -467,70 +430,13 @@ if args.synthetic == "trace":
               "addresses target the per-node dir windows).")
     if args.cross_die_ratio > 0:
         fatal("--synthetic=trace does not model cross-die traffic.")
-    if args.trace_mcast_replication == "parallel":
-        # XY class mode (parallel only): row legs = even VC offsets, col legs
-        # = odd offsets of the same vnet (class 0/1).  That mapping needs at
-        # least one VC per class, and an odd count would silently give class 1
-        # one fewer VC than class 0, so both conditions are enforced here.
-        if args.vcs_per_vnet < 2:
-            fatal("--trace-mcast-replication=parallel requires "
-                  "--vcs-per-vnet >= 2 (row legs and col legs need disjoint "
-                  "VC classes).")
-        if args.vcs_per_vnet % 2 != 0:
-            fatal("--trace-mcast-replication=parallel requires an even "
-                  "--vcs-per-vnet (class 0 owns the even offsets, class 1 "
-                  "the odd ones; an odd count would unbalance the classes).")
     if args.trace_tap_copy_mode == "copybuf":
         if not args.trace_tap_real:
             fatal("--trace-tap-copy-mode=copybuf (the default) requires "
-                  "--trace-tap-real (a copy buffer holds real tap copies). "
-                  "For the no-tap baseline pass --no-trace-tap-real "
-                  "--trace-tap-copy-mode=packet.")
-        if args.trace_tap_bw > 0:
-            fatal("--trace-tap-bw=%d cannot be combined with "
-                  "--trace-tap-copy-mode=copybuf: a copy buffer is read at "
-                  "one flit per buffer per cycle on its own door, in "
-                  "parallel with the ordinary Local port (the port itself "
-                  "stays 1 flit/cycle), so there is no extra Local slot.",
-                  args.trace_tap_bw)
+                  "--trace-tap-real (a copy buffer holds real tap copies).")
         if args.trace_tap_copybuf_depth < 1:
             fatal("--trace-tap-copybuf-depth=%d must be >= 1 flit.",
                   args.trace_tap_copybuf_depth)
-    if args.trace_tap_copy_mode == "perflit" and not args.trace_tap_real:
-        fatal("--trace-tap-copy-mode=perflit requires --trace-tap-real "
-              "(there is no real copy to reshape with the virtual tap).")
-    if args.trace_tap_bw < 0:
-        fatal("--trace-tap-bw=%d: the extra tap door cannot be negative "
-              "(0 = no extra slot, the pre-existing 1 flit/cycle port).",
-              args.trace_tap_bw)
-    if args.trace_tap_bw > 0 and args.trace_tap_copy_mode != "perflit":
-        fatal("--trace-tap-bw=%d requires --trace-tap-copy-mode=perflit "
-              "(copybuf is the default and has no extra Local slot): in "
-              "packet mode one tap copy is a multi-flit packet holding a "
-              "packet-length Local out-VC, so the door cannot hand out "
-              "several copies per cycle.", args.trace_tap_bw)
-    if args.trace_tap_bw > 0 and args.trace_tap_bw > args.vcs_per_vnet:
-        # local copies are class-unconstrained, but a same-cycle grant needs its
-        # own idle Local out-VC: the effective width is min(tap_bw, vcs).
-        print("WARNING: --trace-tap-bw=%d > --vcs-per-vnet=%d: at most %d tap "
-              "copies per cycle can leave the Local port (one idle out-VC "
-              "each)." % (args.trace_tap_bw, args.vcs_per_vnet,
-                          args.vcs_per_vnet))
-    if (args.trace_tap_real and args.trace_tap_copy_mode == "packet"
-            and args.vcs_per_vnet < 2 and not args.allow_unsafe_vcs1):
-        # 'packet' mode: a real tap copy is one multi-flit packet that holds
-        # the Local out-VC until its TAIL, and at vcs_per_vnet=1 it shares the
-        # single VC with the in-network legs -- a two-phase hold that closes a
-        # deadlock loop (measured: 3 of 4 benchmark windows deadlock).  'perflit'
-        # mode sidesteps this: every copy flit is a standalone HEAD_TAIL, so the
-        # Local out-VC is released per flit and the hold no longer exists
-        # (measured: 4/4 windows complete at vcs=1, see
-        # traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md).
-        fatal("--trace-tap-real with --trace-tap-copy-mode=packet requires "
-              "--vcs-per-vnet >= 2 (the local tap copy holds the Local out-VC "
-              "for the whole packet; at vcs=1 3 of 4 benchmark windows "
-              "deadlock). Use --trace-tap-copy-mode=perflit, or pass "
-              "--allow-unsafe-vcs1 to override for deadlock analysis only.")
     if args.trace_tap_copy_mode == "branch":
         if not args.trace_tap_real:
             fatal("--trace-tap-copy-mode=branch requires --trace-tap-real "
@@ -539,23 +445,6 @@ if args.synthetic == "trace":
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
                   "buffer); use copybuf for a tap without the engine.")
-        if args.trace_tap_bw > 0:
-            fatal("--trace-tap-copy-mode=branch cannot be combined with "
-                  "--trace-tap-bw: a branch copy is one multi-flit packet "
-                  "holding a packet-length Local out-VC, so the Local door "
-                  "cannot hand out several copies per cycle.")
-    if (args.enable_multicast and args.trace_tap_copy_mode
-            in ("perflit", "packet")):
-        # In-router multicast takes over the in-network fan-out of exactly the
-        # streams the per-flit tap rewrites; a real tap copy must be either
-        # the copy buffer or an explicit LOCAL branch, so the legacy copy
-        # shapes cannot be mixed in.
-        fatal("--enable-multicast requires --trace-tap-copy-mode="
-              "copybuf|branch (got '%s'): the per-flit tap shape belongs to "
-              "the multicast-off reference runs, and a real Local tap leg "
-              "must be an explicit branch (--trace-tap-copy-mode=branch) "
-              "rather than a TraceVc copy leg.",
-              args.trace_tap_copy_mode)
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
@@ -891,12 +780,8 @@ system.ruby.network.data_msg_size = args.data_msg_size
 # scheduler (created after the network so its init() sees the loaded plan).
 if args.synthetic == "trace":
     system.ruby.network.trace_plan_file = args.trace_plan
-    system.ruby.network.trace_mcast_replication = args.trace_mcast_replication
     system.ruby.network.allow_unsafe_vcs1 = args.allow_unsafe_vcs1
     system.ruby.network.trace_tap_real = args.trace_tap_real
-    system.ruby.network.trace_tap_perflit = (
-        args.trace_tap_copy_mode == "perflit")
-    system.ruby.network.trace_tap_bw = args.trace_tap_bw
     system.ruby.network.trace_tap_copybuf = (
         args.trace_tap_copy_mode == "copybuf")
     system.ruby.network.trace_tap_branch = (

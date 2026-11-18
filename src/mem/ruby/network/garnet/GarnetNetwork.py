@@ -71,36 +71,6 @@ class GarnetNetwork(RubyNetwork):
         "dir) instead of counting a virtual delivery event.  The dir pops "
         "RELAY_PUTX silently either way.  Requires trace_plan_file.",
     )
-    trace_tap_perflit = Param.Bool(
-        False,
-        "Trace-replay per-flit tap copies (requires trace_tap_real): every "
-        "flit of a tap copy is re-stamped as a standalone HEAD_TAIL packet, "
-        "so the router's Local output VC is released as soon as the NI acks "
-        "that one flit instead of at the copy's TAIL.  This removes the "
-        "packet-length hold of the Local out-VC (the deadlock at "
-        "vcs_per_vnet=1 + tap-real + serial).  Off = one packet per tap "
-        "copy (pre-existing behaviour).",
-    )
-    trace_mcast_replication = Param.String(
-        "off",
-        "Trace-replay multicast replication mode: 'off' (legs are "
-        "re-injected by the owning tester, the pre-existing behaviour), "
-        "'serial' (in-router replication, one leg granted per cycle), "
-        "'parallel' (in-router replication, all legs of a fan-out granted "
-        "in the same cycle).  Only affects --synthetic=trace runs whose "
-        "plan has branch fan-out; everything else is byte-identical.",
-    )
-    trace_tap_bw = Param.UInt32(
-        0,
-        "Trace-replay per-flit tap copies: number of EXTRA TAP COPY slots "
-        "the router's Local output port (and the Local ext link + the dir NI "
-        "behind it) adds on top of its ordinary flit.  A port cycle then "
-        "carries 1 + N flits: one ordinary flit (data responses, EJECTs, "
-        "in-network hops) in a slot tap copies can never use, plus up to N "
-        "tap copies.  0 = the pre-existing 1 flit/cycle port with no extra "
-        "slot (tap copies then contend for the ordinary slot, byte-"
-        "identical behaviour).  Requires trace_tap_perflit when N > 0.",
-    )
     trace_tap_copybuf = Param.Bool(
         False,
         "Trace-replay tap copies through PER-INPUT-PORT copy buffers: at hook "
@@ -109,7 +79,7 @@ class GarnetNetwork(RubyNetwork):
         "reads one flit per buffer per cycle into a tap monitor IN PARALLEL "
         "with the ordinary 1 flit/cycle Local port, so a pending copy never "
         "holds the primary stream (no-tap performance is preserved exactly).  "
-        "Requires trace_tap_real; excludes trace_tap_perflit/trace_tap_bw.",
+        "Requires trace_tap_real; excludes trace_tap_branch.",
     )
     trace_tap_copybuf_depth = Param.UInt32(
         16,
@@ -131,8 +101,7 @@ class GarnetNetwork(RubyNetwork):
         "extra LOCAL branch: the copy is a real multi-flit packet ejected "
         "through the Local output port (out-VC, credit, unified output "
         "arbitration) instead of a per-input-port FIFO.  Requires "
-        "trace_tap_real and enable_multicast; excludes "
-        "trace_tap_copybuf/trace_tap_perflit.",
+        "trace_tap_real and enable_multicast; excludes trace_tap_copybuf.",
     )
     multicast_tap_abandon_cycles = Param.UInt32(
         0,

@@ -195,72 +195,9 @@ class GarnetNetwork : public Network
     // reference: a scheduler<->network param cycle breaks instantiate).
     TraceReplay *traceReplay() const { return m_trace_replay.get(); }
 
-    // In-router multicast replication mode (trace replay only):
-    // 0 = off (fan-out legs are re-injected by the owning tester),
-    // 1 = serial (one leg granted per cycle), 2 = parallel (all legs of a
-    // fan-out granted in the same cycle).  Consumed by TraceReplay (leg
-    // emission), the SwitchAllocator (grant fan-out) and the CrossbarSwitch
-    // (copies drained per cycle); 0 keeps every path byte-identical to the
-    // pre-existing implementation.
-    int traceMcastMode() const { return m_trace_mcast_mode; }
-    // Max copies the crossbar may drain from one input port per cycle.
-    // The widened tap door (trace_tap_bw > 1, per-flit tap copies) needs the
-    // crossbar to hand that many tap flits of the same input port to the
-    // Local output unit in the same cycle they were granted.
-    int maxCopiesPerInport() const
-    {
-        int copies = (m_trace_mcast_mode == 2) ? 4 : 1;
-        if (m_trace_tap_perflit) {
-            // one ordinary flit + up to trace_tap_bw tap copies per cycle
-            copies = std::max(copies, 1 + (int)m_trace_tap_bw);
-        }
-        return copies;
-    }
-
     // Real tap delivery (trace replay): tap copies are ejected through the
     // Local output port into the NI/dir instead of being counted virtually.
     bool traceTapReal() const { return m_trace_tap_real; }
-
-    // Real tap delivery, per-flit mode: every flit of a tap copy is sent as a
-    // standalone HEAD_TAIL packet, so the Local output VC is released as soon
-    // as the NI acks that flit (instead of at the copy's TAIL).  Consumed by
-    // SwitchAllocator::grantLeg / legOutvc.
-    bool traceTapPerflit() const { return m_trace_tap_perflit; }
-
-    // Flits/cycle the Local output port hands out to TAP COPY flits in
-    // per-flit tap mode (GarnetNetwork param trace_tap_bw, default 1 = the
-    // ordinary 1 flit/cycle port).  A port cycle carries 1 + trace_tap_bw
-    // flits: ONE ordinary flit (EJECT / DATA / in-network hop) in a slot that
-    // tap copies can never use, PLUS up to trace_tap_bw tap copies.  Consumed
-    // by SwitchAllocator (tap-copy grants per outport per cycle),
-    // NetworkLink (Local ext link rate) and NetworkInterface (in-port
-    // flit/msg admission).  Only flits marked flit::is_tap_copy() may use the
-    // extra slots, so N=1 keeps ordinary traffic at 1 flit/cycle and the
-    // per-class slots mean a tap copy cannot delay an EJECT.
-    int traceTapBw() const { return (int)m_trace_tap_bw; }
-
-    // ---- trace_tap_bw instrumentation -----------------------------------
-    // Called once per (router, outport) per cycle by
-    // SwitchAllocator::arbitrate_outports with the flits actually handed to
-    // the crossbar.  A Local output port may hand out 1 + trace_tap_bw flits
-    // (one ordinary flit plus up to trace_tap_bw tap copies), so
-    // trace_tap_bw_outport_multi_grant_cycles / _max_grants / _mixed_grant_
-    // cycles are direct evidence that the widened door works, while
-    // trace_tap_bw_outport_nontap_multi_grant_cycles must stay 0 (ordinary
-    // traffic never gets more than the single ordinary slot).
-    void noteOutportGrants(int grants, int tap_grants);
-    // Called once per Local ext-out link wakeup with the flits it moved.
-    void noteLinkFlits(int flits);
-    // Called once per (NI, inport) per cycle with the flits it admitted (a
-    // flit whose TAIL/HEAD_TAIL was enqueued into the protocol buffer).
-    void noteNiAdmits(int admits, int tap_admits);
-    // Own-slot starvation accounting.  Each class has its own slot(s) on the
-    // Local port (1 ordinary + trace_tap_bw tap copies), so a flit still
-    // queued after the arbitration lost to a shared out-VC / credit, not to
-    // the other class.  (eject_waited = ordinary traffic was still queued at
-    // this port and no ordinary flit left it this cycle; tap_waited = tap
-    // copies were still queued and none left.)
-    void notePortContention(bool eject_waited, bool tap_waited);
 
     // ---- trace_tap_copybuf (per-input-port tap-copy FIFOs) --------------
     // A local tap copy is cloned into the input port's own FIFO at hook time
@@ -284,10 +221,7 @@ class GarnetNetwork : public Network
   protected:
     std::unique_ptr<TraceReplay> m_trace_replay;
     std::string m_trace_plan_file;
-    int m_trace_mcast_mode = 0;
     bool m_trace_tap_real = false;
-    bool m_trace_tap_perflit = false;
-    uint32_t m_trace_tap_bw = 1;
     bool m_trace_tap_copybuf = false;
     uint32_t m_trace_tap_copybuf_depth = 16;
     bool m_trace_tap_branch = false;
@@ -349,20 +283,6 @@ class GarnetNetwork : public Network
 
     statistics::Scalar  m_total_hops;
     statistics::Formula m_avg_hops;
-
-    // trace_tap_bw verification (see noteOutportGrants / noteLinkFlits /
-    // noteNiAdmits).  The _max_* stats are per-cycle peak values; the
-    // _nontap_multi_grant counter is a correctness invariant (must be 0).
-    statistics::Scalar m_tap_bw_outport_multi_grant_cycles;
-    statistics::Scalar m_tap_bw_outport_max_grants;
-    statistics::Scalar m_tap_bw_outport_nontap_multi_grant_cycles;
-    statistics::Scalar m_tap_bw_outport_mixed_grant_cycles;
-    statistics::Scalar m_tap_bw_link_multi_flit_cycles;
-    statistics::Scalar m_tap_bw_link_max_flits;
-    statistics::Scalar m_tap_bw_ni_multi_admit_cycles;
-    statistics::Scalar m_tap_bw_ni_max_admits;
-    statistics::Scalar m_tap_bw_eject_waited_cycles;
-    statistics::Scalar m_tap_bw_tap_waited_cycles;
 
     // trace_tap_copybuf verification: what the per-input-port copy FIFOs
     // received, what the NI read out of them (one flit per buffer per cycle),

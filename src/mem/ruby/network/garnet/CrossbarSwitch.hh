@@ -67,8 +67,8 @@ class CrossbarSwitch : public Consumer
 
     // router_in_network: internal traffic (multicast branch replicas,
     // reduction results) enters its own per-output-port slot.  The slot is
-    // drained like an input port (up to maxCopiesPerInport per cycle), so an
-    // internal flit never displaces an ordinary one in the crossbar buffers.
+    // drained like an input port (one flit per cycle), so an internal flit
+    // never displaces an ordinary one in the crossbar buffers.
     inline void
     update_sw_winner_internal(int outport, flit *t_flit)
     {

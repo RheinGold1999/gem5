@@ -91,22 +91,10 @@ NetworkLink::wakeup()
         src_object->name());
     assert(link_srcQueue != nullptr);
     assert(curTick() == clockEdge());
-    // Widened tap door (GarnetNetwork param trace_tap_bw, per-flit tap
-    // copies): up to m_tap_bw TAP COPY flits PLUS one ordinary flit per cycle
-    // (1 + m_tap_bw).  Each class has its own slot, so ordinary traffic
-    // (data responses, EJECTs) keeps 1 flit/cycle and a tap copy can never
-    // use up its slot.  FIFO order is kept: a head flit whose class slot is
-    // already used this cycle stops the loop.
-    const int tap_bw = m_tap_bw;   // 0 = no extra slot (tap shares the flit)
-    int sent = 0;
-    int sent_taps = 0;
-    int sent_other = 0;
+    // Exactly one flit per cycle: fork copies are ordinary packets emitted by
+    // the multicast engine, tap copies either ride the engine (branch) or are
+    // drained by the local out NI (copybuf) -- never through a widened link.
     while (link_srcQueue->isReady(curTick())) {
-        flit *head = link_srcQueue->peekTopFlit();
-        const bool tap = head->is_tap_copy() && (tap_bw > 0);
-        if (tap ? (sent_taps >= tap_bw) : (sent_other >= 1))
-            break;      // tap: up to tap_bw extra slots; else exactly 1/cycle
-
         flit *t_flit = link_srcQueue->getTopFlit();
         DPRINTF(RubyNetwork, "Transmission will finish at %ld :%s\n",
                 clockEdge(m_latency), *t_flit);
@@ -123,17 +111,8 @@ NetworkLink::wakeup()
         m_link_utilized++;
         m_flit_count++;
         m_vc_load[t_flit->get_vc()]++;
-        sent++;
-        if (tap)
-            sent_taps++;
-        else
-            sent_other++;
+        break;   // one flit per cycle
     }
-
-    // trace_tap_bw evidence: a widened Local ext-out link reports the cycles
-    // in which it really moved 2+ flits (narrow links are not registered).
-    if (m_net)
-        m_net->noteLinkFlits(sent);
 
     if (!link_srcQueue->isEmpty()) {
         scheduleEvent(Cycles(1));

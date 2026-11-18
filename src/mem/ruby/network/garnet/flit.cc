@@ -91,7 +91,6 @@ flit::clone()
     f->m_route = m_route;
     f->m_type = m_type;                // head/body/tail preserved
     f->m_outport = m_outport;
-    f->m_tap_copy = m_tap_copy;
     f->src_delay = src_delay;
     f->m_width = m_width;
     f->msgSize = msgSize;

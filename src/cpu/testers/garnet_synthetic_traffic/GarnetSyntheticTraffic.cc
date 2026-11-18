@@ -461,6 +461,10 @@ GarnetSyntheticTraffic::tick()
         // this tick just drives the issue engine
         traceTick();
         if (curTick() >= simCycles) {
+            // A run that ends at simCycles without WINDOW_DONE is a stall:
+            // dump which records never left the tester and why.
+            if (m_trace_inflight > 0 || m_trace_retry_kind != RETRY_NONE)
+                traceDumpStall();
             exitSimLoop("Network Tester completed simCycles");
         } else {
             if (!tickEvent.scheduled())

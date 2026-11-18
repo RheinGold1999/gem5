@@ -74,16 +74,6 @@ class flit
     Tick get_src_delay() { return src_delay; }
 
     void set_outport(int port) { m_outport = port; }
-    // Trace-replay tap copy (perflit mode): marks a copy flit that rides the
-    // Local output port of its router into the dir NI.  Only these flits may
-    // use the widened tap door (GarnetNetwork::traceTapBw): at >=2 flits per
-    // cycle the Local link / NI admit tap copies in parallel, every other
-    // flit keeps the 1 flit/cycle link rate (byte-identical default).
-    bool is_tap_copy() const { return m_tap_copy; }
-    void set_tap_copy(bool on) { m_tap_copy = on; }
-    // Trace-replay per-flit tap copies: a copy of one flit is re-stamped as a
-    // standalone HEAD_TAIL packet so its Local out-VC is released as soon as
-    // the NI acks it (see SwitchAllocator::grantLeg, trace_tap_perflit).
     void set_type(flit_type t) { m_type = t; }
     void set_time(Tick time) { m_time = time; }
     void set_vc(int vc) { m_vc = vc; }
@@ -168,7 +158,6 @@ class flit
     flit_type m_type;
     MsgPtr m_msg_ptr;
     int m_outport;
-    bool m_tap_copy = false;
     InNetKind m_in_net_kind = InNetKind::None;
     ReductionPacketMeta m_red_meta;
     ReductionFlitMeta m_red_flit;

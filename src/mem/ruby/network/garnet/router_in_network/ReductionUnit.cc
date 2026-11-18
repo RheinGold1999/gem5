@@ -292,7 +292,6 @@ ReductionUnit::collectRequests(int outport,
         req.output_port = outport;
         req.output_vc = m_ctx_outvc[ctx];
         req.vnet = m_ctx_vnet[ctx];
-        req.cls = -1;
         req.context_id = (uint64_t)ctx;
         req.request_id = c.next_emit;
         out.push_back(req);

@@ -218,7 +218,11 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
     // (row leg + col leg) that replication would have to wait for both
     // dimensions at once -- which deadlocks (measured on s4-layer-a/b) --
     // keeps the tester-leg fallback.
-    if (m_mcast_mode != 0) {
+    //
+    // Eligibility is a property of the plan shape, not of a config: the
+    // in-router engine realizes an eligible fork when it is enabled, and the
+    // owning tester re-injects the legs when it is not.
+    {
         for (auto &e : m_arrival) {
             if (e.conts.size() < 2) {
                 continue;
@@ -280,9 +284,29 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         m_local_dest[r].add(dir_mid);
     }
 
+    // Fan-out is realized in exactly one place: the in-router multicast
+    // engine.  This branch has no copy-leg (serial/parallel) replication any
+    // more, so a plan with a fan-out REQUIRES --enable-multicast, and an
+    // engine with no fan-out in the plan would never admit a packet.
+    m_forks = 0;
+    for (const auto &a : m_arrival) {
+        if (a.conts.size() > 1 || a.replicate)
+            m_forks++;
+    }
+    fatal_if(!m_rep_in_router && m_forks > 0,
+             "TraceReplay: %s has %d fan-out point(s) but --enable-multicast "
+             "is off: in-router fork is the only multicast replication in "
+             "this build (the legacy serial/parallel copy legs were removed)",
+             plan_path, m_forks);
+    fatal_if(m_rep_in_router && m_forks == 0,
+             "TraceReplay: --enable-multicast is on but %s contains no "
+             "fan-out point: the multicast engine would never admit a packet. "
+             "Run a window with a fan-out or turn the engines off", plan_path);
+
     m_enabled = true;
-    inform("TraceReplay: loaded %d records (%d release groups) from %s",
-           (int)m_recs.size(), (int)m_groups.size(), plan_path);
+    inform("TraceReplay: loaded %d records (%d release groups, %d fan-out "
+           "points) from %s", (int)m_recs.size(), (int)m_groups.size(),
+           m_forks, plan_path);
 }
 
 void
@@ -441,17 +465,13 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
     for (auto &c : e.conts) {
         m_groups[m_rec_group[c.rec]].fired = true;
     }
-    // XY class of a leg = its axis: row legs (E/W) are class 0, col legs
-    // (N/S) class 1.  A stream only ever upgrades (row->col), so the class
-    // never decreases along any path and the two-class channel graph is
-    // acyclic (validated by the compiler's class-CDG check).  -1 leaves the
-    // allocation unconstrained (segmented mode).
-    const int cls_row = (m_mcast_mode == 2) ? 0 : -1;
-    const int cls_col = (m_mcast_mode == 2) ? 1 : -1;
+    // No VC class mapping: every leg (the primary and any fan-out copy) is
+    // granted unconstrained.  Fan-out copies are realized by the in-router
+    // engine, whose branches allocate a plain free VC of their vnet.
 
     // which continuation is realized by the in-network rewrite here
     int primary = e.straight_cont;
-    if (primary < 0 && e.replicate) {
+    if (primary < 0 && e.replicate && m_rep_in_router) {
         // replication needs a primary stream to carry the arriving burst;
         // any rewrite-eligible continuation works (turn_allowed is checked by
         // the compiler's F17 gate)
@@ -464,7 +484,7 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         hr.outport = router->traceOutportForNext(cont.next);
         hr.next = cont.next;
         hr.cont = m_rep_base + primary;
-        hr.cls = (pdr != 0) ? cls_col : cls_row;
+        hr.cls = -1;
         hr.net_dest = cont.term_dest;
         // real tap: the Local copy is the FIRST fan-out leg (serial order:
         // local before the network legs), for the same timing reason as the
@@ -472,7 +492,7 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         if (e.tap && m_tap_real)
             deliverLocalTap(router, hr, inport, t_flit, rec);
         m_relayRewrites++;
-        if (e.replicate) {
+        if (e.replicate && m_rep_in_router) {
             // In-router replication: the arriving burst is also copied to
             // every other continuation's output port (each copy keeps its
             // own record id, so the scheduler's arrival bookkeeping is
@@ -486,8 +506,7 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
                 ci.cont = m_rep_base + c.rec;
                 ci.next = cp.next;
                 ci.net_dest = cp.term_dest;
-                ci.cls = ((cp.next / m_fabric_cols - cp.owner / m_fabric_cols)
-                          != 0) ? cls_col : cls_row;
+                ci.cls = -1;
                 hr.copies.push_back(ci);
                 m_mcastCopies++;
                 if (m_scheduler->logging()) {
@@ -559,9 +578,11 @@ TraceReplay::onArrival(int router_id, int inport, int vc, int trace_id,
         m_tapDeliveredBytes += m_recs[rec].bytes;
         m_scheduler->tapDelivered(m_rep_base + rec, m_recs[rec].bytes);
     }
-    if (e.conts.size() > 1 && !e.replicate) {
+    if (e.conts.size() > 1 && !(e.replicate && m_rep_in_router)) {
         // branch: every continuation except the straight one (realized by
-        // the hook's rewrite) is re-injected by its owning tester
+        // the hook's rewrite) is re-injected by its owning tester -- either
+        // because the engine is off or because the fork is not
+        // replication-eligible (mixed-axis multi-flit)
         for (size_t i = 0; i < e.conts.size(); i++) {
             if (e.conts[i].rec == e.straight_cont) {
                 continue;
@@ -652,25 +673,26 @@ TraceReplay::regStats(const std::string &prefix)
     m_tapLocalDelivered
         .name(prefix + ".trace_tap_local_delivered")
         .desc("trace replay: tap copies delivered locally (trace_tap_real="
-              "true): through the Local output port in perflit/packet mode, "
-              "through the per-input-port copy buffer in copybuf mode (no "
-              "Local port, no VC/credit)")
+              "true): through the per-input-port copy buffer (copybuf mode: "
+              "no Local port, no VC/credit) or as an extra LOCAL branch of "
+              "the multicast engine (branch mode: real Local port packet)")
         ;
     m_tapLocalDeliveredBytes
         .name(prefix + ".trace_tap_local_delivered_bytes")
         .desc("trace replay: bytes of the tap copies counted by "
-              "trace_tap_local_delivered (Local port in perflit/packet, "
-              "copy buffer in copybuf)")
+              "trace_tap_local_delivered (copy buffer in copybuf, Local port "
+              "packet in branch)")
         ;
     m_branchLegs
         .name(prefix + ".trace_branch_legs")
-        .desc("trace replay: branch legs re-injected by testers "
-              "(trace_mcast_replication=off, and mixed-axis forks)")
+        .desc("trace replay: branch legs re-injected by testers (mixed-axis "
+              "forks the same-axis engine cannot cover; a plan with a fan-out "
+              "requires the engine)")
         ;
     m_mcastCopies
         .name(prefix + ".trace_mcast_copies")
         .desc("trace replay: same-axis fan-out copies emitted in-router "
-              "(trace_mcast_replication=serial|parallel)")
+              "(multicast engine on)")
         ;
 }
 

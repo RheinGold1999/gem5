@@ -41,10 +41,12 @@ and the reference per-link flit counts exactly).
 ### 2.1 What engages it
 
 Engagement is driven by the trace hook, and only there: a **head flit whose
-`HookResult.copies` is non-empty** (i.e. exactly the streams that previously
-used `TraceVc` replication). Every other flit — body/tail of a
-non-fan-out packet, all synthetic traffic, all cross-die traffic — takes the
-stock path untouched.
+`HookResult.copies` is non-empty**. This is the ONLY replication path in the
+build — the legacy copy-leg replication (`serial`/`parallel`), the
+`perflit`/`packet` tap shapes and `--trace-tap-bw` were removed (see §11), so
+a plan with a fan-out and `--enable-multicast` off fatals at load. Every
+other flit — body/tail of a non-fan-out packet, all synthetic traffic, all
+cross-die traffic — takes the stock path untouched.
 
 Because admission must be decided *before* the head is popped (a rejected
 head must stay in the input VC and must **not** return upstream credit), the
@@ -250,8 +252,8 @@ Class arbitration is round-robin per port (`m_internal_rr[port] % 3`: normal-
 first / multicast-first / reduction-first, rotated each cycle) and internally
 round-robin over the eligible requesters (inport for normal, branch for
 multicast, context for reduction). A normal request is only granted while the
-ordinary switch slot is free; internal requests never use the tap-copy slots
-(`--trace-tap-bw`).
+ordinary switch slot is free (one flit per output port per cycle; there are no
+extra tap-copy slots any more).
 
 Eligibility for an internal request requires a valid flit, VC ownership
 (already allocated by the unit or allocatable now), downstream credit, and
@@ -290,12 +292,14 @@ out-VC state directly.
 | `--reduction-tree-config` | "" | tree records, see §3.1 |
 | `--reduction-enable-local-contributor` | off | allow `local=1` nodes |
 
-Additional fatal checks: `--enable-multicast` requires an **even**
-`--vcs-per-vnet >= 2` (branch legs are class-separated: row legs use the even
-VC offsets of a vnet, column legs the odd ones). `--allow-unsafe-vcs1` (a
-driver flag, hidden from `--help`; sets the `allow_unsafe_vcs1` Garnet param)
-bypasses that gate for deadlock analysis at `vcs_per_vnet=1` — see §6.1 for
-the measured result; never use it for reference numbers.
+Additional fatal checks: `--enable-multicast` requires
+`--vcs-per-vnet >= 2` (a branch must own an out-VC of its vnet instead of
+sharing the primary stream's only one; there are no VC classes any more).
+`--allow-unsafe-vcs1` (a driver flag, hidden from `--help`; sets the
+`allow_unsafe_vcs1` Garnet param) bypasses that gate for deadlock analysis at
+`vcs_per_vnet=1` — see §6.1 for the measured result; never use it for
+reference numbers. Also fatal: a plan with a fan-out and `--enable-multicast`
+off (§9.2), and `--trace-tap-copy-mode=branch` without `--enable-multicast`.
 
 ## 6. Deadlock analysis
 
@@ -331,22 +335,23 @@ System-level hazards and how they are handled:
   no deadlock; that is evidence, not proof. A general proof would need the
   escape-VC / dedicated-VNet construction listed in the spec.
 
-### 6.1 `vcs_per_vnet=1` without VC classes — measured, still gated
+### 6.1 `vcs_per_vnet=1` — measured once, still gated
 
-A branch leg allocates its out-VC with `select_free_vc(vnet, cls)`: the trace
-classes (row legs 0, column legs 1) live at the even/odd offsets of one
-vnet's VC range, which is why the router fatals for `enable_multicast` at an
-odd `vcs_per_vnet` or at 1. At `vcs_per_vnet=1` the offset arithmetic
-degenerates — `cls=1` maps onto the *next* vnet's single VC, so two vnets
-would share one out-VC and one credit counter. `--trace-mcast-replication=serial`
-(the default) stamps every leg with `cls=-1`, so `select_free_vc(vnet)` is
-used and that aliasing cannot happen; what remains is a pure hold-and-wait
-shape: a LOCAL tap branch may hold its vnet's only Local out-VC until its
-TAIL while the ordinary EJECT of the same vnet needs that very VC.
+There are **no VC classes** in the current build: a branch allocates a plain
+free out-VC of its vnet (`OutputUnit::select_free_vc(vnet)`) and trace
+injection is unconstrained (`NetworkInterface::calculateVC`). What remains at
+`vcs_per_vnet=1` is a pure hold-and-wait shape: a LOCAL tap branch may hold
+the vnet's only Local out-VC until its TAIL while the ordinary EJECT of the
+same vnet needs that very VC. `--enable-multicast` therefore requires
+`vcs_per_vnet >= 2`; `--allow-unsafe-vcs1` bypasses the Router-constructor
+gate (one warning per run) for deadlock analysis only.
 
-Measured with the `--allow-unsafe-vcs1` escape hatch (new; it bypasses only
-the Router constructor gate and prints one warning per run), serial
-replication, `router_latency=2`, everything else default:
+The experiment below was run **before** the copy-leg removal, when row/col
+classes still existed and serial mode stamped every leg `cls=-1`; it is kept
+as evidence that the four windows do not close a cycle at vcs=1, not as a
+proof. (The old class-offset aliasing argument — `cls=1` mapping onto the
+next vnet's VC — is obsolete because classes and the `even vcs_per_vnet`
+requirement are gone.)
 
 | window | engine off | copybuf + multicast | branch + multicast |
 |---|---|---|---|
@@ -363,15 +368,10 @@ admission failures and 0 abandoned branches on every run; branch out-VC waits
 / credit stalls were 1472 / 420 (s1-layer-a) and 3057 / 3365 (s4-layer-a) in
 branch mode, 89 / 15 (s4-layer-a) in copybuf mode.
 
-So **no deadlock was observed at `vcs_per_vnet=1` without classes**, and the
-branch-mode cost over copybuf there (+3.6 %…+4.0 % makespan) is the same
-order as at `vcs_per_vnet=2` (+2.4 %…+4.0 %). The gate stays because (a) the
-class-offset aliasing is instantly wrong as soon as one leg carries
-`cls >= 0` (i.e. `--trace-mcast-replication=parallel`), and (b) the
-hold-and-wait loop of a LOCAL branch against its own vnet's EJECT is real —
-this window set is evidence, not a proof. `--allow-unsafe-vcs1` is for
-deadlock analysis and experiments only, never for reference numbers.
-
+So **no deadlock was observed at `vcs_per_vnet=1`**; the gate stays because
+the LOCAL-branch-vs-EJECT hold-and-wait loop is real and this window set is
+evidence, not a proof. `--allow-unsafe-vcs1` is for deadlock analysis and
+experiments only, never for reference numbers.
 
 ## 7. Statistics
 
@@ -451,12 +451,16 @@ python3 tools/trace_plan/reconcile_event_log.py <dir>/events.txt traffic/trace/n
 python3 tools/trace_plan/check_link_flits.py <dir>/stats.txt <dir>/config.ini traffic/trace/noc-trace-4x6-xy/<win>
 ```
 
-| window | off (reference) | `--enable-multicast` | reconcile | per-link flits |
+The engine is the ONLY replication path: a plan with a fan-out and
+`--enable-multicast` off fatals at load, so the old "engine off" reference
+column is no longer runnable for these windows.
+
+| window | default (copybuf) | branch tap | reconcile | per-link flits |
 |---|---|---|---|---|
-| s1-layer-a | 2 313 000 | 2 306 000 | A–F PASS | exact (13633) |
-| s1-layer-b | 1 971 000 | 1 954 000 | A–F PASS | exact (11920) |
-| s4-layer-a | 6 621 000 | 6 627 000 | A–F PASS | exact (47636) |
-| s4-layer-b | 6 069 000 | 6 050 000 | A–F PASS | exact (42904) |
+| s1-layer-a | 2 167 000 | 2 072 000 | A–F PASS | exact (13633) |
+| s1-layer-b | 1 822 000 | 1 779 000 | A–F PASS | exact (11920) |
+| s4-layer-a | 6 431 000 | 6 318 000 | A–F PASS | exact (47636) |
+| s4-layer-b | 5 888 000 | 5 780 000 | A–F PASS | exact (42904) |
 
 `check_link_flits.py` rebuilds the static per-link flit count from
 `records.csv` as `sum(ceil(bytes / ni_flit_size))` per `(router, next)`,
@@ -466,9 +470,11 @@ compares every active link (`int_links<NNN>.network_link.flits` mapped through
 the emulated mesh is 4×6: router ids are row-major over the **fabric**
 columns, and the 28 inactive-mesh links are ignored.
 
-Multicast stats on s1-layer-a (`--enable-multicast`): 23 packets
-received/admitted/completed, 78 branch flits sent, 78 refcount updates, peak
-buffer occupancy 2, 34 cycles of branch out-VC wait, 0 admission failures.
+Multicast stats on s1-layer-a (`--enable-multicast`, copybuf): 56 packets
+received/admitted/completed, 152 branch flits sent, 152 refcount updates, peak
+buffer occupancy 4, 13 cycles of branch out-VC wait, 0 admission failures.
+s4-layer-a: 184 packets admitted, 552 branch flits, 68 credit-stall cycles,
+0 failures/abandonments.
 
 ### 9.3 Tap copies as a multicast branch (`--trace-tap-copy-mode=branch`)
 
@@ -487,12 +493,10 @@ fork buffer forever.
   (`trace_tap_local_delivered` 1067/830/2086/1849, 259 056/222 176/794 304/
   646 784 bytes on the four windows).
 * **Gates** (all fatal at config time): requires `--trace-tap-real` and
-  `--enable-multicast`; excludes `--trace-tap-copybuf*`, `--trace-tap-perflit`
-  and `--trace-tap-bw > 0`. A branch holds the Local out-VC for the whole copy
-  (like `packet` mode), and `--enable-multicast` itself already requires an
-  even `vcs_per_vnet >= 2`. With `--enable-multicast` the legacy `packet` /
-  `perflit` shapes are rejected: a real Local tap leg must be an explicit
-  branch.
+  `--enable-multicast`; the only tap shapes are `copybuf` and `branch`
+  (`perflit`/`packet`/`--trace-tap-bw` were removed with the copy legs). A
+  branch holds the Local out-VC for the whole copy, and `--enable-multicast`
+  itself requires `vcs_per_vnet >= 2`.
 * **Abandonment** (`--multicast-tap-abandon-cycles`, **default 0 = never
   abandon**, i.e. the tap copy is lossless; `N>0` opts into the only lossy
   path): only **LOCAL** branches are abandonable, and only **before they put a
@@ -531,24 +535,29 @@ EXACT — tap copies travel the Local **ext** link, so `int_links` are unaffecte
 
 | window | copybuf | branch | branch vs copybuf |
 |---|---|---|---|
-| s1-layer-a | 2 306 000 | 2 379 000 | +3.2% |
-| s1-layer-b | 1 954 000 | 2 032 000 | +4.0% |
-| s4-layer-a | 6 627 000 | 6 847 000 | +3.3% |
-| s4-layer-b | 6 050 000 | 6 196 000 | +2.4% |
+| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% |
+| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% |
+| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% |
+| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% |
 
-Why the (small) cost: every tapped stream now enters the engine, so packets
-admitted go from 23/22/73/73 to 427/349/793/711 per window and branch flits
-sent from 78/76/298/298 to 2331/1938/6378/5198 — each tap copy becomes a
-multi-flit packet serialised on the Local port against EJECTs and normal
-flits, whereas copybuf copies drain in parallel with the ordinary port. The
-engine is never the bottleneck: 0 admission failures, 0 abandonments (default
-0 = never; with `=8` on s4-layer-a only 12 pre-head branches abandoned, see
-above), peak per-router buffer occupancy 2/2/5/5 (summed high watermark
-74/81/291/234). Branch out-VC / credit waits are 223/182/382/286 and
-323/351/2909/2162 cycles respectively.
+Both shapes were validated on all four windows (reconcile A–F PASS, per-link
+flits EXACT — tap copies travel the Local **ext** link, so `int_links` are
+unaffected) and the tap count is identical (1067/830/2086/1849 copies,
+259 056/222 176/794 304/646 784 bytes).
 
-Both-off reproduces the reference **exactly** (makespan + per-link flits +
-reconcile), i.e. the disabled path is the stock router.
+`branch` is now slightly **faster** than `copybuf` (the reverse of the
+copy-leg build, where branch cost 2.4–4.0 %): a tap copy that rides the fork
+buffer is admitted once with the packet (no separately drained per-input-port
+FIFO, and its flits are ordered with the primary stream), while the Local
+port serialisation is shared with legs that would otherwise have needed a
+separate copy leg. The engine is never the bottleneck: 0 admission failures,
+0 abandonments at the default 0 (never), peak per-router buffer occupancy
+2/2/5/5.
+
+The old both-off reference is gone from this build: with a fan-out plan and
+the engine off, TraceReplay fatals at load. The disabled path is still the
+stock router — a synthetic run with both engines off injects the same 434
+flits and registers no `multicast_*`/`reduction_*` stats.
 
 ## 10. Limitations / follow-ups
 
@@ -574,3 +583,33 @@ reconcile), i.e. the disabled path is the stock router.
    copy loses its remaining flits (counted) instead of back-pressuring the
    primary stream. Abandonment applies to LOCAL branches only — in-network
    branches are never dropped, so a trace stream's fan-out is always complete.
+
+## 11. Legacy replication removal (serial/parallel, perflit, packet, tap-bw)
+
+The pre-engine `TraceVc` replication is gone; `MulticastUnit` is the only
+fork mechanism. Removed:
+
+* `TraceReplay` classes (`cls_row`/`cls_col` mapping) and every
+  `HookResult.copies` consumer in the allocator — `hr.copies` now only
+  carries engine branches (in-network legs + the optional Local tap branch).
+* `InputUnit::TraceVc` copy state (`copies`, `copy_pos`, `primary_sent`,
+  `replicating`, `nextLeg()`, `flitDone()`); a trace VC now records only
+  `{rec, dest, flits}` for the arriving burst.
+* `SwitchAllocator`: `PortRequest.leg`, `legOutport()`/`legOutvc()`,
+  `grantLeg(...)`, the multi-leg (parallel) request set, the tap-bw slot
+  logic and the perflit/primary retry counters. `arbitrate_outports()` grants
+  one normal flit per port per cycle plus, through the unified arbiter, one
+  internal (multicast/reduction) request; `grant()` is the stock path.
+* `CrossbarSwitch` multi-copy drain (`maxCopiesPerInport()`), `NetworkLink`
+  tap bandwidth (`setTapBandwidth`, `--trace-tap-bw`), `NetworkInterface`
+  widened tap door / `noteNiAdmits`, `flit::set_tap_copy()`, the
+  `GarnetNetwork` tap-bw/note* hooks, and the `perflit`/`packet` tap shapes.
+* `NetworkInterface::calculateVC` no longer restricts trace injection to
+  even VC offsets (there are no classes to keep apart), which is why the
+  reference makespans improved by 2.4–6.5 % versus the copy-leg build.
+
+Tap delivery is now exactly two shapes (`copybuf`, `branch`); `branch`
+requires `--enable-multicast` and the copybuf FIFO stays the default. A plan
+containing a fan-out requires `--enable-multicast`, so a "both engines off"
+run must use a fan-out-free plan (synthetic traffic, or a plan without
+forks); the old multicast-off reference table is historical.

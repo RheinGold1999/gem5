@@ -68,14 +68,14 @@ quantile(const std::vector<uint16_t>& sorted, double q)
 }
 
 namespace {
-// The multicast branch legs ride class-separated output VCs (row legs own the
-// even offsets, column legs the odd ones), which needs an even
-// vcs_per_vnet >= 2.  Kept out of the fatal_if() condition text on purpose:
-// that text becomes part of the message format and '%' is not allowed there.
+// There is no VC-class mapping: a multicast branch takes a plain free output
+// VC of its vnet, so it needs at least two VCs per vnet to stay off the VC
+// the primary stream owns.  Kept out of the fatal_if() condition text on
+// purpose: that text becomes part of the message format.
 bool
 badMulticastVcs(int vcs_per_vnet)
 {
-    return vcs_per_vnet < 2 || (vcs_per_vnet % 2) != 0;
+    return vcs_per_vnet < 2;
 }
 } // anonymous namespace
 
@@ -124,17 +124,16 @@ Router::Router(const Params &p)
     }
     m_reduction_unit = std::make_unique<ReductionUnit>(this, rp);
 
-    // The multicast branches ride class-separated output VCs (row legs own
-    // the even offsets, column legs the odd ones), which needs an even
-    // vcs_per_vnet >= 2; at 1 there is no class to separate them with.
-    // NOTE: keep '%' out of the condition itself -- fatal_if() stringifies
-    // the condition into the message format.
-    const bool odd_vcs = badMulticastVcs(m_vc_per_vnet);
-    fatal_if(p.enable_multicast && odd_vcs && !p.allow_unsafe_vcs1,
-             "enable_multicast requires an even vcs_per_vnet >= 2 (got %d); "
+    // A multicast branch allocates a plain free output VC of its vnet; with
+    // vcs_per_vnet == 1 it has to share the primary stream's single VC, and
+    // the resulting Local<->network hold-and-wait is not proven deadlock
+    // free.  Keep the gate; --allow-unsafe-vcs1 bypasses it for analysis.
+    const bool unsafe_vcs = badMulticastVcs(m_vc_per_vnet);
+    fatal_if(p.enable_multicast && unsafe_vcs && !p.allow_unsafe_vcs1,
+             "enable_multicast requires vcs_per_vnet >= 2 (got %d); "
              "pass --allow-unsafe-vcs1 to bypass for deadlock analysis only",
              m_vc_per_vnet);
-    warn_if(p.enable_multicast && p.allow_unsafe_vcs1 && odd_vcs &&
+    warn_if(p.enable_multicast && p.allow_unsafe_vcs1 && unsafe_vcs &&
             m_id == 0,
             "enable_multicast at vcs_per_vnet=%d is UNSAFE: a multicast "
             "branch and the primary stream of the same vnet share the single "
@@ -352,7 +351,6 @@ Router::pushTapCopy(int inport, flit *head)
     MsgPtr om = head->get_msg_ptr();
     flit *copy = head->clone(om ? om->clone() : MsgPtr());
     copy->set_type(HEAD_TAIL_);
-    copy->set_tap_copy(true);
     // Stamp the hook cycle: this is also the arrival time the NI read latency
     // is measured from.
     copy->set_enqueue_time(curTick());
@@ -443,21 +441,6 @@ Router::regStats()
         .flags(statistics::nozero)
     ;
 
-    m_sw_perflit_tap_retries
-        .name(name() + ".sw_perflit_tap_retries")
-        .flags(statistics::nozero)
-        .desc("trace_tap_perflit: copy legs that won SA but had no free "
-              "Local out-VC and were retried this cycle")
-    ;
-
-    m_sw_primary_vc_retries
-        .name(name() + ".sw_primary_vc_retries")
-        .flags(statistics::nozero)
-        .desc("trace_tap_bw (1 + N): ordinary-slot flits that won SA but "
-              "found no free out-VC because a tap copy took the last one in "
-              "the same cycle; the grant is retried next cycle")
-    ;
-
     m_flit_router_latency_count
         .name(name() + ".flit_router_latency_count")
     ;
@@ -514,8 +497,6 @@ Router::collateStats()
     m_sw_input_arbiter_activity = switchAllocator.get_input_arbiter_activity();
     m_sw_output_arbiter_activity =
         switchAllocator.get_output_arbiter_activity();
-    m_sw_perflit_tap_retries = switchAllocator.get_perflit_tap_retries();
-    m_sw_primary_vc_retries = switchAllocator.get_primary_vc_retries();
     m_crossbar_activity = crossbarSwitch.get_crossbar_activity();
 
     m_out_arb_internal_requests = switchAllocator.get_internal_requests();

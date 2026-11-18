@@ -118,55 +118,12 @@ SwitchAllocator::wakeup()
  * Places a request for the output port from this input VC.
  */
 
-int
-SwitchAllocator::legOutport(int inport, int invc, int leg)
-{
-    auto *in_unit = m_router->getInputUnit(inport);
-    auto &tvc = in_unit->traceVc(invc);
-    if (leg < (int)tvc.copies.size()) {
-        int op = tvc.copies[leg].outport;
-        if (op >= 0)
-            return op;
-        // unresolved LOCAL (tap) leg: route through the table (same as
-        // grantLeg does; the result is cached in the copy entry)
-        flit *f = in_unit->peekTopFlit(invc);
-        RouteInfo route = f->get_route();
-        route.net_dest = tvc.copies[leg].net_dest;
-        route.dest_router = m_router->get_id();
-        op = m_router->route_compute(route, inport, in_unit->get_direction());
-        tvc.copies[leg].outport = op;
-        return op;
-    }
-    return in_unit->get_outport(invc);
-}
-
-int
-SwitchAllocator::legOutvc(int inport, int invc, int leg)
-{
-    auto &tvc = m_router->getInputUnit(inport)->traceVc(invc);
-    if (leg < (int)tvc.copies.size()) {
-        // per-flit tap copy: never cache an out-VC for it (the VC is
-        // released as soon as the NI acks that one flit), so always let
-        // send_allowed() re-check has_free_vc() this cycle.  Returning -1
-        // here is what makes the "fresh VC per flit" path work.
-        if (tvc.copies[leg].local &&
-            m_router->get_net_ptr()->traceTapPerflit()) {
-            return -1;
-        }
-        return tvc.copies[leg].outvc;
-    }
-    return m_router->getInputUnit(inport)->get_outvc(invc);
-}
-
 void
 SwitchAllocator::arbitrate_inports()
 {
-    // Select a VC from each input port (and, with in-router multicast
-    // replication in "parallel" mode, several legs of that VC's fan-out).
-    // Non-replicating traffic produces exactly one request per input port,
-    // i.e. the pre-existing behaviour.
-    const int mcast_mode = m_router->get_net_ptr()->traceMcastMode();
-
+    // Select a VC from each input port.  Exactly one request per input port
+    // per cycle; in-router fan-out is realized by the multicast engine
+    // (fork buffer + per-branch scheduling), not by this allocator.
     for (int inport = 0; inport < m_num_inports; inport++) {
         auto input_unit = m_router->getInputUnit(inport);
         int start = m_round_robin_invc[inport];
@@ -182,22 +139,12 @@ SwitchAllocator::arbitrate_inports()
             if (!input_unit->need_stage(invc, SA_, curTick()))
                 continue;
 
-            // the next send this VC needs: its pending fan-out copy first,
-            // then the primary stream (leg == copies.size(); the only leg
-            // of a non-replicating stream, i.e. the pre-existing case)
-            auto &tvc = input_unit->traceVc(invc);
-            int next_leg = tvc.nextLeg();
-            if (next_leg < 0)
-                continue;   // every leg of this flit already went out
-
-            int outport = legOutport(inport, invc, next_leg);
-            int outvc = legOutvc(inport, invc, next_leg);
+            int outport = input_unit->get_outport(invc);
+            int outvc = input_unit->get_outvc(invc);
 
             // check if the flit in this InputVC is allowed to be sent
             // send_allowed conditions described in that function.
-            // (the required out-VC class for trace-relay streams rides
-            //  along so a bend waits for its exact class)
-            if (!send_allowed(inport, invc, outport, outvc, tvc.cls))
+            if (!send_allowed(inport, invc, outport, outvc))
                 continue;
 
             if (m_switch_arbiter != ROUND_ROBIN_) {
@@ -222,47 +169,9 @@ SwitchAllocator::arbitrate_inports()
         if (winner == -1)
             continue;
 
-        auto &tvc = input_unit->traceVc(winner);
-        const int ncopies = (int)tvc.copies.size();
-        const int base_leg = tvc.nextLeg();
-        const int last_leg = ncopies + (tvc.primary_sent ? 0 : 1);
-
-        if (mcast_mode == 2 && ncopies > 0 && base_leg < ncopies) {
-            // "parallel": request every remaining leg of this fan-out in the
-            // same cycle -- all-or-nothing, so a fan-out is never split
-            // across cycles.  Legs sharing an output port are left for the
-            // next cycle (they cannot be granted together anyway).
-            std::vector<PortRequest> reqs;
-            std::vector<int> used_ports;
-            bool ok = true;
-            for (int leg = base_leg; leg < last_leg; leg++) {
-                int op = legOutport(inport, winner, leg);
-                bool dup = false;
-                for (int u : used_ports) {
-                    if (u == op) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (dup)
-                    break;      // remaining legs go in later cycles
-                int ovc = legOutvc(inport, winner, leg);
-                if (!send_allowed(inport, winner, op, ovc, tvc.cls)) {
-                    ok = (leg > base_leg);   // first leg must be allowed
-                    break;
-                }
-                used_ports.push_back(op);
-                reqs.push_back({op, winner, leg});
-            }
-            if (!ok || reqs.empty())
-                continue;
-            m_input_arbiter_activity++;
-            m_requests[inport] = reqs;
-        } else {
-            m_input_arbiter_activity++;
-            m_requests[inport].push_back(
-                {legOutport(inport, winner, base_leg), winner, base_leg});
-        }
+        m_input_arbiter_activity++;
+        m_requests[inport].push_back(
+            {input_unit->get_outport(winner), winner});
     }
 }
 
@@ -290,158 +199,47 @@ SwitchAllocator::arbitrate_inports()
  */
 
 bool
-SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
+SwitchAllocator::grant(int inport, int outport, int invc)
 {
     auto input_unit = m_router->getInputUnit(inport);
     auto &tvc = input_unit->traceVc(invc);
-    const int ncopies = (int)tvc.copies.size();
-    const bool is_primary = (leg >= ncopies);
+    auto output_unit = m_router->getOutputUnit(outport);
 
-    // the leg's output port: LOCAL (tap) legs resolve here, once, through
-    // the routing table -- identical to the EJECT path, so the copy leaves
-    // via the Local output port that leads to the dir named by net_dest
-    // (a router can carry several ports named "Local", one per ext link,
-    // with different NI endpoints)
-    int outport2 = outport;
-    if (!is_primary && tvc.copies[leg].outport < 0) {
-        flit *f = input_unit->peekTopFlit(invc);
-        RouteInfo route = f->get_route();
-        route.net_dest = tvc.copies[leg].net_dest;
-        route.dest_router = m_router->get_id();
-        outport2 = m_router->route_compute(route, inport,
-                                           input_unit->get_direction());
-        tvc.copies[leg].outport = outport2;
-    }
-    auto output_unit = m_router->getOutputUnit(outport2);
-
-    // output VC of this leg: the VC-level one for the primary stream, a
-    // per-copy VC (allocated on this copy's first send) for a replica
-    int outvc;
-    int dest, tid;
-    NetDest net_dest;
-    // per-flit tap copy: this leg is re-stamped as a standalone HEAD_TAIL
-    // packet below, so it must take a FRESH out-VC (released by the NI as
-    // soon as that flit is acked) instead of a packet-length one.  A missing
-    // free VC here is not fatal: the request is simply retried next cycle
-    // (the arbiter re-evaluates every cycle), which is why this path never
-    // panics.
-    const bool perflit_tap = !is_primary && tvc.copies[leg].local &&
-                             m_router->get_net_ptr()->traceTapPerflit();
-    if (is_primary) {
-        outvc = input_unit->get_outvc(invc);
-        if (outvc == -1) {
-            outvc = vc_allocate(outport, inport, invc);
-            if (outvc == -1) {
-                // trace_tap_bw (1 + N) lets a port grant an ordinary flit AND
-                // tap copies in the same cycle, so a tap copy granted earlier
-                // in this cycle may have taken the last free out-VC of this
-                // vnet.  Nothing has been modified yet: drop this grant and
-                // let SA-I re-issue the request next cycle.
-                m_primary_vc_retries++;
-                return false;
-            }
-        }
-        dest = tvc.dest;
-        tid = tvc.rec;
-    } else if (perflit_tap) {
-        outvc = output_unit->select_free_vc(get_vnet(invc),
-                                            tvc.copies[leg].cls);
-        if (outvc == -1) {
-            // no Local out-VC free this cycle: drop this grant and retry
-            m_perflit_tap_retries++;
+    // output VC: allocated once, on the flit that opens the packet (the
+    // input VC carries it from then on).  If none is free this cycle the
+    // request is simply retried (SA re-evaluates every cycle).
+    int outvc = input_unit->get_outvc(invc);
+    if (outvc == -1) {
+        outvc = vc_allocate(outport, inport, invc);
+        if (outvc == -1)
             return false;
-        }
-        tvc.copies[leg].outvc = outvc;   // informational only (not cached
-                                         // across flits: legOutvc ignores it)
-        dest = tvc.copies[leg].dest;
-        tid = tvc.copies[leg].rec;
-        net_dest = tvc.copies[leg].net_dest;
-    } else {
-        outvc = tvc.copies[leg].outvc;
-        if (outvc == -1) {
-            // each leg allocates its own class: row legs (cls 0) and col legs
-            // (cls 1) live in disjoint VC sets, so a cross-axis replica holds
-            // one VC in each dimension without creating a two-dimensional
-            // wait (the row->col upgrade is the only cross-class edge)
-            outvc = output_unit->select_free_vc(get_vnet(invc),
-                                                tvc.copies[leg].cls);
-
-            // a copy leg must get its own (class-specific) out-VC: if none
-            // is free the fan-out cannot be carried, which is a hard error
-            // (the row/col class split guarantees one is available as long
-            // as the router is not saturated by an earlier copy of the same
-            // message -- see the vcs_per_vnet requirement in the driver)
-            panic_if(outvc == -1, "router %d: no free outvc for multicast "
-                     "copy leg %d at outport %d (cls %d)", m_router->get_id(),
-                     leg, outport2, tvc.copies[leg].cls);
-            tvc.copies[leg].outvc = outvc;
-        }
-        dest = tvc.copies[leg].dest;
-        tid = tvc.copies[leg].rec;
-        net_dest = tvc.copies[leg].net_dest;
     }
 
-    // Every leg is sent as its own flit object (the output units hold raw
-    // pointers, so replicas cannot share one object, and each replica needs
-    // its own Message object for the per-message enqueue bookkeeping).  The
-    // flit at the VC head is popped only once *every* leg of it went out --
-    // that keeps the copies and the primary independent of the order in
-    // which the output ports arbitrate them (in "parallel" mode the primary
-    // may well be granted before a copy).
-    //
-    // A non-replicating stream keeps the pre-existing behaviour exactly: the
-    // head flit itself is moved out and the VC is released right away.
-    const bool replicating = tvc.replicating();
-    flit *t_flit;
-    if (!replicating) {
-        t_flit = input_unit->getTopFlit(invc);
-    } else {
-        flit *orig = input_unit->peekTopFlit(invc);
-        const MsgPtr &om = orig->get_msg_ptr();
-        t_flit = orig->clone(om ? om->clone() : MsgPtr());
-    }
+    flit *t_flit = input_unit->getTopFlit(invc);
 
-    // per-flit tap copy: strip the packet identity -- the copy of this one
-    // flit is delivered as a standalone HEAD_TAIL packet, so the NI acks it
-    // immediately and the Local out-VC (allocated fresh above) is released
-    // per flit instead of at the copy's TAIL.  A packet-length hold of the
-    // Local out-VC is what closes the deadlock loop at vcs_per_vnet=1 +
-    // serial + tap-real.
-    if (perflit_tap) {
-        t_flit->set_type(HEAD_TAIL_);
-        // mark it as a tap copy: only these flits may use the widened Local
-        // door (GarnetNetwork::trace_tap_bw) on the link / at the NI
-        t_flit->set_tap_copy(true);
-    }
-
-    // this leg's identity / destination travels with the flit (the primary
-    // route was already rewritten at head arrival, the copies carry their own)
+    // this stream's identity / destination travels with the flit
     RouteInfo route = t_flit->get_route();
-    route.trace_id = tid;
-    route.dest_router = dest;
-    if (!is_primary)
-        route.net_dest = net_dest;
+    route.trace_id = tvc.rec;
+    route.dest_router = tvc.dest;
     t_flit->set_route(route);
 
     DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
                          "granted outvc %d at outport %d "
-                         "to invc %d at inport %d (leg %d%s) to flit %s at "
+                         "to invc %d at inport %d to flit %s at "
                          "cycle: %lld\n",
             m_router->get_id(), outvc,
             m_router->getPortDirectionName(output_unit->get_direction()),
             invc,
             m_router->getPortDirectionName(input_unit->get_direction()),
-            leg, is_primary ? " primary" : " copy",
             *t_flit, m_router->curCycle());
 
     // Update outport field in the flit since this is
     // used by CrossbarSwitch code to send it out of
     // correct outport.
-    t_flit->set_outport(outport2);
+    t_flit->set_outport(outport);
 
     // set outvc (i.e., invc for next hop) in flit
     t_flit->set_vc(outvc);
-
 
     // decrement credit in outvc
     output_unit->decrement_credit(outvc);
@@ -451,36 +249,6 @@ SwitchAllocator::grantLeg(int inport, int outport, int invc, int leg)
     m_router->grant_switch(inport, t_flit);
     m_output_arbiter_activity++;
 
-    if (replicating) {
-        // account this leg
-        if (is_primary)
-            tvc.primary_sent = true;
-        else
-            tvc.copy_pos++;
-
-        if (!tvc.flitDone())
-            return true;   // more legs of this flit still owe a send
-
-        // every leg went out: release the input-VC slot of the head flit
-        flit *orig = input_unit->getTopFlit(invc);
-        const bool tail = (orig->get_type() == TAIL_) ||
-                          (orig->get_type() == HEAD_TAIL_);
-        if (tail) {
-            assert(!(input_unit->isReady(invc, curTick())));
-            input_unit->set_vc_idle(invc, curTick());
-            input_unit->increment_credit(invc, true, curTick());
-            tvc.copies.clear();
-        } else {
-            input_unit->increment_credit(invc, false, curTick());
-        }
-        tvc.copy_pos = 0;
-        tvc.primary_sent = false;
-        // the head flit was never sent itself: every leg went out as a clone
-        delete orig;
-        return true;
-    }
-
-    // ---- pre-existing path: the head flit itself left the input VC ----
     if ((t_flit->get_type() == TAIL_) ||
         (t_flit->get_type() == HEAD_TAIL_)) {
 
@@ -529,25 +297,11 @@ SwitchAllocator::arbitrate_outports()
                                grantInternal(outport, second);
         }
 
-        // Widened tap door (per-flit tap copies, GarnetNetwork trace_tap_bw):
-        // one output port hands out 1 + trace_tap_bw flits per cycle -- ONE
-        // ordinary flit (EJECT / DATA / in-network hop) plus up to
-        // trace_tap_bw TAP COPY flits.  The classes have separate slots, so
-        // a tap copy never takes the cycle an ordinary flit is waiting for,
-        // and ordinary traffic never gets more than 1 flit/cycle.
-        const int tap_bw =
-            m_router->get_net_ptr()->traceTapBw();
-        int other_slots = 0;  // ordinary grants attempted this cycle (one
-                              // flit per port per cycle, max)
-        int tap_slots = 0;    // tap-copy grants attempted (a per-flit copy
-                              // that finds no free Local out-VC still burns
-                              // its slot: it is retried next cycle)
+        int other_slots = 0;  // ordinary grants attempted this cycle
         int sent = 0;         // grants that actually put a flit on the port
-        int sent_taps = 0;
         int sent_other = 0;
 
-        while (!internal_granted &&
-               (other_slots < 1 || (tap_bw > 0 && tap_slots < tap_bw))) {
+        while (!internal_granted && other_slots < 1) {
             int start = m_round_robin_inport[outport];
 
             int winner = -1;
@@ -560,25 +314,10 @@ SwitchAllocator::arbitrate_outports()
                 if (inport >= m_num_inports)
                     inport -= m_num_inports;
 
-                // inport has a request this cycle for outport (one per leg in
-                // in-router replication mode, exactly one otherwise)
+                // inport has a request this cycle for outport
                 const auto &reqs = m_requests[inport];
                 for (int i = 0; i < (int)reqs.size(); i++) {
                     if (reqs[i].outport != outport)
-                        continue;
-
-                    // class of this pending request: only a LOCAL per-flit tap
-                    // copy may use the extra slots, everything else competes
-                    // for the single ordinary slot.  A request whose class is
-                    // already full for this cycle is skipped (the other class
-                    // may still have room).
-                    const auto &req_tvc =
-                        m_router->getInputUnit(inport)->traceVc(reqs[i].invc);
-                    const bool req_tap = tap_bw > 0 &&
-                        reqs[i].leg < (int)req_tvc.copies.size() &&
-                        req_tvc.copies[reqs[i].leg].local &&
-                        m_router->get_net_ptr()->traceTapPerflit();
-                    if (req_tap ? (tap_slots >= tap_bw) : (other_slots >= 1))
                         continue;
 
                     if (m_switch_arbiter != ROUND_ROBIN_) {
@@ -610,22 +349,10 @@ SwitchAllocator::arbitrate_outports()
 
             int inport = winner;
             int invc = m_requests[inport][winner_idx].invc;
-            int leg = m_requests[inport][winner_idx].leg;
 
-            // Is this request a LOCAL per-flit tap copy?  Only these use the
-            // extra slots (they are re-stamped as standalone HEAD_TAIL packets
-            // and take a fresh out-VC each, so several of them are independent).
-            const auto &tvc_req = m_router->getInputUnit(inport)->traceVc(invc);
-            const bool tap_req = tap_bw > 0 &&
-                leg < (int)tvc_req.copies.size() && tvc_req.copies[leg].local &&
-                m_router->get_net_ptr()->traceTapPerflit();
-
-            if (grantLeg(inport, outport, invc, leg)) {
+            if (grant(inport, outport, invc)) {
                 sent++;
-                if (tap_req)
-                    sent_taps++;
-                else
-                    sent_other++;
+                sent_other++;
             }
 
             // remove this request
@@ -644,15 +371,9 @@ SwitchAllocator::arbitrate_outports()
             if (m_round_robin_invc[inport] >= m_num_vcs)
                 m_round_robin_invc[inport] = 0;
 
-            if (tap_req)
-                tap_slots++;    // tap door: up to trace_tap_bw per cycle
-            else
-                other_slots++;  // ordinary slot: exactly one per cycle
+            other_slots++;  // ordinary slot: exactly one per cycle
         }
 
-        // Widened-door evidence (GarnetNetwork stats): count only the flits
-        // that really left this port this cycle.  The ordinary slot is single:
-        // 2+ ordinary flits in one cycle must never happen (invariant stat).
         if (!internal_granted && sent == 0) {
             internal_granted = grantInternal(outport, InNetKind::Multicast) ||
                                grantInternal(outport, InNetKind::Reduction);
@@ -664,37 +385,7 @@ SwitchAllocator::arbitrate_outports()
             sent_other++;
         }
 
-        m_router->get_net_ptr()->noteOutportGrants(sent, sent_taps);
-
-        // Starvation accounting: each class owns its own slot(s), so a flit
-        // still queued at this port after the arbitration was NOT pushed out
-        // by the other class -- it lost to a shared resource (out-VC / credit).
-        // Count, per port and cycle, the classes that kept their own slot idle
-        // while they still had a request queued (this is the diagnostic that
-        // tells "port too narrow" apart from "VC/credit starved").
-        if (m_router->get_net_ptr()->traceTapPerflit()) {
-            int pend_tap = 0;
-            int pend_other = 0;
-            for (int ip = 0; ip < m_num_inports; ip++) {
-                for (const auto &rq : m_requests[ip]) {
-                    if (rq.outport != outport)
-                        continue;
-                    const auto &v =
-                        m_router->getInputUnit(ip)->traceVc(rq.invc);
-                    const bool t = tap_bw > 0 &&
-                        rq.leg < (int)v.copies.size() &&
-                        v.copies[rq.leg].local &&
-                        m_router->get_net_ptr()->traceTapPerflit();
-                    if (t)
-                        pend_tap++;
-                    else
-                        pend_other++;
-                }
-            }
-            m_router->get_net_ptr()->notePortContention(
-                pend_other > 0 && sent_other == 0,
-                pend_tap > 0 && sent_taps == 0);
-        }
+        (void)sent;
     }
 }
 
@@ -713,8 +404,7 @@ SwitchAllocator::arbitrate_outports()
  */
 
 bool
-SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc,
-                              int req_cls)
+SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
 {
     // Check if outvc needed
     // Check if credit needed (for multi-flit packet)
@@ -730,7 +420,7 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc,
         // needs outvc
         // this is only true for HEAD and HEAD_TAIL flits.
 
-        if (output_unit->has_free_vc(vnet, req_cls)) {
+        if (output_unit->has_free_vc(vnet)) {
 
             has_outvc = true;
 
@@ -746,10 +436,10 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc,
             auto &tvc = in_unit->traceVc(invc);
             auto *f = in_unit->peekTopFlit(invc);
             panic("router %d: stale outvc %d (state %d credit %d) at "
-                  "inport %d invc %d (trace rec %d cls %d) "
+                  "inport %d invc %d (trace rec %d) "
                   "flit rec %d type %d pkt %d tick %llu",
                   m_router->get_id(), outvc, oc_state, oc_credit, inport,
-                  invc, tvc.rec, tvc.cls,
+                  invc, tvc.rec,
                   f->get_route().trace_id, (int)f->get_type(),
                   f->getPacketID(), curTick());
         }
@@ -788,17 +478,13 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc,
 int
 SwitchAllocator::vc_allocate(int outport, int inport, int invc)
 {
-    // Select a free VC from the output port. Trace-relay streams carry a
-    // required dateline class in their input-VC state (-1 = unconstrained).
-    int cls = m_router->getInputUnit(inport)->traceVc(invc).cls;
-    int outvc =
-        m_router->getOutputUnit(outport)->select_free_vc(get_vnet(invc), cls);
+    // Select a free VC from the output port (no VC classes: every stream of
+    // a vnet competes for the plain VC set of that vnet).
+    int outvc = m_router->getOutputUnit(outport)->select_free_vc(
+        get_vnet(invc));
 
-    // -1 = every VC of this (vnet, class) group is taken at this output port
-    // right now.  The caller retries next cycle: with trace_tap_bw (1 + N) an
-    // ordinary flit and a tap copy can be granted in the same cycle, so the
-    // pre-existing "checked by send_allowed, so it must succeed" assumption
-    // no longer holds.
+    // -1 = every VC of this vnet is taken at this output port right now; the
+    // caller retries next cycle.
     if (outvc == -1)
         return -1;
     m_router->getInputUnit(inport)->grant_outvc(invc, outvc);

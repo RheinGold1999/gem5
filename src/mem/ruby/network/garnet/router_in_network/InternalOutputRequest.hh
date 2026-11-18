@@ -35,7 +35,6 @@ struct InternalOutputRequest
     int output_port = -1;
     int output_vc = -1;   // -1: owner has not allocated one yet
     int vnet = 0;
-    int cls = -1;         // output-VC class (-1 = unconstrained)
     // unit-internal identity of the owner (branch handle / reduction context)
     uint64_t context_id = 0;
     // which flit of that owner would be sent

@@ -224,14 +224,6 @@ class Router : public BasicRouter, public Consumer
 
     statistics::Scalar m_sw_input_arbiter_activity;
     statistics::Scalar m_sw_output_arbiter_activity;
-    // trace_tap_perflit: copy legs that won SA but found no free Local out-VC
-    // and were retried (a real backpressure point of the per-flit release).
-    statistics::Scalar m_sw_perflit_tap_retries;
-
-    // trace_tap_bw (1 + N): ordinary flits that lost the out-VC race to a tap
-    // copy granted in the same cycle and were retried.
-    statistics::Scalar m_sw_primary_vc_retries;
-
     statistics::Scalar m_crossbar_activity;
 
     // router_in_network unified output arbitration: internal (multicast

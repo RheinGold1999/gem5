@@ -32,7 +32,6 @@ struct MulticastBranch
     int dest_router = -1;   // next (single-hop) router, or this router
     int dest_ni = -1;
     NetDest net_dest;
-    int cls = -1;           // output-VC class (-1 = unconstrained)
     int trace_id = -1;      // trace stream identity of this leg
     bool local = false;     // leg ejects at the fan-out router
 };
