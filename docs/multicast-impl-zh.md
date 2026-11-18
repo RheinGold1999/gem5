@@ -496,12 +496,16 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 组播引擎是本版本**唯一**的复制路径:带 fan-out 的 plan 在关闭
 `--enable-multicast` 时会 fatal,所以旧的"关闭态"参考列不再可跑。
 
-| 窗口 | 默认（copybuf） | branch tap | reconcile | 逐链路 flit |
+| 窗口 | 默认（branch） | copybuf | reconcile | 逐链路 flit |
 |---|---|---|---|---|
-| s1-layer-a | 2 156 000 | 2 131 000 | A–F PASS | EXACT（13633） |
-| s1-layer-b | 1 819 000 | 1 821 000 | A–F PASS | EXACT（11920） |
-| s4-layer-a | 6 439 000 | 6 502 000 | A–F PASS | EXACT（47636） |
-| s4-layer-b | 5 891 000 | 5 927 000 | A–F PASS | EXACT（42904） |
+| s1-layer-a | 2 131 000 | 2 156 000 | A–F PASS | EXACT（13633） |
+| s1-layer-b | 1 821 000 | 1 819 000 | A–F PASS | EXACT（11920） |
+| s4-layer-a | 6 502 000 | 6 439 000 | A–F PASS | EXACT（47636） |
+| s4-layer-b | 5 927 000 | 5 891 000 | A–F PASS | EXACT（42904） |
+
+默认 tap 形状为 **`branch`**:tap 拷贝是组播引擎的**一等包**(fork buffer →
+Local out-VC → Local 口 → NI),因此它出现在网络统计和 Local 链路计数里;
+`copybuf` 作为可选的“无因果开销”口径保留,用于复现无 tap 时序。
 
 **流水线对齐**:fork buffer 的读出尊重 router 流水线——存入的 flit 在
 `到达拍 + pipe_stages-1` 才对分支可读（`McPacketState::flit_ready_cycle`,
@@ -513,7 +517,7 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 
 * 打开态 per-link flit 与 `records.csv` 推导的静态计划完全一致:组播引擎只是改变了
   **复制发生在哪里**,没有增减网络上的 flit 总数;reconcile A–F 全 PASS。
-* s1-layer-a 的引擎计数(copybuf):56 包 received/admitted/completed、152 次
+* s1-layer-a 的引擎计数(branch):56 包 received/admitted/completed、152 次
   分支发送、152 次 refcount 更新、峰值 buffer 占用 4、出 VC 等待 13 拍、
   **admission 失败 0**;s4-layer-a:184 包、552 分支 flit、68 拍 credit 停顿。
 * 无引擎时(stock router)仍与改动前一致:合成流量两开关都关闭时注入 flit 数
@@ -531,12 +535,12 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 4. **fan-out 计划来自 trace hook**:没有 trace plan（纯合成流量）时不会有
    `HookResult.copies`,组播引擎即使打开也不会被触发。要让合成流量产生 fan-out,
    需要在网络层协议/Tester 里显式构造 `MulticastRoute`。
-5. **本地 tap 拷贝只有两种实现**:默认 `copybuf`(hook 时克隆进 input 端口
-   自己的 FIFO,不占 Local 口/out-VC/credit)与 `--trace-tap-copy-mode=branch`
-   (拷贝作为被 tap 包的**额外 LOCAL 分支**走组播引擎,共享 fork buffer,
-   真正以多 flit 包从 Local 口发出,占用自己的 out-VC/credit/统一仲裁)。
-   旧的 perflit/packet/`--trace-tap-bw` 已删除(见 §12)。本版本 branch 比
-   copybuf **快** 1.8%–4.4%(见 §11)。
+5. **本地 tap 拷贝只有两种实现**:默认 `branch`(拷贝作为被 tap 包的
+   **额外 LOCAL 分支**走组播引擎,共享 fork buffer,真正以多 flit 包从
+   Local 口发出,占用自己的 out-VC/credit/统一仲裁)与可选的 `copybuf`
+   (hook 时克隆进 input 端口自己的 FIFO,不占 Local 口/out-VC/credit)。
+   旧的 perflit/packet/`--trace-tap-bw` 已删除(见 §12)。流水线对齐后两者
+   相差在 ±1.2% 内(见 §9.2/§11),剩下的差异就是真实 tap 传输代价。
 6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 0
    = 永不放弃,即拷贝无损;N>0 才选择有损)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
    因此 trace 的 fan-out 永远完整。放弃是唯一的“有损”路径(有统计计数)。

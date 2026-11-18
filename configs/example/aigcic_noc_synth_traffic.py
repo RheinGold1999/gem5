@@ -123,19 +123,20 @@ parser.add_argument(
 parser.add_argument(
     "--trace-tap-copy-mode",
     choices=["copybuf", "branch"],
-    default="copybuf",
+    default="branch",
     help="Shape of a real tap copy at the router's Local output port.  "
-         "'copybuf' (default): the copy is cloned into a PER-INPUT-PORT "
-         "buffer at hook time and read by the local out NI at one flit per "
-         "buffer per cycle, IN PARALLEL with the ordinary 1 flit/cycle Local "
-         "port -- the copy takes no out-VC, SA grant or credit, so the "
-         "primary stream keeps exact no-tap timing (no-tap makespan is "
-         "reproduced bit for bit).  'branch': the copy rides the in-router "
-         "multicast engine as an extra LOCAL branch of the tapped packet "
-         "(requires --enable-multicast): it shares the fork buffer with the "
-         "other legs, then sends a real multi-flit packet through the Local "
-         "output port with its own out-VC / credit / unified-arbitration "
-         "turn.  Both shapes require --trace-tap-real.",
+         "'branch' (default): the copy rides the in-router multicast engine "
+         "as an extra LOCAL branch of the tapped packet (requires "
+         "--enable-multicast): it shares the fork buffer with the other "
+         "legs, then sends a real multi-flit packet through the Local output "
+         "port with its own out-VC / credit / unified-arbitration turn -- "
+         "the copy is a first-class packet, visible to the NI and to every "
+         "network stat.  'copybuf': the copy is cloned into a "
+         "PER-INPUT-PORT buffer at hook time and read by the local out NI at "
+         "one flit per buffer per cycle, IN PARALLEL with the ordinary "
+         "1 flit/cycle Local port -- the copy takes no out-VC, SA grant or "
+         "credit (no-tap makespan is reproduced bit for bit), but it is "
+         "causally free accounting.  Both shapes require --trace-tap-real.",
 )
 parser.add_argument(
     "--trace-tap-copybuf-depth",
@@ -432,7 +433,7 @@ if args.synthetic == "trace":
         fatal("--synthetic=trace does not model cross-die traffic.")
     if args.trace_tap_copy_mode == "copybuf":
         if not args.trace_tap_real:
-            fatal("--trace-tap-copy-mode=copybuf (the default) requires "
+            fatal("--trace-tap-copy-mode=copybuf requires "
                   "--trace-tap-real (a copy buffer holds real tap copies).")
         if args.trace_tap_copybuf_depth < 1:
             fatal("--trace-tap-copybuf-depth=%d must be >= 1 flit.",

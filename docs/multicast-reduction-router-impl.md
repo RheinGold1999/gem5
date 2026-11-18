@@ -455,12 +455,18 @@ The engine is the ONLY replication path: a plan with a fan-out and
 `--enable-multicast` off fatals at load, so the old "engine off" reference
 column is no longer runnable for these windows.
 
-| window | default (copybuf) | branch tap | reconcile | per-link flits |
+| window | default (branch) | copybuf | reconcile | per-link flits |
 |---|---|---|---|---|
-| s1-layer-a | 2 156 000 | 2 131 000 | A–F PASS | exact (13633) |
-| s1-layer-b | 1 819 000 | 1 821 000 | A–F PASS | exact (11920) |
-| s4-layer-a | 6 439 000 | 6 502 000 | A–F PASS | exact (47636) |
-| s4-layer-b | 5 891 000 | 5 927 000 | A–F PASS | exact (42904) |
+| s1-layer-a | 2 131 000 | 2 156 000 | A–F PASS | exact (13633) |
+| s1-layer-b | 1 821 000 | 1 819 000 | A–F PASS | exact (11920) |
+| s4-layer-a | 6 502 000 | 6 439 000 | A–F PASS | exact (47636) |
+| s4-layer-b | 5 927 000 | 5 891 000 | A–F PASS | exact (42904) |
+
+The default tap shape is **`branch`**: a tap copy is a first-class packet of
+the in-router engine (fork buffer → Local out-VC → Local port → NI), so it
+shows up in the network stats and in `int_links`/Local-link accounting. The
+`copybuf` shape stays available for causality-free tap accounting and for
+reproducing no-tap timing bit for bit.
 
 **Router-pipeline alignment (post 125678f75b):** a flit stored into the fork
 buffer becomes branch-readable only at `arrival + pipe_stages-1`
@@ -481,7 +487,7 @@ compares every active link (`int_links<NNN>.network_link.flits` mapped through
 the emulated mesh is 4×6: router ids are row-major over the **fabric**
 columns, and the 28 inactive-mesh links are ignored.
 
-Multicast stats on s1-layer-a (`--enable-multicast`, copybuf): 56 packets
+Multicast stats on s1-layer-a (`--enable-multicast`, branch): 56 packets
 received/admitted/completed, 152 branch flits sent, 152 refcount updates, peak
 buffer occupancy 4, 13 cycles of branch out-VC wait, 0 admission failures.
 s4-layer-a: 184 packets admitted, 552 branch flits, 68 credit-stall cycles,
@@ -613,8 +619,8 @@ fork mechanism. Removed:
   even VC offsets (there are no classes to keep apart), which is why the
   reference makespans improved by 2.4–6.5 % versus the copy-leg build.
 
-Tap delivery is now exactly two shapes (`copybuf`, `branch`); `branch`
-requires `--enable-multicast` and the copybuf FIFO stays the default. A plan
+Tap delivery is now exactly two shapes (`branch`, the default, and the
+opt-in `copybuf`); `branch` requires `--enable-multicast`. A plan
 containing a fan-out requires `--enable-multicast`, so a "both engines off"
 run must use a fan-out-free plan (synthetic traffic, or a plan without
 forks); the old multicast-off reference table is historical.

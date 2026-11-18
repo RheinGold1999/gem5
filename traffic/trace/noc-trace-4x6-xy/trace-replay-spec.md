@@ -605,7 +605,8 @@ tap 与依赖释放之间出现人为错拍。parallel 档无顺序问题(同拍
 ### 11.5 vcs=1 + tap-real 的死锁与本节的 per-flit 修复(`--trace-tap-copy-mode=perflit`)
 
 > **历史记录(已删除)**:`perflit`/`packet`/`--trace-tap-bw` 已随 copy-leg
-> 一起删除;当前 tap 形状只有 `copybuf`(默认)与 `branch`(见 §11.5.2)。
+> 一起删除;当前 tap 形状只有 `branch`(**默认**,见 §11.5.2)与
+> `copybuf`(可选,见 §11.5.1)。
 
 **现象(实测)**:`--vcs-per-vnet=1 --trace-mcast-replication=serial
 --trace-tap-real`(§11.4 的 packet 形态)在四个窗口里 **3 个死锁**:
@@ -681,9 +682,10 @@ credit,**Local 出 VC 逐 flit 释放**(E1 消失);输入 VC 的腿序不变
 **结论**:perflit 是 vcs=1 下 tap-real 的**正确性**修复(消除死锁),
 但**不是性能优化**。perflit 的定位:① 必须在 vcs=1 上跑 tap 时使用;
 ② 作为"副本不得独占 Local 出 VC"这一不变式的可验证实现。要真正拿回
-吞吐须走 §11.5.1 的 copybuf(已实现并已成为默认)。
+吞吐须走 §11.5.1 的 copybuf(已实现,现为可选项;默认已改为 §11.5.2 的
+branch)。
 
-### 11.5.1 M3(当前默认):`--trace-tap-copy-mode=copybuf` —— 每 input 一个副本 buffer
+### 11.5.1 M3(当时的默认,现为可选项):`--trace-tap-copy-mode=copybuf` —— 每 input 一个副本 buffer
 
 **动机**:perflit 只是把"副本独占 Local 出 VC"的时长压到 1 flit,
 副本仍与主流共享同一条 1 flit/cycle 的 Local 通路(以及 SA 授权、
@@ -728,7 +730,8 @@ Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
 - **逐位一致性证明**:copybuf 与 no-tap 的 `events.txt` 去掉 `TAP_LOCAL`
   /`TAP` 记账行后**逐字节相同**;`ext_in_link_utilization` /
   `ext_out_link_utilization` 逐值相同;makespan 四窗口逐值相同。即"副本
-  对主流时序影响严格为零",这是把 copybuf 设为默认的验收依据。
+  对主流时序影响严格为零",这是当时把 copybuf 设为默认的验收依据
+  (现在的默认是 branch,见 §11.5.2)。
 - 相对旧 perflit+tap 参照快 6.4% / 6.2% / 6.8% / 5.3%(副本不再挤占 Local 口
   与协议 buffer)。
 - 副本投递保真:每字节仍是一份真实副本,计数与 perflit 基线一致。
@@ -738,9 +741,10 @@ Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
 `--trace-tap-copybuf-depth >= 1`。`--trace-tap-copy-mode=perflit` /
 `packet` 仍可显式选用(§11.5 的历史对照与 vcs=1 分析)。
 
-### 11.5.2 可选:`--trace-tap-copy-mode=branch` —— 拷贝作为组播分支
+### 11.5.2 默认:`--trace-tap-copy-mode=branch` —— 拷贝作为组播分支
 
-`--enable-multicast` 打开时,tap 拷贝可以走 router 内组播引擎:不克隆进
+`--enable-multicast` 打开时,tap 拷贝走 router 内组播引擎(这是**默认**
+形状,`copybuf` 为可选):不克隆进
 input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork buffer,
 再以真正的多 flit 包从 **Local 输出端口**发出(自己的 out-VC / credit /
 统一仲裁)。数据通路不需新代码(`deliverLocalTap` 在 copybuf 关闭时本来
@@ -762,12 +766,12 @@ tap 形状只有 `copybuf|branch` 两种(perflit / packet / `--trace-tap-bw`
 
 **对照**(两列都开 `--enable-multicast`,其余参数相同):
 
-| window | copybuf | branch | 差 | reconcile | 每链路 flit |
+| window | branch(默认) | copybuf | 差 | reconcile | 每链路 flit |
 |---|---|---|---|---|---|
-| s1-layer-a | 2 156 000 | 2 131 000 | −1.2% | PASS | EXACT 13633 |
-| s1-layer-b | 1 819 000 | 1 821 000 | +0.1% | PASS | EXACT 11920 |
-| s4-layer-a | 6 439 000 | 6 502 000 | +1.0% | PASS | EXACT 47636 |
-| s4-layer-b | 5 891 000 | 5 927 000 | +0.6% | PASS | EXACT 42904 |
+| s1-layer-a | 2 131 000 | 2 156 000 | −1.2% | PASS | EXACT 13633 |
+| s1-layer-b | 1 821 000 | 1 819 000 | +0.1% | PASS | EXACT 11920 |
+| s4-layer-a | 6 502 000 | 6 439 000 | +1.0% | PASS | EXACT 47636 |
+| s4-layer-b | 5 927 000 | 5 891 000 | +0.6% | PASS | EXACT 42904 |
 
 **流水线对齐(重要)**:fork buffer 的读出遵守 router 流水线——存入的 flit
 在 `到达拍 + pipe_stages-1` 才对分支可读(`flit_ready_cycle` + 对应的
@@ -780,6 +784,7 @@ tap 拷贝走 Local **ext** link,不改变 `int_links`,每链路计数仍 EXACT�
 组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、
 每 router 峰值占用 2/2/5/5。
 
-**注**:旧 §11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同,2 313 000
-等)是"引擎关闭"时代的基线;当前带 fan-out 的 plan 关闭引擎会在加载期
-fatal,那组数字只作历史对照。
+**注**:默认形状改为 branch 后,§11.5.1 的 copybuf 表(copybuf 与 no-tap
+逐 tick 相同,2 313 000 等)只是**可选项参照**;"引擎关闭"时代的基线
+(copy-leg 复制、2 313 000 等)当前已不可复现——带 fan-out 的 plan 关闭引擎
+会在加载期 fatal,那组数字只作历史对照。

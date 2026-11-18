@@ -295,16 +295,16 @@ fork is the only multicast replication in this build"), so the old
 multicast-off reference numbers cannot be reproduced from this build.
 
 Current numbers (driver defaults `vcs_per_vnet=2`, `router_latency=2`,
-`--enable-multicast`, tap `copybuf`), all four windows: reconcile A–F PASS,
-per-link flits EXACT (13 633 / 11 920 / 47 636 / 42 904), 0 admission
-failures, 0 abandoned branches:
+`--enable-multicast`, tap shape **`branch`** — see below), all four windows:
+reconcile A–F PASS, per-link flits EXACT (13 633 / 11 920 / 47 636 / 42 904),
+0 admission failures, 0 abandoned branches:
 
-| window | copybuf (default) | branch (tap as a branch) |
+| window | branch (default) | copybuf |
 |---|---|---|
-| s1-layer-a | 2 156 000 | 2 131 000 |
-| s1-layer-b | 1 819 000 | 1 821 000 |
-| s4-layer-a | 6 439 000 | 6 502 000 |
-| s4-layer-b | 5 891 000 | 5 927 000 |
+| s1-layer-a | 2 131 000 | 2 156 000 |
+| s1-layer-b | 1 821 000 | 1 819 000 |
+| s4-layer-a | 6 502 000 | 6 439 000 |
+| s4-layer-b | 5 927 000 | 5 891 000 |
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
@@ -337,20 +337,31 @@ classes still existed and is kept in
 Tap delivery (`--trace-tap-real`, default true) — two shapes,
 `--trace-tap-copy-mode`:
 
-* `copybuf` (**default**, `--trace-tap-copybuf-depth=16`): the copy is
-  cloned at hook time into the FIFO of the input port the stream arrived
-  on, takes no out-VC / SA grant / credit, and is drained by the local out
-  NI at one flit per buffer per cycle in parallel with the ordinary Local
-  port. A full FIFO drops (counted), never back-pressures the primary.
-* `branch`: the copy rides the in-router multicast engine as an extra
-  LOCAL branch of the tapped packet; it shares the fork buffer (no
-  per-input-port FIFO), owns a real Local out-VC while sending, and is
-  admitted only when the packet is. `--multicast-tap-abandon-cycles=N`
-  (default 0 = never, lossless; N>0 is the only lossy path) drops a LOCAL
-  branch that has put no flit on the wire yet and waited N cycles for a
-  Local out-VC (`multicast_tap_branch_abandoned` /
-  `multicast_tap_flits_dropped`). A branch that owns an out-VC is never
-  abandoned (Garnet frees the VC only via the downstream TAIL free-signal).
+* `branch` (**default**): the copy rides the in-router multicast engine as
+  an extra LOCAL branch of the tapped packet. It shares the fork buffer (no
+  per-input-port FIFO), is admitted together with the packet, owns a real
+  Local out-VC while sending and takes a normal unified-arbitration turn, so
+  the copy is a first-class packet — visible to the NI and to every network
+  stat. `--multicast-tap-abandon-cycles=N` (default 0 = never, lossless;
+  N>0 is the only lossy path) drops a LOCAL branch that has put no flit on
+  the wire yet and waited N cycles for a Local out-VC
+  (`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`). A
+  branch that owns an out-VC is never abandoned (Garnet frees the VC only
+  via the downstream TAIL free-signal). Requires `--enable-multicast`.
+* `copybuf` (opt-in, `--trace-tap-copybuf-depth=16`): the copy is cloned at
+  hook time into the FIFO of the input port the stream arrived on, takes no
+  out-VC / SA grant / credit, and is drained by the local out NI at one flit
+  per buffer per cycle in parallel with the ordinary Local port. A full FIFO
+  drops (counted), never back-pressures the primary. It is causally free
+  accounting: with `--trace-tap-copybuf-depth=1` (34 copies dropped) the
+  event stream and makespan are identical to depth=16, i.e. this shape
+  reproduces no-tap timing bit for bit but does not model the copy as
+  network traffic.
+
+With the fork-buffer read pipeline aligned, the two shapes are within
+±1.2% of each other (see the table above): what remains is the real
+transport cost — a branch copy serialises on the Local port, a copybuf copy
+drains a parallel FIFO.
 
 `tap-shadow-fifo-design.md` holds the (unapproved) deeper fix that would
 remove the copy-vs-primary leg coupling itself (router-internal per-VC copy
