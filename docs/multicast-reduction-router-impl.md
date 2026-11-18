@@ -449,17 +449,27 @@ fork buffer forever.
   `perflit` shapes are rejected: a real Local tap leg must be an explicit
   branch.
 * **Abandonment** (`--multicast-tap-abandon-cycles`, default 4096, `0` = never):
-  only **LOCAL** branches are abandonable. After that many cycles blocked on an
-  out-VC or a downstream credit, the branch drops its reference on every flit
+  only **LOCAL** branches are abandonable, and only **before they put a single
+  flit on the wire** (`br.outvc < 0`, blocked waiting for a Local out-VC).
+  After that many blocked cycles the branch drops its reference on every flit
   it will never send (entries are freed when the last reference goes away, so
   the primary/in-network legs are unaffected), is marked `tail_sent`, and the
   packet is released once all branches are done. Counted in
-  `multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`. Flits that
+  `multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`; flits that
   had not arrived yet are stored with `ref_count` = live branches, i.e. the
-  abandoned branch is excluded at store time. Measured on s4-layer-a with a
-  threshold of 8: 12 branches abandoned, 81 flits dropped, all 793 packets
-  completed, reconcile A–F PASS, makespan 6 829 000 (vs 6 847 000 without
-  abandonment).
+  abandoned branch is excluded at store time.
+  * A branch that already owns an out-VC is **never** abandoned. Garnet's out-VC
+    is released only by the downstream free-signal of a **TAIL** flit; a
+    truncated packet would either leak the VC forever (our side stays
+    `ACTIVE_`) or — if forced `IDLE_` locally — hand the downstream input VC to
+    a new packet while its state is still taken. Such a branch just waits for
+    credit like an ordinary Garnet packet; the wait is bounded by downstream
+    liveness (the NI credits non-TAIL flits immediately, so only the TAIL can
+    wedge, and it wedges on both sides symmetrically).
+  * Measured on s4-layer-a with a threshold of 8: 12 branches abandoned (all
+    pre-head; the `assert(br.outvc < 0 && br.read_index == 0)` in
+    `abandonBranch()` proves it), 81 flits dropped, all 793 packets completed,
+    reconcile A–F PASS, makespan 6 829 000 (vs 6 847 000 without abandonment).
 * **Slot recycling.** Because a freed fork-buffer entry can be reused for a
   *later flit of the same packet* (reservation guarantees space, not residency),
   `dropRef()` clears the packet's `flit → slot` mapping together with the

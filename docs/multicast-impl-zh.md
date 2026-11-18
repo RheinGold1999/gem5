@@ -516,13 +516,23 @@ branch 模式 = 显式的门禁 + 放弃(abandon)策略。
 2086/1849 个拷贝,259 056/222 176/794 304/646 784 字节,与 copybuf 完全一致)。
 
 **放弃策略**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有
-**LOCAL** 分支可能被放弃。它在 out-VC 或下游 credit 上阻塞超过阈值后,把这个
-分支对“尚未发出的每个 flit”的引用统一 drop(引用归零即释放 entry,不影响
-其它分支),标记 `tail_sent`,全部分支结束时释放包;计数
-`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`。尚未到达的
-flit 在 store 时按“还活着的分支数”记 `ref_count`,自动排除已放弃分支。
-s4-layer-a 用阈值 8 实测:12 个分支被放弃、丢弃 81 个 flit,793 个包全部
-完成,reconcile A–F PASS,makespan 6 829 000(不放弃时 6 847 000)。
+**LOCAL** 分支、且**还没发出任何 flit**(`br.outvc < 0`,卡在申请 Local
+out-VC)时才可放弃。阻塞超过阈值后,把这个分支对“尚未发出的每个 flit”的
+引用统一 drop(引用归零即释放 entry,不影响其它分支),标记 `tail_sent`,
+全部分支结束时释放包;计数 `multicast_tap_branch_abandoned` /
+`multicast_tap_flits_dropped`。尚未到达的 flit 在 store 时按“还活着的分支数”
+记 `ref_count`,自动排除已放弃分支。
+
+**已经拿到 out-VC 的分支永不放弃**:Garnet 的 out-VC 只能由下游 TAIL 的
+free-signal 释放,截断的包要么让 out-VC 永久泄漏(本侧停在 `ACTIVE_`),
+要么(若本地强设 `IDLE_`)把下游 input VC 交给新包、而它其实还被占用。
+这种分支就像普通 Garnet 包一样等 credit——NI 对非 TAIL flit 立即回 credit,
+只有 TAIL 会卡,而两侧对称,不会比普通流量更糟。
+
+s4-layer-a 用阈值 8 实测:12 个分支被放弃(全部是“未发首 flit”,
+`abandonBranch()` 里的 `assert(br.outvc < 0 && br.read_index == 0)` 可证)、
+丢弃 81 个 flit,793 个包全部完成,reconcile A–F PASS,makespan 6 829 000
+(不放弃时 6 847 000)。
 
 **slot 复用**(实测踩到的坑):entry 一旦 refcount 归零就会被**同一包的后续
 flit**复用(全包预留只保证空间,不保证实体常驻),因此 `dropRef()` 必须同时

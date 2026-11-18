@@ -739,10 +739,12 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 互斥。开组播时 `packet` / `perflit` 被拒绝,只能 `copybuf|branch`。
 
 **放弃**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有 LOCAL
-分支可放弃;阻塞超过阈值即丢弃该分支尚未发出的引用(计数
-`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`),网络内
-分支永不丢弃。s4-layer-a 阈值 8 实测:12 分支放弃、81 flit 丢弃、793 包
-全部完成、reconcile PASS、makespan 6 829 000。
+分支、且**尚未发出任何 flit**(卡在申请 Local out-VC)时可放弃;阻塞超过阈值
+即丢弃该分支尚未发出的引用(计数 `multicast_tap_branch_abandoned` /
+`multicast_tap_flits_dropped`),网络内分支永不丢弃。已持有 out-VC 的分支
+永不放弃——out-VC 只能由下游 TAIL 的 free-signal 释放,截断会让 VC 泄漏
+或与下游 VC 状态失配。s4-layer-a 阈值 8 实测:12 分支放弃、81 flit 丢弃、
+793 包全部完成、reconcile PASS、makespan 6 829 000。
 
 **对照**(两列都开 `--enable-multicast`,其余参数相同):
 

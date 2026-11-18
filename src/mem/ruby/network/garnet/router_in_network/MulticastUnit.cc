@@ -212,11 +212,14 @@ MulticastUnit::collectRequests(int outport,
         } else if (!out_unit->has_credit(br.outvc)) {
             m_stats.branch_credit_stall_cycles++;
             m_stats.branch_stall_cycles++;
+            // A branch that already holds an out-VC is NEVER abandoned: the
+            // downstream input VC is only freed by the free-signal of a TAIL
+            // flit, so a truncated packet would either leak the out-VC (our
+            // side stays ACTIVE_) or -- if forced IDLE_ locally -- hand the
+            // downstream VC to a new packet while its state is still taken.
+            // The wait here is bounded by downstream liveness, exactly like
+            // an ordinary Garnet packet waiting for a TAIL credit.
             br.wait_cycles++;
-            if (br.local && m_params.tap_abandon_cycles > 0 &&
-                br.wait_cycles >= (uint64_t)m_params.tap_abandon_cycles) {
-                m_abandon_pending.push_back(std::make_pair(pkt_idx, br_idx));
-            }
             continue;
         }
 
@@ -362,6 +365,10 @@ MulticastUnit::abandonBranch(int pkt_idx, int br_idx)
     McBranchState& br = pkt.branches[br_idx];
     if (br.abandoned || br.tail_sent)
         return;
+    // Only a branch that has not put a single flit on the wire may be
+    // abandoned; once br.outvc is held the VC can only be released by the
+    // downstream free-signal of a TAIL flit.
+    assert(br.outvc < 0 && br.read_index == 0);
 
     // Drop this branch's reference on every flit it will never send.  Flits
     // that have not arrived yet are covered by liveBranches() at store time,
