@@ -218,15 +218,16 @@ def define_options(parser):
     parser.add_argument(
         "--multicast-tap-abandon-cycles",
         type=int,
-        default=4096,
+        default=0,
         metavar="CYCLES",
         help="router_in_network: with --trace-tap-copy-mode=branch, how many "
-             "cycles a LOCAL (tap) branch may stay blocked on an out-VC or a "
-             "downstream credit before it is abandoned (its remaining fork-"
-             "buffer references are dropped unsent, counted in "
-             "multicast_tap_branch_abandoned / multicast_tap_flits_dropped).  "
-             "0 = never abandon; a stuck tap branch then pins its packet's "
-             "buffer entries and can back-pressure admission.",
+             "cycles a LOCAL (tap) branch may stay blocked on an out-VC "
+             "before it is abandoned (its remaining fork-buffer references "
+             "are dropped unsent, counted in multicast_tap_branch_abandoned "
+             "/ multicast_tap_flits_dropped).  0 (default) = never abandon, "
+             "i.e. the tap copy is lossless; a stuck tap branch then pins its "
+             "packet's buffer entries and can back-pressure admission.  A "
+             "branch that already owns an out-VC is never abandoned.",
     )
     parser.add_argument(
         "--enable-reduction",
@@ -349,7 +350,7 @@ def init_network(options, network, InterfaceClass):
         network.multicast_admission_policy = getattr(
             options, "multicast_admission_policy", "full_packet")
         network.multicast_tap_abandon_cycles = getattr(
-            options, "multicast_tap_abandon_cycles", 4096)
+            options, "multicast_tap_abandon_cycles", 0)
         network.enable_reduction = getattr(options, "enable_reduction", False)
         network.reduction_max_contexts = getattr(
             options, "reduction_max_contexts", 8)

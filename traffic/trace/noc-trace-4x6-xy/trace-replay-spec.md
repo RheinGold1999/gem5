@@ -738,7 +738,8 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 与 `--trace-tap-copybuf*` / `--trace-tap-perflit` / `--trace-tap-bw > 0`
 互斥。开组播时 `packet` / `perflit` 被拒绝,只能 `copybuf|branch`。
 
-**放弃**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有 LOCAL
+**放弃**(`--multicast-tap-abandon-cycles`,**默认 0 = 永不放弃**;N>0 才
+有损):只有 LOCAL
 分支、且**尚未发出任何 flit**(卡在申请 Local out-VC)时可放弃;阻塞超过阈值
 即丢弃该分支尚未发出的引用(计数 `multicast_tap_branch_abandoned` /
 `multicast_tap_flits_dropped`),网络内分支永不丢弃。已持有 out-VC 的分支
@@ -758,7 +759,7 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 慢的原因是每个被 tap 的流都进入组播引擎(admitted 427/349/793/711)、每个
 拷贝变成多 flit 包在 Local 口串行;copybuf 则与普通端口并行。tap 拷贝走
 Local **ext** link,不改变 `int_links`,所以每链路计数仍 EXACT。
-组播引擎不是瓶颈:0 次 admission 失败、默认阈值下 0 放弃、每 router 峰值
+组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、每 router 峰值
 占用 2/2/5/5。
 
 **注**:§11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同)是**不开

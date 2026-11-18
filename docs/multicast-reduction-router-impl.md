@@ -448,9 +448,11 @@ fork buffer forever.
   even `vcs_per_vnet >= 2`. With `--enable-multicast` the legacy `packet` /
   `perflit` shapes are rejected: a real Local tap leg must be an explicit
   branch.
-* **Abandonment** (`--multicast-tap-abandon-cycles`, default 4096, `0` = never):
-  only **LOCAL** branches are abandonable, and only **before they put a single
-  flit on the wire** (`br.outvc < 0`, blocked waiting for a Local out-VC).
+* **Abandonment** (`--multicast-tap-abandon-cycles`, **default 0 = never
+  abandon**, i.e. the tap copy is lossless; `N>0` opts into the only lossy
+  path): only **LOCAL** branches are abandonable, and only **before they put a
+  single flit on the wire** (`br.outvc < 0`, blocked waiting for a Local
+  out-VC).
   After that many blocked cycles the branch drops its reference on every flit
   it will never send (entries are freed when the last reference goes away, so
   the primary/in-network legs are unaffected), is marked `tail_sent`, and the
@@ -494,8 +496,9 @@ admitted go from 23/22/73/73 to 427/349/793/711 per window and branch flits
 sent from 78/76/298/298 to 2331/1938/6378/5198 — each tap copy becomes a
 multi-flit packet serialised on the Local port against EJECTs and normal
 flits, whereas copybuf copies drain in parallel with the ordinary port. The
-engine is never the bottleneck: 0 admission failures, no abandonment at the
-4096 default, peak per-router buffer occupancy 2/2/5/5 (summed high watermark
+engine is never the bottleneck: 0 admission failures, 0 abandonments (default
+0 = never; with `=8` on s4-layer-a only 12 pre-head branches abandoned, see
+above), peak per-router buffer occupancy 2/2/5/5 (summed high watermark
 74/81/291/234). Branch out-VC / credit waits are 223/182/382/286 and
 323/351/2909/2162 cycles respectively.
 

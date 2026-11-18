@@ -354,8 +354,8 @@ output port into the dir NI. Three shapes exist, `--trace-tap-copy-mode`:
   6 627 000 / 6 050 000 with `--enable-multicast` in both columns): every
   tapped stream now enters the engine (packets admitted 427/349/793/711)
   and each copy serialises on the Local port instead of draining in
-  parallel. `--multicast-tap-abandon-cycles=N` (default 4096, 0 = never)
-  is the only lossy path: a LOCAL branch that has not sent a flit yet and
+  parallel. `--multicast-tap-abandon-cycles=N` (default 0 = never, i.e.
+  lossless; N>0 opts into the only lossy path): a LOCAL branch that has not sent a flit yet and
   is blocked N cycles waiting for a Local out-VC drops its remaining
   fork-buffer references (`multicast_tap_branch_abandoned` /
   `multicast_tap_flits_dropped`; in-network branches are never dropped,

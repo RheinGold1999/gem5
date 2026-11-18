@@ -493,8 +493,8 @@ makespan 略快/略慢几拍,来源是分支独立推进改变了 flit 的发送
    走组播引擎(共享 fork buffer,真正以多 flit 包从 Local 口发出,占用自己的
    out-VC/credit/统一仲裁)。组播打开时 perflit/packet 被 driver 拒绝。
    branch 比 copybuf 慢 2.4%–4.0%(见 §11)。
-6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 4096,
-   0=永不放弃)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
+6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 0
+   = 永不放弃,即拷贝无损;N>0 才选择有损)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
    因此 trace 的 fan-out 永远完整。放弃是唯一的“有损”路径(有统计计数)。
 7. 长时间高压压测不构成形式化死锁证明(见第 8 节)。
 
@@ -515,7 +515,8 @@ branch 模式 = 显式的门禁 + 放弃(abandon)策略。
 下为 nan/缺失,投递计数仍是 `trace_tap_local_delivered`(四窗口 1067/830/
 2086/1849 个拷贝,259 056/222 176/794 304/646 784 字节,与 copybuf 完全一致)。
 
-**放弃策略**(`--multicast-tap-abandon-cycles`,默认 4096,0=永不):只有
+**放弃策略**(`--multicast-tap-abandon-cycles`,**默认 0 = 永不放弃**(拷贝
+无损);N>0 才是有损选项):只有
 **LOCAL** 分支、且**还没发出任何 flit**(`br.outvc < 0`,卡在申请 Local
 out-VC)时才可放弃。阻塞超过阈值后,把这个分支对“尚未发出的每个 flit”的
 引用统一 drop(引用归零即释放 entry,不影响其它分支),标记 `tail_sent`,
@@ -555,7 +556,7 @@ flit**复用(全包预留只保证空间,不保证实体常驻),因此 `dropRef(
 23/22/73/73 涨到 427/349/793/711,branch flits 从 78/76/298/298 涨到
 2331/1938/6378/5198),每个 tap 拷贝变成多 flit 包在 Local 口上与 EJECT /
 普通 flit 串行;copybuf 则是与普通端口**并行**排空。组播引擎本身不是瓶颈:
-0 次 admission 失败、默认 4096 下无放弃、每 router 峰值占用 2/2/5/5
+0 次 admission 失败、默认 0(永不放弃)下无放弃、每 router 峰值占用 2/2/5/5
 (求和后的 high watermark 74/81/291/234);分支 out-VC / credit 等待分别是
 223/182/382/286 与 323/351/2909/2162 拍。tap 拷贝走 Local **ext** link,
 不改变 `int_links` 计数,所以 per-link flits 仍 EXACT。
