@@ -498,10 +498,18 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 
 | 窗口 | 默认（copybuf） | branch tap | reconcile | 逐链路 flit |
 |---|---|---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 | A–F PASS | EXACT（13633） |
-| s1-layer-b | 1 822 000 | 1 779 000 | A–F PASS | EXACT（11920） |
-| s4-layer-a | 6 431 000 | 6 318 000 | A–F PASS | EXACT（47636） |
-| s4-layer-b | 5 888 000 | 5 780 000 | A–F PASS | EXACT（42904） |
+| s1-layer-a | 2 156 000 | 2 131 000 | A–F PASS | EXACT（13633） |
+| s1-layer-b | 1 819 000 | 1 821 000 | A–F PASS | EXACT（11920） |
+| s4-layer-a | 6 439 000 | 6 502 000 | A–F PASS | EXACT（47636） |
+| s4-layer-b | 5 891 000 | 5 927 000 | A–F PASS | EXACT（42904） |
+
+**流水线对齐**:fork buffer 的读出尊重 router 流水线——存入的 flit 在
+`到达拍 + pipe_stages-1` 才对分支可读（`McPacketState::flit_ready_cycle`,
+`branchReady()` 检查,InputUnit 在存入时预约 wakeup）,与 stock 输入 VC 的
+`advance_stage(SA_, clockEdge(pipe_stages-1))` 完全一致,引擎不再每跳省 1 拍
+（`router_latency=1` 时退化为无操作）。对齐前的旧表
+（2 167k/1 822k/6 431k/5 888k 对 2 072k/1 779k/6 318k/5 780k、"branch 快
+3.8–4.4%"）反映的正是那个每跳 −1 拍的调度相位效应,不是 tap 传输差异。
 
 * 打开态 per-link flit 与 `records.csv` 推导的静态计划完全一致:组播引擎只是改变了
   **复制发生在哪里**,没有增减网络上的 flit 总数;reconcile A–F 全 PASS。
@@ -583,20 +591,17 @@ flit**复用(全包预留只保证空间,不保证实体常驻),因此 `dropRef(
 
 | window | copybuf | branch | branch 相对 copybuf |
 |---|---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% |
-| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% |
-| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% |
-| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% |
+| s1-layer-a | 2 156 000 | 2 131 000 | −1.2% |
+| s1-layer-b | 1 819 000 | 1 821 000 | +0.1% |
+| s4-layer-a | 6 439 000 | 6 502 000 | +1.0% |
+| s4-layer-b | 5 891 000 | 5 927 000 | +0.6% |
 
-两种形状都过四窗口 reconcile A–F 与 per-link flits EXACT,tap 拷贝数完全一致
-(1067/830/2086/1849,259 056/222 176/794 304/646 784 字节)。
-
-本版本 branch 比 copybuf **略快**(与 copy-leg 时代 branch 慢 2.4%–4.0% 相反):
-走 fork buffer 的 tap 拷贝与包一起被准入一次,不需要额外排空的 input-port
-FIFO,其 flit 与主流一起排序;而 Local 口串行化本来就要与 EJECT 共享。
-组播引擎本身不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下无放弃、
-每 router 峰值占用 2/2/5/5。tap 拷贝走 Local **ext** link,不改变 `int_links`
-计数,所以 per-link flits 仍 EXACT。
+流水线对齐后两种形状相差 ±1.2% 以内:剩下的只是 tap 传输本身——branch 的
+拷贝持有 Local out-VC、在 Local 口串行;copybuf 的拷贝走并行 FIFO、不碰
+Local 口。`branch` 是保真形状(拷贝是真实网络流量,NI 与全部统计可见),
+`copybuf` 是更省的形状。组播引擎本身不是瓶颈:0 次 admission 失败、
+默认 0(永不放弃)下无放弃、每 router 峰值占用 2/2/5/5。tap 拷贝在 branch
+形状走 Local **ext** link,不改变 `int_links` 计数,per-link flits 仍 EXACT。
 
 ---
 

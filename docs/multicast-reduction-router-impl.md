@@ -457,10 +457,21 @@ column is no longer runnable for these windows.
 
 | window | default (copybuf) | branch tap | reconcile | per-link flits |
 |---|---|---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 | A–F PASS | exact (13633) |
-| s1-layer-b | 1 822 000 | 1 779 000 | A–F PASS | exact (11920) |
-| s4-layer-a | 6 431 000 | 6 318 000 | A–F PASS | exact (47636) |
-| s4-layer-b | 5 888 000 | 5 780 000 | A–F PASS | exact (42904) |
+| s1-layer-a | 2 156 000 | 2 131 000 | A–F PASS | exact (13633) |
+| s1-layer-b | 1 819 000 | 1 821 000 | A–F PASS | exact (11920) |
+| s4-layer-a | 6 439 000 | 6 502 000 | A–F PASS | exact (47636) |
+| s4-layer-b | 5 891 000 | 5 927 000 | A–F PASS | exact (42904) |
+
+**Router-pipeline alignment (post 125678f75b):** a flit stored into the fork
+buffer becomes branch-readable only at `arrival + pipe_stages-1`
+(`McPacketState::flit_ready_cycle`, checked in `branchReady()`), and
+`InputUnit::inNetPreConsume` schedules the matching router wakeup. This mirrors
+exactly the stock input-VC staging (`advance_stage(SA_, clockEdge(
+pipe_stages-1))`), so the engine no longer saves 1 cycle per hop; with
+`router_latency=1` the check is a no-op. Without it the engine path was a
+shortcut around the router pipeline (makespans 2 167k/1 822k/6 431k/5 888k
+copybuf vs 2 072k/1 779k/6 318k/5 780k branch — the branch advantage was a
+scheduling phase effect, not tap transport).
 
 `check_link_flits.py` rebuilds the static per-link flit count from
 `records.csv` as `sum(ceil(bytes / ni_flit_size))` per `(router, next)`,
@@ -535,24 +546,18 @@ EXACT — tap copies travel the Local **ext** link, so `int_links` are unaffecte
 
 | window | copybuf | branch | branch vs copybuf |
 |---|---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% |
-| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% |
-| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% |
-| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% |
+| s1-layer-a | 2 156 000 | 2 131 000 | −1.2% |
+| s1-layer-b | 1 819 000 | 1 821 000 | +0.1% |
+| s4-layer-a | 6 439 000 | 6 502 000 | +1.0% |
+| s4-layer-b | 5 891 000 | 5 927 000 | +0.6% |
 
-Both shapes were validated on all four windows (reconcile A–F PASS, per-link
-flits EXACT — tap copies travel the Local **ext** link, so `int_links` are
-unaffected) and the tap count is identical (1067/830/2086/1849 copies,
-259 056/222 176/794 304/646 784 bytes).
-
-`branch` is now slightly **faster** than `copybuf` (the reverse of the
-copy-leg build, where branch cost 2.4–4.0 %): a tap copy that rides the fork
-buffer is admitted once with the packet (no separately drained per-input-port
-FIFO, and its flits are ordered with the primary stream), while the Local
-port serialisation is shared with legs that would otherwise have needed a
-separate copy leg. The engine is never the bottleneck: 0 admission failures,
-0 abandonments at the default 0 (never), peak per-router buffer occupancy
-2/2/5/5.
+With the pipeline aligned the two shapes are within ±1.2% of each other: what
+remains is the actual tap transport — a branch copy holds a Local out-VC and
+serialises on the Local port, while a copybuf copy drains a parallel FIFO
+without touching the port. `branch` is the faithful shape (the copy is real
+network traffic, visible to the NI and to every stat), `copybuf` the cheaper
+one. The engine is never the bottleneck: 0 admission failures, 0 abandonments
+at the default 0 (never), peak per-router buffer occupancy 2/2/5/5.
 
 The old both-off reference is gone from this build: with a fan-out plan and
 the engine off, TraceReplay fatals at load. The disabled path is still the

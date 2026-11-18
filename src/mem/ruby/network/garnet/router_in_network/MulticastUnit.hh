@@ -104,6 +104,11 @@ struct McPacketState
     int vc = -1;
     std::vector<McBranchState> branches;
     std::vector<int> slot_of_flit;  // flit index -> fork buffer slot
+    // flit index -> earliest cycle the fork-buffer read may serve it.  The
+    // stock path parks a flit in its input VC for pipe_stages-1 cycles before
+    // it may enter SA; the fork-buffer read honours the same latency so the
+    // engine does not become a shortcut around the router pipeline.
+    std::vector<uint64_t> flit_ready_cycle;
 };
 
 class MulticastUnit : public InternalTrafficSource

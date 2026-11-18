@@ -301,17 +301,21 @@ failures, 0 abandoned branches:
 
 | window | copybuf (default) | branch (tap as a branch) |
 |---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 |
-| s1-layer-b | 1 822 000 | 1 779 000 |
-| s4-layer-a | 6 431 000 | 6 318 000 |
-| s4-layer-b | 5 888 000 | 5 780 000 |
+| s1-layer-a | 2 156 000 | 2 131 000 |
+| s1-layer-b | 1 819 000 | 1 821 000 |
+| s4-layer-a | 6 439 000 | 6 502 000 |
+| s4-layer-b | 5 891 000 | 5 927 000 |
 
-`branch` is now 3.8–4.4 % FASTER than copybuf (the reverse of the old
-copy-leg build): both shapes tap the same streams, but a tap copy that rides
-the fork buffer is admitted once with the packet and needs no separate
-per-input-port FIFO drain, while the primary stream is unaffected in both
-shapes. Tap copies are identical (1067 / 830 / 2086 / 1849, 259 056 /
-222 176 / 794 304 / 646 784 bytes).
+The fork-buffer read honours the router pipeline: a stored flit becomes
+branch-readable only at `arrival + pipe_stages-1`
+(`McPacketState::flit_ready_cycle`), so the engine does not bypass
+`router_latency`. With that alignment the two shapes sit within ±1.2% — what
+remains is the real tap transport (branch holds a Local out-VC and serialises
+on the Local port; copybuf drains a parallel FIFO and never touches the
+port). An earlier table (2 167k/1 822k/6 431k/5 888k vs 2 072k/1 779k/
+6 318k/5 780k, branch "3.8–4.4% faster") was taken BEFORE the alignment and
+reflected a 1-cycle-per-hop engine shortcut, not tap transport. Tap copies
+are identical in both shapes (1067 / 830 / 2086 / 1849).
 
 Historical (pre-removal, copy legs still present — NOT reproducible):
 multicast off 2 313 000 / 1 971 000 / 6 621 000 / 6 069 000; engine+copybuf

@@ -64,6 +64,7 @@ MulticastUnit::admit(uint32_t flow, uint32_t packet_flits, int branches,
     p.inport = inport;
     p.vc = vc;
     p.slot_of_flit.assign(packet_flits, -1);
+    p.flit_ready_cycle.assign(packet_flits, 0);
     m_stats.packets_admitted++;
     return McAdmitResult::Admitted;
 }
@@ -113,6 +114,12 @@ MulticastUnit::storeFlit(int pkt, flit* f)
     assert(slot >= 0 && m_slot_data[slot] == nullptr);
     m_slot_data[slot] = f;
     p.slot_of_flit[idx] = slot;
+    // Mirror the stock input-VC staging: a flit stored at cycle T becomes
+    // readable at T + pipe_stages-1, exactly when the ordinary path would
+    // first offer the flit to SA (InputUnit advances SA_ to clockEdge(
+    // pipe_stages-1)).  With router_latency==1 this is a no-op.
+    p.flit_ready_cycle[idx] = (uint64_t)m_router->curCycle() +
+                              (uint64_t)m_router->get_pipe_stages() - 1;
     p.arrived++;
     return true;
 }
@@ -150,6 +157,8 @@ MulticastUnit::branchReady(const McBranchState& br, const McPacketState& pkt,
         return false;   // flit has not arrived yet
     if (pkt.slot_of_flit[br.read_index] < 0)
         return false;
+    if (m_router->curCycle() < pkt.flit_ready_cycle[br.read_index])
+        return false;   // still inside the pipe_stages-1 staging window
     if (flit_index)
         *flit_index = br.read_index;
     return true;
@@ -327,6 +336,7 @@ MulticastUnit::commit(const InternalOutputRequest& req)
         pkt.valid = false;
         pkt.branches.clear();
         pkt.slot_of_flit.clear();
+        pkt.flit_ready_cycle.clear();
         m_stats.packets_completed++;
         compactBranches();
         // Branch list indices may have moved; the per-port RR pointers are
@@ -408,6 +418,7 @@ MulticastUnit::abandonBranch(int pkt_idx, int br_idx)
         pkt.valid = false;
         pkt.branches.clear();
         pkt.slot_of_flit.clear();
+        pkt.flit_ready_cycle.clear();
         m_stats.packets_completed++;
         compactBranches();
     }

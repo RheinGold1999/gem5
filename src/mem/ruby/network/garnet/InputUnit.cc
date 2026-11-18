@@ -145,6 +145,12 @@ InputUnit::inNetPreConsume()
         const bool stored = mu->storeFlit(pkt, peek);
         assert(stored);
         m_mc_flits[vc]++;
+        // The stored flit becomes fork-buffer-readable at arrival +
+        // pipe_stages-1 (the same staging the stock input-VC path applies);
+        // guarantee the router wakes up then even if the in link goes quiet.
+        const Cycles rd = m_router->get_pipe_stages() - Cycles(1);
+        if (rd > Cycles(0))
+            m_router->schedule_wakeup(rd);
         if (last) {
             mu->noteTailStored(pkt);
             const int tid = m_mc_tid[vc];
@@ -266,6 +272,13 @@ InputUnit::inNetPreConsume()
     m_mc_tid[vc] = tid;
     plan.valid = false;
     plan.route = nullptr;
+    // Mirror the stock input-VC staging wakeup: the head is readable at
+    // arrival + pipe_stages-1 and the branch SA needs a router wakeup then.
+    {
+        const Cycles rd = m_router->get_pipe_stages() - Cycles(1);
+        if (rd > Cycles(0))
+            m_router->schedule_wakeup(rd);
+    }
 
     if (last) {
         mu->noteTailStored(pkt);

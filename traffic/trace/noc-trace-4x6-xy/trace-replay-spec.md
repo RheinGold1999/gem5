@@ -385,7 +385,8 @@ python3 tools/trace_plan/reconcile_event_log.py \
 > 现行语义:带 fan-out 的 plan 必须开 `--enable-multicast`(否则加载期 fatal),
 > 分支按该 vnet 的空闲 out-VC 发送,不再有 VC class;tap 只有 `copybuf`/`branch`
 > 两种形状(§11.5.2)。现行参考 makespan(copybuf):2 167 000 / 1 822 000 /
-> 6 431 000 / 5 888 000,branch:2 072 000 / 1 779 000 / 6 318 000 / 5 780 000。
+> 6 439 000 / 5 891 000,branch:2 131 000 / 1 821 000 / 6 502 000 / 5 927 000
+> （fork buffer 读出与 router 流水线对齐后的数字,见 §11.5.2）。
 
 ### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
 
@@ -763,17 +764,21 @@ tap 形状只有 `copybuf|branch` 两种(perflit / packet / `--trace-tap-bw`
 
 | window | copybuf | branch | 差 | reconcile | 每链路 flit |
 |---|---|---|---|---|---|
-| s1-layer-a | 2 167 000 | 2 072 000 | −4.4% | PASS | EXACT 13633 |
-| s1-layer-b | 1 822 000 | 1 779 000 | −2.4% | PASS | EXACT 11920 |
-| s4-layer-a | 6 431 000 | 6 318 000 | −1.8% | PASS | EXACT 47636 |
-| s4-layer-b | 5 888 000 | 5 780 000 | −1.8% | PASS | EXACT 42904 |
+| s1-layer-a | 2 156 000 | 2 131 000 | −1.2% | PASS | EXACT 13633 |
+| s1-layer-b | 1 819 000 | 1 821 000 | +0.1% | PASS | EXACT 11920 |
+| s4-layer-a | 6 439 000 | 6 502 000 | +1.0% | PASS | EXACT 47636 |
+| s4-layer-b | 5 891 000 | 5 927 000 | +0.6% | PASS | EXACT 42904 |
 
-当前版本 branch 比 copybuf **略快**(旧 copy-leg 版是 branch 慢 2.4%–4.0%):
-走 fork buffer 的 tap 拷贝随包一起准入、不需要额外排空的 input-port FIFO,
-flit 与主流一起排序;Local 口串行化本来就要与 EJECT 共享。tap 拷贝走
-Local **ext** link,不改变 `int_links`,所以每链路计数仍 EXACT。
-组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、每 router 峰值
-占用 2/2/5/5。
+**流水线对齐(重要)**:fork buffer 的读出遵守 router 流水线——存入的 flit
+在 `到达拍 + pipe_stages-1` 才对分支可读(`flit_ready_cycle` + 对应的
+router wakeup),与 stock 输入 VC 的 SA 驻留一致,引擎不再每跳省 1 拍。
+对齐前 branch 曾"快 3.8–4.4%"(2 167k/1 822k/6 431k/5 888k 对
+2 072k/1 779k/6 318k/5 780k),那是每跳 −1 拍的调度相位效应,不是 tap 传输
+差异。对齐后两形状差 ±1.2% 以内,剩下的只是传输本身:branch 拷贝持有
+Local out-VC、在 Local 口串行;copybuf 拷贝走并行 FIFO、不碰 Local 口。
+tap 拷贝走 Local **ext** link,不改变 `int_links`,每链路计数仍 EXACT。
+组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、
+每 router 峰值占用 2/2/5/5。
 
 **注**:旧 §11.5.1 的 copybuf 表(copybuf 与 no-tap 逐 tick 相同,2 313 000
 等)是"引擎关闭"时代的基线;当前带 fan-out 的 plan 关闭引擎会在加载期
