@@ -443,6 +443,43 @@ schedule_wakeup(Cycles(1));
   四个窗口 + 合成压测无死锁,这只是证据,不是证明（完整证明需要规范里列出的
   escape-VC / dedicated-VNet 构造）。
 
+### 8.1 `vcs_per_vnet=1` 且不使用 VC class —— 实测结论（仍然被门禁拦住）
+
+分支的出 VC 用 `select_free_vc(vnet, cls)` 分配:行的腿是 class 0、列的腿是
+class 1,分别落在同一个 vnet 的 VC 区间的偶数/奇数偏移上 —— 这正是
+`enable_multicast` 在奇数 `vcs_per_vnet` 或 1 时直接 fatal 的原因。当
+`vcs_per_vnet=1` 时偏移算术退化: `cls=1` 会映射到**下一个 vnet** 的唯一 VC,
+于是两个 vnet 会共用同一个出 VC 和同一个 credit 计数。默认的
+`--trace-mcast-replication=serial` 给每条腿打 `cls=-1`,走
+`select_free_vc(vnet)`,不会发生这种串号;剩下的只是一个纯粹的
+"持有并等待"结构: LOCAL tap 分支可能把它所在 vnet 唯一的 Local 出 VC
+一直持有到 TAIL,而同一个 vnet 的普通 EJECT 正好需要这个 VC。
+
+用新加的 `--allow-unsafe-vcs1`(只绕开 Router 构造函数的门禁,每个 run 打一条
+警告)在 serial 复制、`router_latency=2`、其余默认配置下实测:
+
+| window | 引擎关闭 | copybuf + multicast | branch + multicast |
+|---|---|---|---|
+| s1-layer-a | 2 757 000 | 2 720 000 | 2 870 000 |
+| s1-layer-b | 2 349 000 | 2 318 000 | 2 421 000 |
+| s4-layer-a | 8 098 000 | 8 202 000 | 8 516 000 |
+| s4-layer-b | 7 553 000 | 7 503 000 | 7 838 000 |
+
+8 个 multicast run 全部"trace replay complete"跑完窗口,没有触发
+`Possible network deadlock in vnet ...`(阈值 50 000 拍);
+`reconcile_event_log.py` A–F 全 PASS、逐链路 flit 数 EXACT
+(13 633 / 11 920 / 47 636 / 42 904)。竞争确实存在但从未闭合成环:所有 run 的
+admission 失败数、被放弃的 tap 分支数都是 0;分支出 VC/credit 等待在 branch 模式下
+是 1472 / 420(s1-layer-a)与 3057 / 3365(s4-layer-a),copybuf 模式下 s4-layer-a
+只有 89 / 15。
+
+结论:**没有观察到 `vcs_per_vnet=1`(无 class)下的死锁**;此时 branch 相对
+copybuf 的代价(+3.6 %…+4.0 % makespan)与 `vcs_per_vnet=2` 时(+2.4 %…+4.0 %)
+同量级。门禁保留的理由:(a) 只要有一条腿带 `cls >= 0`
+(即 `--trace-mcast-replication=parallel`),class 偏移串号立刻是错的;
+(b) LOCAL 分支与同 vnet EJECT 的持有等待环是真实存在的,这组窗口只是证据、
+不是证明。`--allow-unsafe-vcs1` 只用于死锁分析与实验,不要用来出参考数据。
+
 ---
 
 ## 9. 验证结果

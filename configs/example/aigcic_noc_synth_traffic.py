@@ -892,6 +892,7 @@ system.ruby.network.data_msg_size = args.data_msg_size
 if args.synthetic == "trace":
     system.ruby.network.trace_plan_file = args.trace_plan
     system.ruby.network.trace_mcast_replication = args.trace_mcast_replication
+    system.ruby.network.allow_unsafe_vcs1 = args.allow_unsafe_vcs1
     system.ruby.network.trace_tap_real = args.trace_tap_real
     system.ruby.network.trace_tap_perflit = (
         args.trace_tap_copy_mode == "perflit")

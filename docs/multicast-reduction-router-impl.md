@@ -292,7 +292,10 @@ out-VC state directly.
 
 Additional fatal checks: `--enable-multicast` requires an **even**
 `--vcs-per-vnet >= 2` (branch legs are class-separated: row legs use the even
-VC offsets of a vnet, column legs the odd ones).
+VC offsets of a vnet, column legs the odd ones). `--allow-unsafe-vcs1` (a
+driver flag, hidden from `--help`; sets the `allow_unsafe_vcs1` Garnet param)
+bypasses that gate for deadlock analysis at `vcs_per_vnet=1` — see §6.1 for
+the measured result; never use it for reference numbers.
 
 ## 6. Deadlock analysis
 
@@ -327,6 +330,48 @@ System-level hazards and how they are handled:
   whole-NoC proof. The four trace windows and the synthetic smoke runs show
   no deadlock; that is evidence, not proof. A general proof would need the
   escape-VC / dedicated-VNet construction listed in the spec.
+
+### 6.1 `vcs_per_vnet=1` without VC classes — measured, still gated
+
+A branch leg allocates its out-VC with `select_free_vc(vnet, cls)`: the trace
+classes (row legs 0, column legs 1) live at the even/odd offsets of one
+vnet's VC range, which is why the router fatals for `enable_multicast` at an
+odd `vcs_per_vnet` or at 1. At `vcs_per_vnet=1` the offset arithmetic
+degenerates — `cls=1` maps onto the *next* vnet's single VC, so two vnets
+would share one out-VC and one credit counter. `--trace-mcast-replication=serial`
+(the default) stamps every leg with `cls=-1`, so `select_free_vc(vnet)` is
+used and that aliasing cannot happen; what remains is a pure hold-and-wait
+shape: a LOCAL tap branch may hold its vnet's only Local out-VC until its
+TAIL while the ordinary EJECT of the same vnet needs that very VC.
+
+Measured with the `--allow-unsafe-vcs1` escape hatch (new; it bypasses only
+the Router constructor gate and prints one warning per run), serial
+replication, `router_latency=2`, everything else default:
+
+| window | engine off | copybuf + multicast | branch + multicast |
+|---|---|---|---|
+| s1-layer-a | 2 757 000 | 2 720 000 | 2 870 000 |
+| s1-layer-b | 2 349 000 | 2 318 000 | 2 421 000 |
+| s4-layer-a | 8 098 000 | 8 202 000 | 8 516 000 |
+| s4-layer-b | 7 553 000 | 7 503 000 | 7 838 000 |
+
+All eight multicast runs finished their window ("trace replay complete", no
+`Possible network deadlock in vnet ...` panic at the 50 000-cycle threshold),
+`reconcile_event_log.py` A–F PASS and per-link flits EXACT (13 633 / 11 920 /
+47 636 / 42 904). Contention was measurable but never closed a cycle: 0
+admission failures and 0 abandoned branches on every run; branch out-VC waits
+/ credit stalls were 1472 / 420 (s1-layer-a) and 3057 / 3365 (s4-layer-a) in
+branch mode, 89 / 15 (s4-layer-a) in copybuf mode.
+
+So **no deadlock was observed at `vcs_per_vnet=1` without classes**, and the
+branch-mode cost over copybuf there (+3.6 %…+4.0 % makespan) is the same
+order as at `vcs_per_vnet=2` (+2.4 %…+4.0 %). The gate stays because (a) the
+class-offset aliasing is instantly wrong as soon as one leg carries
+`cls >= 0` (i.e. `--trace-mcast-replication=parallel`), and (b) the
+hold-and-wait loop of a LOCAL branch against its own vnet's EJECT is real —
+this window set is evidence, not a proof. `--allow-unsafe-vcs1` is for
+deadlock analysis and experiments only, never for reference numbers.
+
 
 ## 7. Statistics
 

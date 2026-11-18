@@ -117,6 +117,14 @@ class GarnetNetwork(RubyNetwork):
         "finds its FIFO full is dropped and counted in "
         "trace_tap_copy_buf_dropped (it never back-pressures the primary).",
     )
+    allow_unsafe_vcs1 = Param.Bool(
+        False,
+        "Permit router_in_network features that need more than one VC per "
+        "vnet (enable_multicast) at vcs_per_vnet=1.  Deadlock analysis only: "
+        "at one VC per vnet a multicast branch and the primary stream of the "
+        "same vnet contend for the same output VC, closing a Local<->network "
+        "loop.  Never use for production results.",
+    )
     trace_tap_branch = Param.Bool(
         False,
         "Trace-replay tap copies ride the in-router multicast engine as an "
@@ -273,6 +281,10 @@ class GarnetRouter(BasicRouter):
     multicast_tap_abandon_cycles = Param.UInt32(
         Parent.multicast_tap_abandon_cycles,
         "cycles a blocked local (tap) branch may wait before abandonment",
+    )
+    allow_unsafe_vcs1 = Param.Bool(
+        Parent.allow_unsafe_vcs1,
+        "allow enable_multicast at vcs_per_vnet=1 (deadlock analysis only)",
     )
     trace_tap_branch = Param.Bool(
         Parent.trace_tap_branch,

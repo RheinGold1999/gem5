@@ -361,6 +361,18 @@ output port into the dir NI. Three shapes exist, `--trace-tap-copy-mode`:
   `multicast_tap_flits_dropped`; in-network branches are never dropped,
   and a branch that already owns an out-VC keeps waiting for its TAIL
   credit — forcing it idle would desynchronise the downstream VC).
+* `vcs_per_vnet=1` (no VC classes, i.e. `--trace-mcast-replication=serial`)
+  is gated by `--enable-multicast` (class offsets would alias the next
+  vnet's VC); `--allow-unsafe-vcs1` bypasses the gate for deadlock analysis.
+  Measured at vcs=1, latency=2, 4/4 windows × copybuf+branch: **no
+  deadlock observed**, reconcile A–F PASS + per-link flits EXACT; makespan
+  off/copybuf/branch = 2 757 000/2 720 000/2 870 000 (s1-layer-a),
+  2 349 000/2 318 000/2 421 000 (s1-layer-b), 8 098 000/8 202 000/8 516 000
+  (s4-layer-a), 7 553 000/7 503 000/7 838 000 (s4-layer-b). Contention is
+  real (branch out-VC waits 3057 / credit stalls 3365 on s4-layer-a) but no
+  cycle closed: 0 admission failures, 0 abandoned branches. The gate stays
+  (classes would alias; Local-branch-vs-EJECT hold-and-wait is not proven
+  deadlock-free). See `docs/multicast-reduction-router-impl.md` §6.1.
 * `packet`: the copy is one multi-flit packet, so its Local out-VC stays
   busy until the copy's TAIL. At `vcs_per_vnet=1` this closes a deadlock
   loop (Local channel ↦ network channel ↦ Local) — measured **3 of 4

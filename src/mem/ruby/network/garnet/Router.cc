@@ -67,6 +67,18 @@ quantile(const std::vector<uint16_t>& sorted, double q)
     return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
 }
 
+namespace {
+// The multicast branch legs ride class-separated output VCs (row legs own the
+// even offsets, column legs the odd ones), which needs an even
+// vcs_per_vnet >= 2.  Kept out of the fatal_if() condition text on purpose:
+// that text becomes part of the message format and '%' is not allowed there.
+bool
+badMulticastVcs(int vcs_per_vnet)
+{
+    return vcs_per_vnet < 2 || (vcs_per_vnet % 2) != 0;
+}
+} // anonymous namespace
+
 Router::Router(const Params &p)
   : BasicRouter(p), Consumer(this), m_latency(p.latency),
     m_virtual_networks(p.virt_nets), m_vc_per_vnet(p.vcs_per_vnet),
@@ -115,10 +127,19 @@ Router::Router(const Params &p)
     // The multicast branches ride class-separated output VCs (row legs own
     // the even offsets, column legs the odd ones), which needs an even
     // vcs_per_vnet >= 2; at 1 there is no class to separate them with.
-    fatal_if(p.enable_multicast &&
-             (m_vc_per_vnet < 2 || (m_vc_per_vnet % 2) != 0),
-             "enable_multicast requires an even vcs_per_vnet >= 2 (got %d)",
+    // NOTE: keep '%' out of the condition itself -- fatal_if() stringifies
+    // the condition into the message format.
+    const bool odd_vcs = badMulticastVcs(m_vc_per_vnet);
+    fatal_if(p.enable_multicast && odd_vcs && !p.allow_unsafe_vcs1,
+             "enable_multicast requires an even vcs_per_vnet >= 2 (got %d); "
+             "pass --allow-unsafe-vcs1 to bypass for deadlock analysis only",
              m_vc_per_vnet);
+    warn_if(p.enable_multicast && p.allow_unsafe_vcs1 && odd_vcs &&
+            m_id == 0,
+            "enable_multicast at vcs_per_vnet=%d is UNSAFE: a multicast "
+            "branch and the primary stream of the same vnet share the single "
+            "output VC (Local<->network loop); deadlock likely",
+            m_vc_per_vnet);
     fatal_if(p.trace_tap_branch && !p.enable_multicast,
              "trace_tap_branch requires enable_multicast: the tap copy is an "
              "extra LOCAL branch of the fork buffer");
