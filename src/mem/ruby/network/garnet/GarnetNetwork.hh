@@ -195,6 +195,10 @@ class GarnetNetwork : public Network
     // reference: a scheduler<->network param cycle breaks instantiate).
     TraceReplay *traceReplay() const { return m_trace_replay.get(); }
 
+    // Router by id (trace replay: the scheduler releases a gated merge at
+    // its merge-owner router).
+    Router *getRouter(int router_id) const { return m_routers[router_id]; }
+
     // Real tap delivery (trace replay): tap copies are ejected through the
     // Local output port into the NI/dir instead of being counted virtually.
     bool traceTapReal() const { return m_trace_tap_real; }

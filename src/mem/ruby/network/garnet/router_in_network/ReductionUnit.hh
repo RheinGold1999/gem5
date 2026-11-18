@@ -22,6 +22,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -87,6 +88,23 @@ class ReductionUnit : public InternalTrafficSource
     bool handlesInport(int inport) const;
     bool hasTree(uint32_t tree_id) const;
 
+    /**
+     * Open the emit gate of a gated operation.  The trace-replay producer
+     * calls this when the merge continuation's external after deps clear.
+     * It may arrive BEFORE the operation's first contributor: the release is
+     * remembered and applied when the context is created.
+     */
+    void releaseResult(uint32_t tree_id, uint64_t reduction_id,
+                       uint32_t epoch);
+
+    /**
+     * Output port the combined payload must leave through for `ctx`: the
+     * route named by the producer (trace replay: one hop toward the merge
+     * continuation) when it set one, else the static tree's parent port.
+     * -1 = no such context / not a result-producing one.
+     */
+    int resultOutport(int ctx) const;
+
     void sampleStats();
     void regStats(const std::string& prefix);
     void collateStats();
@@ -118,6 +136,11 @@ class ReductionUnit : public InternalTrafficSource
     std::vector<MsgPtr> m_ctx_msg;
     std::vector<int> m_ctx_msgsize;
     std::vector<int> m_ctx_outvc;   // parent out-VC of the context, -1 = not yet
+    // Emit gate and downstream route named by the producer (trace replay).
+    // A gated context is fully collected but must not emit until released.
+    std::vector<bool> m_ctx_gate_ok;
+    std::vector<RouteInfo> m_ctx_result_route;
+    std::set<uint64_t> m_pending_release;  // releases for not-yet-started ops
 
     uint64_t m_ctx_occupancy_sum = 0;
     uint64_t m_cycles = 0;

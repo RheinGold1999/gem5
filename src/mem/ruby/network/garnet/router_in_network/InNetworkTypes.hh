@@ -162,8 +162,21 @@ struct ReductionPacketMeta
     uint32_t payload_flits = 1;
     // reduced elements per payload flit (<= InNetPayloadBytes / type size)
     uint32_t element_count = 1;
+    // Contributor placement inside the operation.  The static tree path
+    // (--reduction-tree-config) leaves source_slot < 0 and the unit derives
+    // the slot + fan-in from the configured tree.  A producer that knows its
+    // operation's contributor set (the trace-replay hook) sets both so one
+    // router tree can host many operations with different fan-in widths.
+    int32_t source_slot = -1;
+    uint32_t num_contributors = 0;   // 0 => tree-derived
     // set by a reducing router when it emits a combined payload
     bool is_result = false;
+    // The result may only be emitted once this is cleared/opened: the
+    // producer gates the operation when its external dependencies are not
+    // clear yet (trace replay: the merge continuation's after deps).  A
+    // release that arrives before the first contributor is remembered by
+    // the unit.
+    bool result_gated = false;
 };
 
 // Per-flit reduction metadata.
@@ -192,6 +205,7 @@ struct ReductionTreeEntry
 //
 //   tree=<id>,router=<r>,rank=<n>,parent=<port|->,parent_router=<r|->,
 //   children=<p1|p2|...>,local=<0|1>
+//   children=* means every non-Local input port of the router.
 //
 // Ports are resolved by the router (Local/North/South/East/West).  The
 // checks performed here are the ones that do not need the topology:

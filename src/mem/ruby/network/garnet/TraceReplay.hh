@@ -53,6 +53,7 @@
 #include "base/statistics.hh"
 #include "base/types.hh"
 #include "mem/ruby/network/garnet/CommonTypes.hh"
+#include "mem/ruby/network/garnet/router_in_network/InNetworkTypes.hh"
 
 namespace gem5
 {
@@ -125,6 +126,42 @@ class TraceReplay
     // tapDelivered event.
     void setTapReal(bool on) { m_tap_real = on; }
     bool tapReal() const { return m_tap_real; }
+
+    // Reduction engine (GarnetNetwork param enable_reduction): a merge
+    // group whose contributing members end their hop at the merge router is
+    // realized by that router's in-network reduction tree instead of the
+    // EJECT + tester re-inject path.  Set before loadPlan().
+    void setReductionInRouter(bool on) { m_red_in_router = on; }
+    bool reductionInRouter() const { return m_red_in_router; }
+
+    // What the input unit needs to turn a merge-member burst into reduction
+    // contributors.  Pure query: no events, no stats, no state change --
+    // called once per member HEAD (and cached per VC by the input unit).
+    struct ReductionHint
+    {
+        bool eligible = false;
+        uint32_t tree_id = 0;         // root tree of the merge-owner router
+        uint64_t reduction_id = 0;    // the merge continuation's global tid
+        uint32_t epoch = 0;
+        ReductionOp op = ReductionOp::Sum;
+        ReductionType dtype = ReductionType::UInt64;
+        uint32_t payload_flits = 0;   // == the member burst's flit count
+        uint32_t element_count = 1;
+        int32_t source_slot = -1;     // ordinal of this member in the group
+        uint32_t num_contributors = 0;
+        bool gated = false;           // continuation's after deps pending
+        RouteInfo result_route;       // dest_router/trace_id/net_dest of cont
+    };
+    ReductionHint reductionHint(int router_id, int trace_id) const;
+
+    // The combined payload of a trace merge is on the wire (called once per
+    // operation, at its first result flit).  Logs RELAY act=REDUCE so the
+    // event-log reconciliation can see the realization point.
+    void reductionEmitted(uint64_t reduction_id);
+
+    // Open the emit gate of a gated merge operation (the scheduler cleared
+    // the continuation's external after deps).
+    void releaseReduction(int router_id, uint64_t reduction_id);
 
     bool enabled() const { return m_enabled; }
 
@@ -244,6 +281,9 @@ class TraceReplay
         std::vector<TraceCont> conts;  // empty = terminal (normal eject)
         bool tap = false;              // arriving router is a msg dst
         int hold_id = -1;              // release group (single or merge)
+        // merge groups realized by an in-network reduction tree: the
+        // member's contributor slot inside the operation
+        int red_slot = -1;
     };
 
     // Release group = one continuation whose stream was ejected at this
@@ -256,6 +296,10 @@ class TraceReplay
         int arrivals_remaining = 0;  // member bursts not yet fully arrived
         bool afters_ok = false;
         bool fired = false;          // re-injection leg scheduled
+        // The group is realized by the merge router's in-network reduction
+        // tree (contributors consumed there, the combined payload emitted
+        // as the continuation stream) instead of EJECT + tester re-inject.
+        bool engine = false;
     };
 
     void maybeFire(int cont);
@@ -297,6 +341,7 @@ class TraceReplay
     TraceScheduler *m_scheduler = nullptr;
     bool m_rep_in_router = false;   // the router engine realizes fan-out
     bool m_tap_real = false;
+    bool m_red_in_router = false;   // the router engine realizes merges
 };
 
 } // namespace garnet

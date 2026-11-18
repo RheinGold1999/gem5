@@ -201,6 +201,23 @@ class InputUnit : public Consumer
     std::vector<int> m_mc_flits;   // flits of that packet seen so far
     std::vector<int> m_mc_tid;     // arriving trace record of that packet
 
+    // ---- router_in_network: trace-replay reduction producer -------------
+    // A merge-member burst arriving at its merge-owner router is consumed as
+    // contributor payload of that router's reduction tree instead of
+    // entering the ordinary input-VC path.  The side-effect-free
+    // reductionHint() runs once at the head and is cached per VC; every flit
+    // is stamped with the operation metadata and handed to the unit.  The
+    // result flits of the operation are NOT contributors (they keep flowing
+    // like ordinary trace streams).
+    struct RedPlan
+    {
+        bool valid = false;
+        int trace_id = -1;
+        TraceReplay::ReductionHint hint;
+        uint32_t flit_index = 0;   // next payload flit index to contribute
+    };
+    std::vector<RedPlan> m_red_plan;
+
     // Store reduction payload / admitted-multicast flits into their buffers
     // without entering the ordinary input-VC path.  Returns true when the
     // flit was fully handled here (wakeup must not consume it again).

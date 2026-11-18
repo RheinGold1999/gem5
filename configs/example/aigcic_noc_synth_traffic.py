@@ -42,6 +42,35 @@ addToPath("../")
 from common import Options
 from ruby import Ruby
 
+
+def reduction_trees_from_plan(plan_path):
+    """One root reduction tree per merge-owner router of a compiled plan.
+
+    A trace merge group (F record with more than one contributor) is reduced
+    by the engine at the merge owner; the input unit there feeds the members
+    as contributors.  The root's contributor slots are the four mesh input
+    directions of that router, and the per-operation contributor count comes
+    from the plan (via ReductionPacketMeta), so one tree serves 2- and
+    3-member merges alike.  Returns the ';'-separated tree config string.
+    """
+    owners = set()
+    with open(plan_path) as plan:
+        for line in plan:
+            if not line or line[0] in ("#", "M"):
+                continue
+            tok = line.split()
+            if len(tok) < 9 or tok[1] != "F":
+                continue
+            n_ups = int(tok[8])
+            n_abs = int(tok[9 + n_ups])
+            if n_ups + n_abs > 1:
+                owners.add(int(tok[2]))
+    return ";".join(
+        "tree=%d,router=%d,rank=0,parent=-,parent_router=-,"
+        "children=*,local=0" % (r, r)
+        for r in sorted(owners)
+    )
+
 # This script is tuned for the NULL_AIGCIC_NOC build (NULL/ISA-free, Ruby,
 # PROTOCOL="AIGCIC_NOC"). Its defaults (4x6 active mesh on a 4x8 fabric,
 # xor_low_bit, ...) assume that binary; refuse to run otherwise.
@@ -662,6 +691,19 @@ def check_address_encoding(args):
             working_set // 1024,
         )
 
+
+if args.reduction_tree_from_plan:
+    if args.reduction_tree_config:
+        fatal("--reduction-tree-from-plan conflicts with "
+              "--reduction-tree-config.")
+    if not args.trace_plan:
+        fatal("--reduction-tree-from-plan requires --trace-plan.")
+    args.reduction_tree_config = reduction_trees_from_plan(args.trace_plan)
+    if not args.reduction_tree_config:
+        fatal("--reduction-tree-from-plan: %s has no merge groups to "
+              "reduce." % args.trace_plan)
+    print("Reduction trees from plan: %d merge-owner router(s)"
+          % len(args.reduction_tree_config.split(";")))
 
 if args.enable_reduction and not args.reduction_tree_config:
     # Every reduction contributor is a child port of a configured tree node;

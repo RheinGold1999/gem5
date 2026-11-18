@@ -166,7 +166,8 @@ def main():
                     start.setdefault(ck, e["tick"])
                 if ("act=REWRITE" in e["detail"]
                         or "act=BRANCH" in e["detail"]
-                        or "act=COPY" in e["detail"]):
+                        or "act=COPY" in e["detail"]
+                        or "act=REDUCE" in e["detail"]):
                     # act=COPY: an in-router multicast replica realizes the
                     # copy's record (trace_mcast_replication=serial|parallel);
                     # with replication off those legs come in as LEG_DISPATCH

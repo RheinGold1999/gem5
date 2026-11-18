@@ -96,6 +96,12 @@ class flit
     void set_red_meta(const ReductionPacketMeta& m) { m_red_meta = m; }
     const ReductionFlitMeta& get_red_flit() const { return m_red_flit; }
     void set_red_flit(const ReductionFlitMeta& m) { m_red_flit = m; }
+    // Route the COMBINED (result) payload must take from the reducing
+    // router: dest_router/trace_id/net_dest of the operation's downstream
+    // continuation.  Kept apart from the flit's own route so a contributor
+    // stream keeps its real (arrival) route until it is stored away.
+    const RouteInfo& get_red_result_route() const { return m_red_result_route; }
+    void set_red_result_route(const RouteInfo& r) { m_red_result_route = r; }
 
     void increment_hops() { m_route.hops_traversed++; }
     virtual void print(std::ostream& out) const;
@@ -161,6 +167,7 @@ class flit
     InNetKind m_in_net_kind = InNetKind::None;
     ReductionPacketMeta m_red_meta;
     ReductionFlitMeta m_red_flit;
+    RouteInfo m_red_result_route;
     Tick src_delay;
     std::pair<flit_stage, Tick> m_stage;
 };

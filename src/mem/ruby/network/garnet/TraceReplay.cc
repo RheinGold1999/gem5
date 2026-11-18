@@ -15,6 +15,7 @@
 #include "debug/RubyNetwork.hh"
 #include "mem/ruby/network/garnet/InputUnit.hh"
 #include "mem/ruby/network/garnet/Router.hh"
+#include "mem/ruby/network/garnet/router_in_network/ReductionUnit.hh"
 #include "mem/ruby/structures/TraceScheduler.hh"
 
 namespace gem5
@@ -155,16 +156,51 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         g.arrivals_remaining = (g.group_size > 1) ? g.group_size : 0;
         g.afters_ok = rec.afters.empty();
         g.fired = false;
+        // In-network reduction realization (--enable-reduction): a genuine
+        // merge whose continuation leaves this router one hop away, every
+        // member burst ending its hop here on a distinct non-tapped stream,
+        // and every member carrying the continuation's flit count (the
+        // engine reduces flit_index-wise, so the contributors must line up).
+        if (m_red_in_router && g.group_size > 1 && !rec.tap &&
+            rec.owner != rec.next) {
+            const int dr = rec.next / m_fabric_cols
+                           - rec.owner / m_fabric_cols;
+            const int dc = rec.next % m_fabric_cols
+                           - rec.owner % m_fabric_cols;
+            bool ok = ((dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc)) == 1;
+            const int cont_flits =
+                (rec.bytes + m_flit_bytes - 1) / m_flit_bytes;
+            for (int a : rec.ups) {
+                ok = ok && m_recs[a].next == rec.owner &&
+                     m_recs[a].owner != m_recs[a].next &&
+                     !m_arrival[a].tap &&
+                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
+                         cont_flits;
+            }
+            for (int a : rec.abs) {
+                ok = ok && m_recs[a].next == rec.owner &&
+                     m_recs[a].owner != m_recs[a].next &&
+                     !m_arrival[a].tap &&
+                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
+                         cont_flits;
+            }
+            g.engine = ok;
+        }
         m_groups.push_back(g);
         m_rec_group[i] = gid;
 
-        for (int a : rec.ups) {
+        for (size_t k = 0; k < rec.ups.size(); k++) {
+            const int a = rec.ups[k];
             m_arrival[a].conts.push_back({(int)i, false});
             m_arrival[a].hold_id = gid;
+            m_arrival[a].red_slot = g.engine ? (int)k : -1;
         }
-        for (int a : rec.abs) {
+        for (size_t k = 0; k < rec.abs.size(); k++) {
+            const int a = rec.abs[k];
             m_arrival[a].conts.push_back({(int)i, true});
             m_arrival[a].hold_id = gid;
+            m_arrival[a].red_slot =
+                g.engine ? (int)(rec.ups.size() + k) : -1;
         }
         if (rec.tap) {
             // the arriving router is a msg dst: virtual tap delivery
@@ -544,6 +580,101 @@ TraceReplay::expectedFlits(int trace_id) const
 }
 
 void
+TraceReplay::releaseReduction(int router_id, uint64_t reduction_id)
+{
+    if (!m_scheduler || !m_red_in_router)
+        return;
+    GarnetNetwork *net = m_scheduler->network();
+    if (!net)
+        return;
+    Router *router = net->getRouter(router_id);
+    ReductionUnit *ru = router ? router->getReductionUnit() : nullptr;
+    if (ru && ru->enabled()) {
+        // epoch is always 0 in trace replay: the reduction id (the merge
+        // continuation's global tid) is unique per window repetition
+        ru->releaseResult((uint32_t)router_id, reduction_id, 0);
+    }
+}
+
+void
+TraceReplay::reductionEmitted(uint64_t reduction_id)
+{
+    if (!m_scheduler || !m_scheduler->logging())
+        return;
+    const long tid = (long)reduction_id;
+    const int rec = (int)(tid - m_rep_base);
+    if (rec < 0 || rec >= (int)m_recs.size())
+        return;
+    // RELAY act=REDUCE: the merge's realization point -- the combined payload
+    // is being emitted as the continuation stream (no tester re-inject leg).
+    m_scheduler->event("RELAY", tid, m_recs[rec].owner,
+                       "act=REDUCE cont=" + std::to_string(tid));
+}
+
+// Map a plan op id (A16, M03, ...) to the reduction op the engine applies.
+// Only the flit stream matters for timing; the payload itself is synthetic
+// (32 B per flit), so A/M/P select a combine function and everything else
+// falls back to Sum.
+static ReductionOp
+reductionOpFor(const std::string &op)
+{
+    if (op.empty())
+        return ReductionOp::Sum;
+    switch (op[0]) {
+      case 'P': return ReductionOp::Prod;
+      case 'M': return ReductionOp::Max;
+      case 'N': return ReductionOp::Min;
+      default:  return ReductionOp::Sum;
+    }
+}
+
+TraceReplay::ReductionHint
+TraceReplay::reductionHint(int router_id, int trace_id) const
+{
+    ReductionHint h;
+    if (!m_enabled || !m_red_in_router || trace_id < 0)
+        return h;
+    const int rec = (int)(trace_id - m_rep_base);
+    if (rec < 0 || rec >= (int)m_recs.size())
+        return h;
+    const TraceRec &r = m_recs[rec];
+    // Only a burst that ENDS its hop at this router can be consumed here (a
+    // source pass or a transiting stream keeps following its own hop).
+    if (r.owner == router_id || r.next != router_id)
+        return h;
+    const ArrivalEntry &e = m_arrival[rec];
+    if (e.hold_id < 0 || e.conts.size() != 1 || e.tap || e.red_slot < 0)
+        return h;
+    const HoldGroup &g = m_groups[e.hold_id];
+    if (!g.engine)
+        return h;
+    const TraceRec &cont = m_recs[g.cont];
+    const int flits = (r.bytes + m_flit_bytes - 1) / m_flit_bytes;
+    if (flits != (cont.bytes + m_flit_bytes - 1) / m_flit_bytes)
+        return h;
+
+    h.eligible = true;
+    // one root tree per merge-owner router: its id is the router id (the
+    // driver generates this tree from the plan, see
+    // --reduction-tree-from-plan)
+    h.tree_id = (uint32_t)router_id;
+    h.reduction_id = (uint64_t)(m_rep_base + g.cont);
+    h.epoch = 0;
+    h.op = reductionOpFor(cont.op);
+    h.dtype = ReductionType::UInt64;
+    h.element_count = InNetPayloadBytes / 8;
+    h.payload_flits = (uint32_t)flits;
+    h.source_slot = e.red_slot;
+    h.num_contributors = (uint32_t)g.group_size;
+    h.gated = !g.afters_ok;
+    h.result_route.dest_router = cont.next;
+    h.result_route.trace_id = m_rep_base + g.cont;
+    h.result_route.net_dest = cont.term_dest;
+    h.result_route.vnet = -1;
+    return h;
+}
+
+void
 TraceReplay::onArrival(int router_id, int inport, int vc, int trace_id,
                        Router *router)
 {
@@ -614,7 +745,13 @@ TraceReplay::aftersCleared(int cont)
     if (gid < 0) {
         return;
     }
-    m_groups[gid].afters_ok = true;
+    HoldGroup &g = m_groups[gid];
+    g.afters_ok = true;
+    if (g.engine) {
+        // open the emit gate as early as possible: the operation may already
+        // be fully collected and waiting only on this dependency
+        releaseReduction(m_recs[cont].owner, m_rep_base + cont);
+    }
     maybeFire(cont);
 }
 
@@ -635,6 +772,12 @@ TraceReplay::maybeFire(int cont)
         return;
     }
     g.fired = true;
+    if (g.engine) {
+        // the merge router's reduction tree emits the combined payload as the
+        // continuation stream; there is no tester re-inject leg
+        releaseReduction(m_recs[g.cont].owner, m_rep_base + g.cont);
+        return;
+    }
     m_relayDrains++;
     m_scheduler->relayLeg(m_rep_base + g.cont);
 }

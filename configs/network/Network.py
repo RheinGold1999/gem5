@@ -271,6 +271,15 @@ def define_options(parser):
             parent_router=<r|->,children=<p1|p2>,local=<0|1>.""",
     )
     parser.add_argument(
+        "--reduction-tree-from-plan",
+        action="store_true",
+        default=False,
+        help="""Trace replay: derive one root reduction tree per merge-owner
+            router of --trace-plan (children = all four input directions),
+            so plan merge members can be fed to the engine.  Mutually
+            exclusive with --reduction-tree-config.""",
+    )
+    parser.add_argument(
         "--reduction-enable-local-contributor",
         action="store_true",
         default=False,

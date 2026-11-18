@@ -123,6 +123,13 @@ class Router : public BasicRouter, public Consumer
                                       flit *t_flit);
     void traceArrival(int inport, int vc, int trace_id);
     int traceExpectedFlits(int trace_id) const;
+    // Merge-member eligibility (see TraceReplay::ReductionHint).  Pure query,
+    // no trace state change.
+    TraceReplay::ReductionHint traceReductionHint(int router_id,
+                                                  int trace_id) const;
+    // The combined payload of a trace merge is on the wire (first result
+    // flit): logs the RELAY act=REDUCE realization event.
+    void traceReductionEmitted(uint64_t reduction_id);
     // Output port index for one hop toward an adjacent router (the plan's
     // continuations are single hops, so the axis move names the direction).
     int traceOutportForNext(int next_router) const;

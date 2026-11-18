@@ -75,6 +75,9 @@ class TraceScheduler : public ClockedObject
                const std::string &detail = "");
     bool logging() const { return m_event_log.is_open(); }
 
+    // The network the replay drives (routers for in-network realization).
+    garnet::GarnetNetwork *network() const { return m_network; }
+
   private:
     void windowStartEvent(int rep);
     void dispatchCleared(int rec);

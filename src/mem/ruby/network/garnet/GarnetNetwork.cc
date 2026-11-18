@@ -127,6 +127,7 @@ GarnetNetwork::GarnetNetwork(const Params &p)
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setReplicationInRouter(p.enable_multicast);
         m_trace_replay->setTapReal(m_trace_tap_real);
+        m_trace_replay->setReductionInRouter(p.enable_reduction);
     }
 
     m_vnet_type.resize(m_virtual_networks);

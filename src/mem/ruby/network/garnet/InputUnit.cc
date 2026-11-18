@@ -56,6 +56,7 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
     m_mc_packet.assign(m_num_vcs, -1);
     m_mc_flits.assign(m_num_vcs, 0);
     m_mc_tid.assign(m_num_vcs, -1);
+    m_red_plan.resize(m_num_vcs);
     for (int i = 0; i < m_num_buffer_reads.size(); i++) {
         m_num_buffer_reads[i] = 0;
         m_num_buffer_writes[i] = 0;
@@ -114,10 +115,85 @@ InputUnit::inNetPreConsume()
     auto *mu = m_router->getMulticastUnit();
     auto *ru = m_router->getReductionUnit();
 
+    // (0) trace-replay reduction producer: a merge-member burst arriving at
+    // its merge-owner router is consumed as contributor payload of this
+    // router's reduction tree.  The side-effect-free hint runs once at the
+    // HEAD and is cached per VC; every flit is stamped with the operation
+    // metadata and handed to the unit.  A combined (result) flit may itself
+    // be a member of a later merge: its head enters here again and is
+    // re-stamped with the new operation's metadata.
+    const ReductionPacketMeta &rmeta = peek->get_red_meta();
+    const bool red_head = (peek->get_type() == HEAD_ ||
+                           peek->get_type() == HEAD_TAIL_);
+    if (ru->enabled() && m_router->traceEnabled() &&
+        ru->handlesInport(m_id) &&
+        (peek->get_in_net_kind() == InNetKind::None ||
+         peek->get_in_net_kind() == InNetKind::Reduction)) {
+        const int tid = peek->get_route().trace_id;
+        if (tid >= 0) {
+            RedPlan &rp = m_red_plan[vc];
+            if (rp.valid && rp.trace_id != tid)
+                rp.valid = false;
+            if (red_head && !rp.valid) {
+                rp.hint = m_router->traceReductionHint(m_router->get_id(),
+                                                       tid);
+                rp.trace_id = tid;
+                rp.flit_index = 0;
+                rp.valid = rp.hint.eligible && ru->hasTree(rp.hint.tree_id);
+            }
+            if (rp.valid && rp.trace_id == tid) {
+                ReductionPacketMeta meta;
+                meta.tree_id = rp.hint.tree_id;
+                meta.reduction_id = rp.hint.reduction_id;
+                meta.epoch = rp.hint.epoch;
+                meta.op = rp.hint.op;
+                meta.dtype = rp.hint.dtype;
+                meta.payload_flits = rp.hint.payload_flits;
+                meta.element_count = rp.hint.element_count;
+                meta.source_slot = rp.hint.source_slot;
+                meta.num_contributors = rp.hint.num_contributors;
+                meta.is_result = false;
+                meta.result_gated = rp.hint.gated;
+                peek->set_red_meta(meta);
+                ReductionFlitMeta fm;
+                fm.flit_index = rp.flit_index;
+                fm.valid_bytes = InNetPayloadBytes;
+                peek->set_red_flit(fm);
+                peek->set_red_result_route(rp.hint.result_route);
+                bool consumed = false;
+                ru->contribute(m_id, peek, consumed);
+                if (!consumed) {
+                    // operand/context buffer full: hold the flit and retry;
+                    // the contributor's VC backpressures the stream
+                    m_router->schedule_wakeup(Cycles(1));
+                    return true;
+                }
+                m_in_link->consumeLink();
+                increment_credit(vc, last, curTick());
+                delete peek;
+                if (last) {
+                    panic_if(rp.flit_index + 1 != rp.hint.payload_flits,
+                             "Router[%d]: reduction contributor rec %d "
+                             "delivered %d flits, plan expects %d",
+                             m_router->get_id(), tid, rp.flit_index + 1,
+                             (int)rp.hint.payload_flits);
+                    rp.valid = false;
+                    m_router->traceArrival(m_id, vc, tid);
+                } else {
+                    rp.flit_index++;
+                }
+                if (m_in_link->isReady(curTick()))
+                    m_router->schedule_wakeup(Cycles(1));
+                return true;
+            }
+        }
+    }
+
     // (1) reduction contributor payload: a flit stamped with reduction
-    // metadata on a port this router's tree lists as a contributor.
+    // metadata on a port this router's tree lists as a contributor.  Result
+    // flits are excluded: they flow like ordinary (trace) streams.
     if (ru->enabled() && peek->get_in_net_kind() == InNetKind::Reduction &&
-        ru->handlesInport(m_id)) {
+        !rmeta.is_result && ru->handlesInport(m_id)) {
         bool consumed = false;
         ru->contribute(m_id, peek, consumed);
         if (!consumed) {

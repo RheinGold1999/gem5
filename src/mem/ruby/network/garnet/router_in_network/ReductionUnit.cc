@@ -25,6 +25,8 @@ ReductionUnit::ReductionUnit(Router* router, const ReductionParams& params)
     m_ctx_msg.resize(params.max_contexts);
     m_ctx_msgsize.assign(params.max_contexts, 0);
     m_ctx_outvc.assign(params.max_contexts, -1);
+    m_ctx_gate_ok.assign(params.max_contexts, true);
+    m_ctx_result_route.resize(params.max_contexts);
 }
 
 void
@@ -41,13 +43,26 @@ ReductionUnit::init()
         LocalTree lt;
         lt.entry = &entry;
         lt.root = (entry.parent_router < 0);
-        for (const auto& c : entry.child_ports) {
-            const int p = portByName(c, true);
-            if (p >= 0) {
-                lt.child_inports.push_back(p);
-            } else {
-                fatal("Router %d: reduction tree %d names unknown child input "
-                      "port '%s'", router_id, entry.tree_id, c);
+        // "children=*": every mesh input direction is a contributor.  The
+        // producer names each contributor's slot (ReductionPacketMeta) and
+        // the fan-in width is per operation, so boundary routers simply
+        // offer fewer ports; only Local is excluded (local=0 here).
+        const bool all_directions = (entry.child_ports.size() == 1 &&
+                                     entry.child_ports[0] == "*");
+        if (all_directions) {
+            for (int p = 0; p < m_router->get_num_inports(); p++) {
+                if (m_router->getInportDirection(p) != "Local")
+                    lt.child_inports.push_back(p);
+            }
+        } else {
+            for (const auto& c : entry.child_ports) {
+                const int p = portByName(c, true);
+                if (p >= 0) {
+                    lt.child_inports.push_back(p);
+                } else {
+                    fatal("Router %d: reduction tree %d names unknown child "
+                          "input port '%s'", router_id, entry.tree_id, c);
+                }
             }
         }
         if (entry.local_contributor && m_params.enable_local_contributor) {
@@ -192,7 +207,6 @@ ReductionUnit::contribute(int inport, flit* f, bool& consumed)
     const int tree_i = treeForInport(inport, source_slot);
     const ReductionPacketMeta meta = f->get_red_meta();
     const ReductionFlitMeta fm = f->get_red_flit();
-
     if (tree_i < 0 || treeIndexById(meta.tree_id) != tree_i) {
         // reduction metadata on a port that is not a contributor of this
         // router's tree: a producer/config bug, never forwarded as data
@@ -202,6 +216,22 @@ ReductionUnit::contribute(int inport, flit* f, bool& consumed)
     }
 
     const LocalTree& tree = m_trees[tree_i];
+
+    // A producer that names its own contributor placement (the trace-replay
+    // hook) overrides the tree-derived slot and fan-in: one router tree can
+    // host many operations whose fan-in width differs (a merge group may
+    // have two or three members).
+    const int n_contrib = (meta.num_contributors > 0)
+                          ? (int)meta.num_contributors : tree.n_contrib;
+    if (meta.source_slot >= 0) {
+        source_slot = meta.source_slot;
+    }
+    if (source_slot < 0 || source_slot >= n_contrib ||
+        n_contrib > m_params.max_contributors) {
+        m_stats.reduction_operation_errors++;
+        consumed = true;
+        return RedContributeResult::Dropped;
+    }
 
     int ctx = m_table.find(meta.tree_id, meta.reduction_id, meta.epoch);
     if (ctx == -2) {
@@ -220,8 +250,8 @@ ReductionUnit::contribute(int inport, flit* f, bool& consumed)
         }
         ctx = m_table.begin(meta.tree_id, meta.reduction_id, meta.epoch,
                             meta.op, meta.dtype, meta.payload_flits,
-                            meta.element_count, InNetPayloadBytes,
-                            tree.n_contrib);
+                            meta.element_count, (int)n_contrib,
+                            InNetPayloadBytes);
         if (ctx < 0) {
             m_stats.reduction_context_stall_cycles++;
             return RedContributeResult::Backpressure;
@@ -231,8 +261,19 @@ ReductionUnit::contribute(int inport, flit* f, bool& consumed)
         m_ctx_msg[ctx] = f->get_msg_ptr();
         m_ctx_msgsize[ctx] = f->msgSize;
         m_ctx_outvc[ctx] = -1;
+        m_ctx_result_route[ctx] = f->get_red_result_route();
+        // A gated operation (external after deps pending) collects its
+        // payload but cannot emit until the producer releases it.  A
+        // release that raced ahead of this first contributor is applied
+        // here.
+        m_ctx_gate_ok[ctx] = !meta.result_gated ||
+                             m_pending_release.count(meta.reduction_id) > 0;
+        m_pending_release.erase(meta.reduction_id);
         m_operations++;
         m_stats.reduction_operations_received++;
+    } else if (!meta.result_gated) {
+        // a later contributor carries a fresher view of the gate
+        m_ctx_gate_ok[ctx] = true;
     }
 
     const int rc = m_table.contribute(ctx, fm.flit_index, source_slot,
@@ -249,6 +290,34 @@ ReductionUnit::contribute(int inport, flit* f, bool& consumed)
     }
     consumed = true;
     return RedContributeResult::Dropped;
+}
+
+void
+ReductionUnit::releaseResult(uint32_t tree_id, uint64_t reduction_id,
+                               uint32_t epoch)
+{
+    const int ctx = m_table.find(tree_id, reduction_id, epoch);
+    if (ctx >= 0) {
+        m_ctx_gate_ok[ctx] = true;
+        return;
+    }
+    if (ctx == -1) {
+        // the release raced ahead of the first contributor: remember it (a
+        // gated operation must not stay stuck because its deps cleared before
+        // the payload started to arrive)
+        m_pending_release.insert(reduction_id);
+    }
+}
+
+int
+ReductionUnit::resultOutport(int ctx) const
+{
+    if (ctx < 0 || ctx >= (int)m_ctx_result_route.size())
+        return -1;
+    const RouteInfo& r = m_ctx_result_route[ctx];
+    if (r.trace_id < 0)
+        return -1;
+    return m_router->traceOutportForNext(r.dest_router);
 }
 
 void
@@ -269,11 +338,25 @@ ReductionUnit::collectRequests(int outport,
             continue;
         if (c.next_emit >= c.payload_flits)
             continue;
+        // A gated operation is fully collected but must not emit until its
+        // external after deps clear (trace replay: the merge continuation's
+        // dependencies).  The result has to become cut-through-visible only
+        // after the dependency ARRIVEs, so this gate is part of the timing
+        // model, not just a bookkeeping check.
+        if (!m_ctx_gate_ok[ctx])
+            continue;
 
         const int ti = treeIndexById(c.tree_id);
         if (ti < 0)
             continue;
-        if (m_trees[ti].parent_outport != outport)
+        // A producer may name its own downstream route (trace replay: one
+        // hop toward the merge continuation); the static tree path keeps
+        // emitting through the tree's parent port (the Local port at a
+        // root).
+        const int emit_port = (resultOutport(ctx) >= 0)
+                              ? resultOutport(ctx)
+                              : m_trees[ti].parent_outport;
+        if (emit_port != outport)
             continue;
 
         auto* out_unit = m_router->getOutputUnit(outport);
@@ -319,7 +402,8 @@ ReductionUnit::commit(const InternalOutputRequest& req)
     if (ti < 0)
         return nullptr;
     const LocalTree& tree = m_trees[ti];
-    const int port = tree.parent_outport;
+    const int trace_port = resultOutport(ctx);
+    const int port = (trace_port >= 0) ? trace_port : tree.parent_outport;
     auto* out_unit = m_router->getOutputUnit(port);
 
     int outvc = m_ctx_outvc[ctx];
@@ -350,11 +434,20 @@ ReductionUnit::commit(const InternalOutputRequest& req)
         ftype = TAIL_;
     }
 
-    RouteInfo route = m_ctx_route[ctx];
-    route.vnet = m_ctx_vnet[ctx];
-    route.dest_router = tree.root ? m_router->get_id()
-                                  : tree.entry->parent_router;
-    route.trace_id = -1;
+    RouteInfo route;
+    if (trace_port >= 0) {
+        // producer-named downstream route: the combined payload continues
+        // on the operation's continuation record, so it carries that
+        // record's trace id / NetDest / destination router.
+        route = m_ctx_result_route[ctx];
+        route.vnet = m_ctx_vnet[ctx];
+    } else {
+        route = m_ctx_route[ctx];
+        route.vnet = m_ctx_vnet[ctx];
+        route.dest_router = tree.root ? m_router->get_id()
+                                      : tree.entry->parent_router;
+        route.trace_id = -1;
+    }
 
     MsgPtr msg = m_ctx_msg[ctx] ? m_ctx_msg[ctx]->clone() : MsgPtr();
     flit* nf = new flit(/* packet id */ (int)c.reduction_id,
@@ -362,6 +455,16 @@ ReductionUnit::commit(const InternalOutputRequest& req)
                         outvc, m_ctx_vnet[ctx], route,
                         (int)nflits, msg, m_ctx_msgsize[ctx],
                         m_router->getBitWidth(), m_router->curCycle());
+    // A reduction result is born inside the router, not injected by a source
+    // NI.  The flit ctor's stamps are therefore not usable for the NI latency
+    // accounting (it subtracts them from the ejection tick, which is in
+    // TICKS, while curCycle() is in cycles) and there is no source-NI
+    // queueing to account for.  Stamp the flit in the tick domain and give it
+    // a zero source delay; the downstream link/switch stages overwrite
+    // m_time as usual.
+    nf->set_enqueue_time(curTick());
+    nf->set_time(curTick());
+    nf->set_src_delay(0);
     nf->set_type(ftype);
     ReductionPacketMeta rmeta;
     rmeta.tree_id = c.tree_id;
@@ -388,6 +491,12 @@ ReductionUnit::commit(const InternalOutputRequest& req)
     out_unit->decrement_credit(outvc);
 
     m_router->grant_internal_switch(InNetKind::Reduction, nf);
+
+    if (index == 0 && trace_port >= 0) {
+        // the combined payload is on the wire: this is the merge's
+        // realization point (RELAY act=REDUCE in the trace event log).
+        m_router->traceReductionEmitted(c.reduction_id);
+    }
 
     m_output_flits++;
     m_stats.reduction_output_flits++;

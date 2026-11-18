@@ -272,6 +272,18 @@ Router::traceExpectedFlits(int trace_id) const
     return m_network_ptr->traceReplay()->expectedFlits(trace_id);
 }
 
+TraceReplay::ReductionHint
+Router::traceReductionHint(int router_id, int trace_id) const
+{
+    return m_network_ptr->traceReplay()->reductionHint(router_id, trace_id);
+}
+
+void
+Router::traceReductionEmitted(uint64_t reduction_id)
+{
+    m_network_ptr->traceReplay()->reductionEmitted(reduction_id);
+}
+
 void
 Router::traceArrival(int inport, int vc, int trace_id)
 {

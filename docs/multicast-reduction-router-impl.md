@@ -572,15 +572,22 @@ flits and registers no `multicast_*`/`reduction_*` stats.
 
 ## 10. Limitations / follow-ups
 
-1. **No in-tree producer of reduction flits yet.** The reduction datapath is
-   complete and unit-tested, and a tree configuration is validated at
-   config time, but a contributor must be a flit stamped with
-   `ReductionPacketMeta`/`ReductionFlitMeta` and `InNetKind::Reduction`.
-   Today only the unit tests synthesise those; wiring the trace plan's
-   `allreduce`/`reduce` rows (or a protocol-level collective) to synthesise
-   payload flits is the remaining step. That step needs a decision on where
-   the payload comes from, because Ruby flits carry no data payload (see the
-   spec's note) — a documented follow-up, not a silent gap.
+1. **The trace-replay producer is wired (branch `trace-reduce-producer`).**
+   The merge point of the default plan now feeds the engine: the input unit
+   at the merge-owner router recognises a merge-member burst, stamps it with
+   `ReductionPacketMeta` (tree = owner router, `reduction_id` = continuation
+   trace id, per-operation `num_contributors`/`source_slot`) plus
+   `ReductionFlitMeta`, and contributes it instead of ejecting it. The root
+   emits the combined stream as the continuation, on the plan's single
+   next hop (`red_result_route`), so per-link flit counts stay exact. Ops
+   with pending `afters` are gated (`result_gated` + `releaseResult`).
+   `--reduction-tree-from-plan` derives one root entry per merge-owner
+   router (`children=*`, every non-Local input), so 2- and 3-member merges
+   share a tree. The result realization is logged as `RELAY act=REDUCE`.
+   Payload bytes are structural: Ruby flits carry no data payload, so the
+   producer stamps zero-filled 32 B words and the engine combines those —
+   the timing/topology is modelled, the arithmetic is not. A protocol-level
+   collective (real payloads) remains follow-up work.
 2. `multicast_buffer_read_ports` is reserved (v1 reads one flit per branch per
    cycle; the arbiter already serialises to one grant per port per cycle).
 3. `multicast_admission_policy` only supports `full_packet` (fatal otherwise).

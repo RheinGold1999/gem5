@@ -376,11 +376,17 @@ queue, 5 120 B/router at vcs=2).
   AIGCIC_NOC-dir.sm).
 * Possibly an exposure of `max_outstanding_requests` as a driver CLI
   option (currently hardcoded 256 in `configs/ruby/AIGCIC_NOC.py`).
-* Trace replay (default trace `noc-trace-4x6-xy`): the only remaining
-  message-internal `EJECT + tester re-inject` source is the reduce
-  merge / after-hold point ([A1] approximation). Removing it needs a
-  router-internal combine buffer — evaluated but **not approved** (see
-  `traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md` §11: temp buffer on
-  the output side, credit ownership, pool sizing 18 432 B ≈ 144 flits
-  worst-case per router, CDG graph extension). Do not implement it
-  without explicit user approval.
+* Trace replay (default trace `noc-trace-4x6-xy`): the reduce-merge point
+  is now realized by the in-network reduction engine (branch
+  `trace-reduce-producer`): the input unit at the merge owner stamps each
+  member burst as a contributor (`ReductionPacketMeta`, per-operation
+  `num_contributors`/`source_slot`, `red_result_route`), and the root
+  emits the combined stream as the continuation on the same single hop
+  (`--reduction-tree-from-plan` derives one root per merge owner with
+  `children=*`; `RELAY act=REDUCE` is the realization event). Ops with
+  external `afters` are gated (`result_gated`/`releaseResult`). Only the
+  single-member after-hold point still uses `EJECT + tester re-inject`.
+  Payload bytes are structural (zero-filled: Ruby flits carry no data
+  payload), so this models the timing/topology, not the arithmetic. A
+  router-internal combine buffer is still NOT approved (see
+  `traffic/trace/noc-trace-4x6-xy/trace-replay-spec.md` §11).
