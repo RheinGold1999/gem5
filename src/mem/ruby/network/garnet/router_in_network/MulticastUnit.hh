@@ -30,6 +30,7 @@
 #define __MEM_RUBY_NETWORK_GARNET_ROUTER_IN_NETWORK_MULTICASTUNIT_HH__
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <utility>
@@ -71,6 +72,18 @@ struct MulticastParams
     // back-pressuring admission) the way the copybuf FIFO's drop policy
     // avoids.
     int tap_abandon_cycles = 0;
+    // Fork storage mode.  "shared" (default) = one copy of every flit with a
+    // per-branch refcount; a fork entry is only freed when ALL branches have
+    // sent it (a join).  "private" = every live branch owns an independent
+    // FIFO holding its own flit copy; entries are freed as soon as ONE branch
+    // sends them, so no in-network resource has a conjunction release
+    // dependency.  Requires --allow-unsafe-vcs1 for vcs_per_vnet == 1.
+    std::string fork_mode = "shared";
+    // Private mode: flits per branch FIFO (0 = auto = max_packet_flits, i.e.
+    // the whole packet always fits).  A smaller value streams the packet
+    // through the FIFOs: an arriving flit waits (input VC holds it, no credit)
+    // until every live branch FIFO has a free slot.
+    int branch_fifo_size = 0;
 };
 
 /** Per-branch state.  One read pointer per branch -- never shared. */
@@ -91,6 +104,9 @@ struct McBranchState
     uint32_t read_index = 0;   // next flit index this branch sends
     bool head_sent = false;
     bool tail_sent = false;
+    // Private-FIFO mode: this branch's own slot list (FIFO order), slots into
+    // MulticastUnit::m_slot_data.  Empty in shared mode.
+    std::deque<int> fifo;
 };
 
 struct McPacketState
@@ -137,6 +153,16 @@ class MulticastUnit : public InternalTrafficSource
     // The admitted packet's per-branch routing (built by the caller).
     bool setRoute(int pkt, const MulticastRoute& route);
 
+    // Private-FIFO mode: may one more flit of `pkt` be taken?  True when every
+    // live branch FIFO has a free slot.  In shared mode always true (the whole
+    // packet was reserved at admission).  InputUnit holds the flit in the
+    // input VC (no credit returned) while this is false.
+    bool canStoreFlit(int pkt) const;
+
+    // Account one cycle in which an arriving flit had to wait because a branch
+    // FIFO was full (private mode only).
+    void noteFifoStall();
+
     // Store one flit of `pkt` (in arrival order).  Ownership of `f` moves to
     // the fork buffer.  Returns false if the packet is unknown / already full.
     bool storeFlit(int pkt, flit* f);
@@ -180,6 +206,17 @@ class MulticastUnit : public InternalTrafficSource
     uint64_t m_occupancy_sum = 0;
     uint64_t m_cycles = 0;
     uint64_t m_high_watermark = 0;
+    uint64_t m_fifo_full_stall_cycles = 0;
+
+    // Private-FIFO slot pool (size = buffer_capacity).
+    std::vector<int> m_free_slots;
+    bool privateFifo() const { return m_params.fork_mode == "private"; }
+    int allocSlot();
+    void freeSlot(int slot);
+    int fifoSize() const;
+    uint32_t reserveUnits(uint32_t packet_flits, int branches) const;
+    bool storeFlitShared(int pkt, flit* f);
+    bool storeFlitPrivate(int pkt, flit* f);
 
     void compactBranches();
     void releasePacket(int pkt);
@@ -212,6 +249,7 @@ class MulticastUnit : public InternalTrafficSource
         statistics::Scalar tap_flits_dropped;
         statistics::Scalar buffer_high_watermark;
         statistics::Scalar buffer_occupancy_avg;
+        statistics::Scalar fifo_full_stall_cycles;
         void regStats(const std::string& prefix);
     };
     MCStats m_stats;

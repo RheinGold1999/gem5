@@ -1,5 +1,7 @@
 #include "mem/ruby/network/garnet/router_in_network/MulticastUnit.hh"
 
+#include <algorithm>
+
 #include "base/trace.hh"
 #include "debug/RubyNetwork.hh"
 #include "mem/ruby/network/garnet/OutputUnit.hh"
@@ -25,8 +27,55 @@ MulticastUnit::MulticastUnit(Router* router, const MulticastParams& params)
              "MulticastUnit: unsupported admission_policy '%s' "
              "(v1 only implements full_packet: a packet is admitted "
              "atomically or not at all)", params.admission_policy);
+    fatal_if(params.fork_mode != "shared" && params.fork_mode != "private",
+             "MulticastUnit: unsupported fork_mode '%s' "
+             "(implemented: shared | private)", params.fork_mode);
     m_packets.resize(params.max_packets);
     m_slot_data.assign(params.buffer_capacity, nullptr);
+    // Private-FIFO slot pool.  The pool is the same physical store as the
+    // shared buffer's entries: one slot holds one flit for one branch.
+    for (int i = params.buffer_capacity - 1; i >= 0; i--)
+        m_free_slots.push_back(i);
+}
+
+int
+MulticastUnit::fifoSize() const
+{
+    if (m_params.branch_fifo_size > 0)
+        return m_params.branch_fifo_size;
+    return m_params.max_packet_flits;
+}
+
+uint32_t
+MulticastUnit::reserveUnits(uint32_t packet_flits, int branches) const
+{
+    // Private mode: every live branch holds its own copy of every flit it will
+    // send, so the packet needs branches*min(L, S) slots at most (a FIFO of S
+    // slots streams a longer packet instead of buffering all of it).
+    const uint32_t per_branch =
+        std::min<uint32_t>(packet_flits, (uint32_t)fifoSize());
+    return per_branch * (uint32_t)branches;
+}
+
+int
+MulticastUnit::allocSlot()
+{
+    if (m_free_slots.empty()) {
+        panic("Router %d: private-FIFO slot pool exhausted "
+              "(reservation accounting bug)", m_router->get_id());
+    }
+    const int slot = m_free_slots.back();
+    m_free_slots.pop_back();
+    assert(m_slot_data[slot] == nullptr);
+    return slot;
+}
+
+void
+MulticastUnit::freeSlot(int slot)
+{
+    assert(slot >= 0 && slot < (int)m_slot_data.size());
+    assert(m_slot_data[slot] == nullptr);
+    m_free_slots.push_back(slot);
 }
 
 void
@@ -46,8 +95,13 @@ MulticastUnit::admit(uint32_t flow, uint32_t packet_flits, int branches,
                      int inport, int vc, int& pkt)
 {
     m_stats.packets_received++;
-    McAdmitResult res = m_table.admit(flow, packet_flits, branches, inport,
-                                     vc, pkt);
+    McAdmitResult res;
+    if (privateFifo()) {
+        res = m_table.admitUnits(flow, reserveUnits(packet_flits, branches),
+                                 packet_flits, branches, inport, vc, pkt);
+    } else {
+        res = m_table.admit(flow, packet_flits, branches, inport, vc, pkt);
+    }
     if (res != McAdmitResult::Admitted) {
         m_stats.admission_failures++;
         return res;
@@ -63,7 +117,8 @@ MulticastUnit::admit(uint32_t flow, uint32_t packet_flits, int branches,
     p.sent_flits = 0;
     p.inport = inport;
     p.vc = vc;
-    p.slot_of_flit.assign(packet_flits, -1);
+    if (!privateFifo())
+        p.slot_of_flit.assign(packet_flits, -1);
     p.flit_ready_cycle.assign(packet_flits, 0);
     m_stats.packets_admitted++;
     return McAdmitResult::Admitted;
@@ -98,7 +153,31 @@ MulticastUnit::setRoute(int pkt, const MulticastRoute& route)
 }
 
 bool
+MulticastUnit::canStoreFlit(int pkt) const
+{
+    assert(pkt >= 0 && pkt < (int)m_packets.size());
+    const McPacketState& p = m_packets[pkt];
+    assert(p.valid);
+    if (!privateFifo())
+        return true;   // whole packet reserved at admission
+    const int size = fifoSize();
+    for (const auto& br : p.branches) {
+        if (br.abandoned || br.tail_sent)
+            continue;
+        if ((int)br.fifo.size() >= size)
+            return false;
+    }
+    return true;
+}
+
+bool
 MulticastUnit::storeFlit(int pkt, flit* f)
+{
+    return privateFifo() ? storeFlitPrivate(pkt, f) : storeFlitShared(pkt, f);
+}
+
+bool
+MulticastUnit::storeFlitShared(int pkt, flit* f)
 {
     assert(pkt >= 0 && pkt < (int)m_packets.size());
     McPacketState& p = m_packets[pkt];
@@ -118,6 +197,41 @@ MulticastUnit::storeFlit(int pkt, flit* f)
     // readable at T + pipe_stages-1, exactly when the ordinary path would
     // first offer the flit to SA (InputUnit advances SA_ to clockEdge(
     // pipe_stages-1)).  With router_latency==1 this is a no-op.
+    p.flit_ready_cycle[idx] = (uint64_t)m_router->curCycle() +
+                              (uint64_t)m_router->get_pipe_stages() - 1;
+    p.arrived++;
+    return true;
+}
+
+bool
+MulticastUnit::storeFlitPrivate(int pkt, flit* f)
+{
+    assert(pkt >= 0 && pkt < (int)m_packets.size());
+    McPacketState& p = m_packets[pkt];
+    assert(p.valid);
+    if (p.arrived >= p.length)
+        return false;   // producer bug: more flits than the reserved packet
+    if (!canStoreFlit(pkt))
+        return false;   // a branch FIFO is full: caller must hold the flit
+
+    const uint32_t idx = p.arrived;
+    // Hand the arriving flit object to the first live branch and give every
+    // other live branch its OWN copy.  Each copy is freed independently when
+    // that branch sends it -- there is no shared entry and therefore no join.
+    bool taken = false;
+    for (auto& br : p.branches) {
+        if (br.abandoned || br.tail_sent)
+            continue;
+        flit* copy = taken ? f->clone(f->get_msg_ptr()) : f;
+        assert(copy != nullptr);
+        const int slot = allocSlot();
+        m_slot_data[slot] = copy;
+        br.fifo.push_back(slot);
+        taken = true;
+    }
+    panic_if(!taken, "Router[%d]: multicast packet %d has no live branch to "
+             "own flit %d", m_router->get_id(), pkt, (int)idx);
+
     p.flit_ready_cycle[idx] = (uint64_t)m_router->curCycle() +
                               (uint64_t)m_router->get_pipe_stages() - 1;
     p.arrived++;
@@ -155,8 +269,12 @@ MulticastUnit::branchReady(const McBranchState& br, const McPacketState& pkt,
         return false;
     if (br.read_index >= pkt.arrived)
         return false;   // flit has not arrived yet
-    if (pkt.slot_of_flit[br.read_index] < 0)
+    if (privateFifo()) {
+        if (br.fifo.empty())
+            return false;   // not stored yet (or already sent)
+    } else if (pkt.slot_of_flit[br.read_index] < 0) {
         return false;
+    }
     if (m_router->curCycle() < pkt.flit_ready_cycle[br.read_index])
         return false;   // still inside the pipe_stages-1 staging window
     if (flit_index)
@@ -261,7 +379,13 @@ MulticastUnit::commit(const InternalOutputRequest& req)
 
     const uint32_t idx = br.read_index;
     assert(idx < pkt.length);
-    const int slot = pkt.slot_of_flit[idx];
+    int slot;
+    if (privateFifo()) {
+        assert(!br.fifo.empty());
+        slot = br.fifo.front();
+    } else {
+        slot = pkt.slot_of_flit[idx];
+    }
     assert(slot >= 0);
     flit* src = m_slot_data[slot];
     assert(src != nullptr);
@@ -305,8 +429,15 @@ MulticastUnit::commit(const InternalOutputRequest& req)
     out_unit->decrement_credit(outvc);
 
     // The entry's reference is dropped only here, after the send is decided:
-    // a grant that never reaches this point commits nothing.
-    if (m_table.dropRef(slot)) {
+    // a grant that never reaches this point commits nothing.  In private-FIFO
+    // mode the slot belongs to THIS branch alone, so the send frees it with
+    // no reference counting and no dependence on the sibling branches.
+    if (privateFifo()) {
+        br.fifo.pop_front();
+        m_slot_data[slot] = nullptr;
+        freeSlot(slot);
+        delete src;
+    } else if (m_table.dropRef(slot)) {
         // Clear the mapping together with the entry: the slot is free to be
         // recycled for a later flit index immediately.
         pkt.slot_of_flit[idx] = -1;
@@ -386,19 +517,34 @@ MulticastUnit::abandonBranch(int pkt_idx, int br_idx)
     // Drop this branch's reference on every flit it will never send.  Flits
     // that have not arrived yet are covered by liveBranches() at store time,
     // so the entry they create will start without this reference.
-    for (uint32_t idx = br.read_index; idx < pkt.length; idx++) {
-        const int slot = pkt.slot_of_flit[idx];
-        if (slot < 0)
-            continue;
-        assert(m_slot_data[slot] != nullptr);
-        m_stats.buffer_refcount_updates++;
-        if (m_table.dropRef(slot)) {
-            pkt.slot_of_flit[idx] = -1;
+    if (privateFifo()) {
+        // Private FIFOs hold this branch's OWN copies: dropping them touches
+        // no sibling and frees nothing the packet still needs.
+        while (!br.fifo.empty()) {
+            const int slot = br.fifo.front();
+            br.fifo.pop_front();
+            assert(m_slot_data[slot] != nullptr);
             delete m_slot_data[slot];
             m_slot_data[slot] = nullptr;
+            freeSlot(slot);
+            m_tap_flits_dropped++;
+            m_stats.tap_flits_dropped++;
         }
-        m_tap_flits_dropped++;
-        m_stats.tap_flits_dropped++;
+    } else {
+        for (uint32_t idx = br.read_index; idx < pkt.length; idx++) {
+            const int slot = pkt.slot_of_flit[idx];
+            if (slot < 0)
+                continue;
+            assert(m_slot_data[slot] != nullptr);
+            m_stats.buffer_refcount_updates++;
+            if (m_table.dropRef(slot)) {
+                pkt.slot_of_flit[idx] = -1;
+                delete m_slot_data[slot];
+                m_slot_data[slot] = nullptr;
+            }
+            m_tap_flits_dropped++;
+            m_stats.tap_flits_dropped++;
+        }
     }
 
     br.abandoned = true;
@@ -475,6 +621,12 @@ MulticastUnit::collateStats()
 }
 
 void
+MulticastUnit::noteFifoStall()
+{
+    m_stats.fifo_full_stall_cycles++;
+}
+
+void
 MulticastUnit::MCStats::regStats(const std::string& prefix)
 {
     packets_received.name(prefix + ".multicast_packets_received");
@@ -499,6 +651,7 @@ MulticastUnit::MCStats::regStats(const std::string& prefix)
     tap_flits_dropped.name(prefix + ".multicast_tap_flits_dropped");
     buffer_high_watermark.name(prefix + ".multicast_buffer_high_watermark");
     buffer_occupancy_avg.name(prefix + ".multicast_buffer_occupancy_avg");
+    fifo_full_stall_cycles.name(prefix + ".multicast_fifo_full_stall_cycles");
 }
 
 void

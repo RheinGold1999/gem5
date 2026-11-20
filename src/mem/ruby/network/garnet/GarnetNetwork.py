@@ -155,6 +155,19 @@ class GarnetNetwork(RubyNetwork):
         "full_packet",
         "router_in_network: admission policy (v1 supports full_packet only)",
     )
+    multicast_fork_mode = Param.String(
+        "shared",
+        "router_in_network: fork storage mode -- 'shared' (one copy per flit "
+        "with per-branch refcounts; an entry is freed only when every branch "
+        "has sent it = a join) or 'private' (each branch owns an independent "
+        "FIFO of its own flit copies, so a send frees only its own slot and no "
+        "fork entry has a conjunction release) ",
+    )
+    multicast_branch_fifo_size = Param.UInt32(
+        0,
+        "router_in_network: private fork mode -- flits per branch FIFO "
+        "(0 = max_packet_flits, i.e. the whole packet always fits)",
+    )
 
     # ---- in-network reduction (router_in_network) ------------------------
     # Contributors of a reduction tree send payload flits stamped with
@@ -246,6 +259,12 @@ class GarnetRouter(BasicRouter):
     )
     multicast_admission_policy = Param.String(
         Parent.multicast_admission_policy, "multicast admission policy"
+    )
+    multicast_fork_mode = Param.String(
+        Parent.multicast_fork_mode, "fork storage mode: shared | private"
+    )
+    multicast_branch_fifo_size = Param.UInt32(
+        Parent.multicast_branch_fifo_size, "private fork: flits per branch FIFO"
     )
     multicast_tap_abandon_cycles = Param.UInt32(
         Parent.multicast_tap_abandon_cycles,

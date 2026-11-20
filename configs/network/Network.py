@@ -164,7 +164,7 @@ def define_options(parser):
     parser.add_argument(
         "--multicast-buffer-capacity",
         type=int,
-        default=64,
+        default=128,
         help="router_in_network: shared fork buffer entries (flits).",
     )
     parser.add_argument(
@@ -188,8 +188,28 @@ def define_options(parser):
     parser.add_argument(
         "--multicast-max-branches",
         type=int,
-        default=8,
-        help="router_in_network: max branches per multicast packet.",
+        default=32,
+        help="router_in_network: max branches resident TABLE-WIDE (sum "
+             "over all resident packets), not per packet.",
+    )
+    parser.add_argument(
+        "--multicast-fork-mode",
+        choices=["shared", "private"],
+        default="shared",
+        help="router_in_network: fork storage mode.  shared = one copy per "
+             "flit + per-branch refcounts; an entry is freed only when EVERY "
+             "branch has sent it (a join, which can close a resource cycle). "
+             "private = every branch owns an independent FIFO of its own "
+             "copies; a send frees only its own slot, so no fork entry has a "
+             "conjunction release and the XY/dateline channel order covers "
+             "all fork back-pressure.",
+    )
+    parser.add_argument(
+        "--multicast-branch-fifo-size",
+        type=int,
+        default=0,
+        help="router_in_network: private fork mode - flits per branch FIFO "
+             "(0 = max_packet_flits, so a whole packet always fits).",
     )
     parser.add_argument(
         "--multicast-flow-buffer-quota",
@@ -343,7 +363,7 @@ def init_network(options, network, InterfaceClass):
 
         network.enable_multicast = getattr(options, "enable_multicast", False)
         network.multicast_buffer_capacity = getattr(
-            options, "multicast_buffer_capacity", 64)
+            options, "multicast_buffer_capacity", 128)
         network.multicast_max_packet_flits = getattr(
             options, "multicast_max_packet_flits", 32)
         network.multicast_max_flows = getattr(
@@ -351,7 +371,11 @@ def init_network(options, network, InterfaceClass):
         network.multicast_max_packets = getattr(
             options, "multicast_max_packets", 32)
         network.multicast_max_branches = getattr(
-            options, "multicast_max_branches", 8)
+            options, "multicast_max_branches", 32)
+        network.multicast_fork_mode = getattr(
+            options, "multicast_fork_mode", "shared")
+        network.multicast_branch_fifo_size = getattr(
+            options, "multicast_branch_fifo_size", 0)
         network.multicast_flow_buffer_quota = getattr(
             options, "multicast_flow_buffer_quota", 0)
         network.multicast_max_outstanding_flits = getattr(

@@ -108,6 +108,8 @@ Router::Router(const Params &p)
     mp.buffer_read_ports = p.multicast_buffer_read_ports;
     mp.admission_policy = p.multicast_admission_policy;
     mp.tap_abandon_cycles = p.multicast_tap_abandon_cycles;
+    mp.fork_mode = p.multicast_fork_mode;
+    mp.branch_fifo_size = p.multicast_branch_fifo_size;
     m_multicast_unit = std::make_unique<MulticastUnit>(this, mp);
 
     ReductionParams rp;
@@ -142,6 +144,25 @@ Router::Router(const Params &p)
     fatal_if(p.trace_tap_branch && !p.enable_multicast,
              "trace_tap_branch requires enable_multicast: the tap copy is an "
              "extra LOCAL branch of the fork buffer");
+
+    // Private-fork safety envelope.  A branch FIFO shorter than the longest
+    // packet can fill mid-packet; the arriving flit then waits until EVERY
+    // branch FIFO has a free slot, which is a (bounded) conjunction across
+    // branches again -- the very structure private mode removes.  Measured at
+    // vcs_per_vnet=1 this closes a cycle (7 of 8 dense windows froze), while
+    // any size >= multicast_max_packet_flits never stalls (all 8 pass).
+    const int fifo = p.multicast_branch_fifo_size > 0 ?
+                     (int)p.multicast_branch_fifo_size :
+                     (int)p.multicast_max_packet_flits;
+    warn_if(m_id == 0 && p.enable_multicast &&
+            p.multicast_fork_mode == "private" &&
+            fifo < (int)p.multicast_max_packet_flits,
+            "multicast private fork mode with branch_fifo_size=%d < "
+            "max_packet_flits=%d: a branch FIFO can fill mid-packet and the "
+            "arrival then waits for ALL branch FIFOs (a bounded conjunction); "
+            "this has been measured to deadlock at vcs_per_vnet=1.  Prefer "
+            "branch_fifo_size >= max_packet_flits (0 = auto).",
+            fifo, (int)p.multicast_max_packet_flits);
 }
 
 void

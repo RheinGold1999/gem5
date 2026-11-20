@@ -17,6 +17,13 @@
  *     flow quota and the max-packet-length limit are all checked first, so a
  *     failure leaves no partial reservation behind (the head then stays in
  *     the input VC and upstream credit is NOT returned).
+ *
+ * NOTE (per-branch-private-FIFO mode): the table is also usable as a pure
+ * reservation accountant.  `admitUnits()` reserves `units` capacity units for
+ * a packet of `packet_flits` real flits; MulticastUnit then keeps its own
+ * per-branch FIFO slot lists instead of calling store()/dropRef().  In that
+ * mode m_used stays 0 and the whole reservation is returned by
+ * releasePacket().
  */
 
 #ifndef __MEM_RUBY_NETWORK_GARNET_ROUTER_IN_NETWORK_FORKBUFFERTABLE_HH__
@@ -109,15 +116,28 @@ class ForkBufferTable
     admit(uint32_t flow, uint32_t flits, int branches, int inport, int vc,
           int &packet)
     {
+        return admitUnits(flow, flits, flits, branches, inport, vc, packet);
+    }
+
+    // `units` = capacity units reserved by this packet, `packet_flits` = the
+    // packet's real flit count (only checked against max_packet_flits; its
+    // per-flit entries are NOT indexed by this call).  The two differ in the
+    // per-branch-private-FIFO mode: the packet streams L flits but reserves
+    // branches*min(L, S) slots (every live branch FIFO gets its own copy of
+    // every flit it will send).
+    McAdmitResult
+    admitUnits(uint32_t flow, uint32_t units, uint32_t packet_flits,
+               int branches, int inport, int vc, int &packet)
+    {
         packet = -1;
-        if (flits == 0 || (int)flits > m_max_packet_flits) {
+        if (packet_flits == 0 || (int)packet_flits > m_max_packet_flits) {
             return McAdmitResult::BadPacketLength;
         }
         if (branches <= 0) {
             return McAdmitResult::NoBranch;
         }
         if (m_max_outstanding > 0 &&
-                (long long)flits * branches > m_max_outstanding) {
+                (long long)units * branches > m_max_outstanding) {
             return McAdmitResult::TooManyOutstanding;
         }
         int fslot = -1;
@@ -138,16 +158,16 @@ class ForkBufferTable
                 return McAdmitResult::NoFlowSlot;
             }
             // A new flow gets its own quota; a finite default is enforced.
-            if (m_flow_quota > 0 && flits > (uint32_t)m_flow_quota) {
+            if (m_flow_quota > 0 && (int)units > m_flow_quota) {
                 return McAdmitResult::FlowQuota;
             }
         } else {
             const uint32_t quota = m_flows[fslot].quota;
-            if (quota > 0 && m_flows[fslot].used + flits > quota) {
+            if (quota > 0 && m_flows[fslot].used + units > quota) {
                 return McAdmitResult::FlowQuota;
             }
         }
-        if (m_used + m_reserved + (int)flits > m_capacity) {
+        if (m_used + m_reserved + (int)units > m_capacity) {
             return McAdmitResult::NoEntries;
         }
         if (m_active_packets >= (int)m_packets.size()) {
@@ -167,7 +187,7 @@ class ForkBufferTable
             m_flows[fslot].packets = 0;
             m_active_flows++;
         }
-        m_flows[fslot].used += flits;
+        m_flows[fslot].used += units;
         m_flows[fslot].packets++;
 
         for (int i = 0; i < (int)m_packets.size(); i++) {
@@ -181,13 +201,13 @@ class ForkBufferTable
         p = PacketCtx();
         p.valid = true;
         p.flow = flow;
-        p.length = flits;
-        p.reserved = flits;
+        p.length = units;
+        p.reserved = units;
         p.branches = branches;
         p.inport = inport;
         p.vc = vc;
-        p.entries.assign(flits, -1);
-        m_reserved += flits;
+        p.entries.assign(units, -1);
+        m_reserved += units;
         m_active_packets++;
         m_active_branches += branches;
         return McAdmitResult::Admitted;

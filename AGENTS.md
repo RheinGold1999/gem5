@@ -110,9 +110,12 @@ Everything outside the network is intentionally ideal or minimal:
 | `src/mem/ruby/network/garnet/` | instrumented stats (router residence, flit lifetime, network-part quantiles; src-NI door states `ni_src_{idle,xfer,busy}_cycles` + `ni_src_backlog_msgs` per (NI, vnet) — BUSY = no free out VC = credit backpressure, the saturation-at-the-door probe; idle+xfer+busy = run cycles ±1; analyzed FIRST in the report as per-router XFER/BUSY/IDLE matrices (one per vnet × controller kind, active-door aggregate + top-BUSY/backlog lists follow) |
 | `src/mem/ruby/network/Network.cc` | flit-sizing rule (see above) |
 | `perf_analysis/analyze_mesh_bw.py` | `stats.txt` → per-router bandwidth/latency report |
+| `docs/multicast-engine-spec.md` | **RTL/technology-neutral spec of the in-router multicast (fork) engine**: signals, tables, FSMs, cycle rules, owed-bitmask refcount, unified output arbitration, `CAP ≥ 3–4 × L_MAX` sizing rule, invariants/assertions, test plan (gem5 mapping only in an informative appendix) — English principle/flow overview in `docs/multicast-engine-overview-en.md` |
 | `traffic/trace/noc-trace-4x6-xy/` | **default trace for trace replay** (`--synthetic=trace`): global row-then-col (XY) windows `s{1,4}-layer-{a,b}` + compiled `_plan/`; authoritative spec + baseline in `trace-replay-spec.md` (frozen premise: F17) |
 | `traffic/trace/noc-trace-4x6/` | **legacy (col-first) trace — historical comparison only** (see the frozen rule in §2); its `trace-replay-spec.md` documents the legacy windows and stays the reference for reproducing them |
 | `tools/trace_plan/compile_trace_plan.py` | plan compiler: EXACT reconciliation vs `links.csv`/`summary.json`, F16 edge classification, **F17 XY gate (default on)**, dateline/single-class CDG checks |
+| `tools/trace_plan/scale_trace_window.py` | dense-window generator (`s4` → `s8/s16/s32`, replicate/byte-scale rules, fan-out chunking at `--mcast-max-bytes`, default 2048 B) |
+| `tools/run_dense_trace.sh` | canonical dense-window runner (`TAP=branch` default / `copybuf`; copybuf writes to `dense_<win>-copybuf`) |
 | `traffic_tables/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
 | `extras/aigcic_sc/` | SystemC/TLM demo master IP (`sc_master.hh/cc`, `AigcicScMaster.py`); build with `EXTRAS=extras/aigcic_sc` |
 | `configs/example/aigcic_sc_demo.py` | Pattern-A SystemC demo: SC master → `TlmToGem5Bridge` → RubySequencer → NoC |
@@ -146,6 +149,13 @@ python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1
     --trace-plan=traffic/trace/noc-trace-4x6-xy/s1-layer-a/_plan/plan.txt \
     --trace-repeat=1 --sim-cycles=8000000 \
     --trace-event-log log/aigcic_noc/trace/xy_s1-layer-a/events.txt
+# dense windows s8/s16/s32 (see §6; fan-out packets capped at 2048 B)
+python3 tools/trace_plan/scale_trace_window.py \
+    --base traffic/trace/noc-trace-4x6-xy/s4-layer-a --target-s 16 \
+    --out traffic/trace/noc-trace-4x6-xy/s16-layer-a
+python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s16-layer-a
+bash tools/run_dense_trace.sh s16-layer-a        # TAP=copybuf OUT=...s16-layer-a-copybuf for the sensitivity column
+
 python3 tools/trace_plan/reconcile_event_log.py \
     log/aigcic_noc/trace/xy_s1-layer-a/events.txt \
     traffic/trace/noc-trace-4x6-xy/s1-layer-a
@@ -297,14 +307,18 @@ multicast-off reference numbers cannot be reproduced from this build.
 Current numbers (driver defaults `vcs_per_vnet=2`, `router_latency=2`,
 `--enable-multicast`, tap shape **`branch`** — see below), all four windows:
 reconcile A–F PASS, per-link flits EXACT (13 633 / 11 920 / 47 636 / 42 904),
-0 admission failures, 0 abandoned branches:
+0 abandoned branches. Re-taken 2025-11-20 at the new engine defaults
+(`multicast_buffer_capacity=128` / `multicast_max_branches=32`, §11.8):
+s1 and s4-a replay bit-identically (they had 0 admission failures under the
+old 64/8 defaults); s4-layer-b branch had 2 refusals under the old defaults
+and now replays clean at 5 928 000 (was 5 927 000):
 
 | window | branch (default) | copybuf |
 |---|---|---|
 | s1-layer-a | 2 131 000 | 2 156 000 |
 | s1-layer-b | 1 821 000 | 1 819 000 |
 | s4-layer-a | 6 502 000 | 6 439 000 |
-| s4-layer-b | 5 927 000 | 5 891 000 |
+| s4-layer-b | 5 928 000 | 5 891 000 |
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
@@ -366,6 +380,80 @@ drains a parallel FIFO.
 `tap-shadow-fifo-design.md` holds the (unapproved) deeper fix that would
 remove the copy-vs-primary leg coupling itself (router-internal per-VC copy
 queue, 5 120 B/router at vcs=2).
+
+**Dense windows `s8/s16/s32-layer-{a,b}` (2025-11-18).** Generated from
+`s4` by `tools/trace_plan/scale_trace_window.py --base <s4 window>
+--target-s {8,16,32} --out <window>` (rules: replicate `A16`/`M07`/`M08` and
+the `M05` unicast legs, scale every other op's per-hop bytes, split fan-out
+payloads to `--mcast-max-bytes`, default **2048 B = 16 flits**). Link bytes
+scale exactly ×k (s8 ×2, s16 ×4, s32 ×8); `lclock_max` is unchanged
+(392/339); rule-b injection occupancy `r0c5` = 121/238/473% (a) and
+136/268/534% (b).
+
+Canonical runner: `tools/run_dense_trace.sh <window>` (`TAP=branch` default,
+`TAP=copybuf` for the sensitivity column — write it to
+`OUT=log/aigcic_noc/trace/dense_<win>-copybuf`, never the same dir as the
+branch column; `SIM_CYCLES=200000000`). Reference makespans
+(vcs_per_vnet=2, repeat=1, engine defaults `multicast_buffer_capacity=128`
+/ `multicast_max_branches=32` since 2025-11-20 — see the root-cause note
+below), all validated (reconcile A–F PASS, per-link flits EXACT, lossless):
+
+| window | branch (default) | copybuf | per-link flits |
+|---|---|---|---|
+| s4-layer-a | 6 502 000 | 6 439 000 | 47 636 |
+| s4-layer-b | 5 928 000 | 5 891 000 | 42 904 |
+| s8-layer-a | 11 709 000 | 11 590 000 | 94 562 |
+| s8-layer-b | 10 857 000 | 10 777 000 | 85 504 |
+| s16-layer-a | 22 997 000 | 22 990 000 | 188 485 |
+| s16-layer-b | 20 693 000 | 21 271 000 | 170 775 |
+| s32-layer-a | 43 881 000 | 43 063 000 | 376 589 |
+| s32-layer-b | 40 975 000 | 41 848 000 | 341 325 |
+
+(copybuf reproduces the old-default table bit-for-bit — zero admission
+failures in that shape, so the raised limits change nothing; s4-a branch is
+bit-identical too. Old-default (branches=8/capacity=64) branch numbers are
+kept in spec §11.7 and `log/aigcic_noc/trace/dbg_s32b/old_br8cap64/`.)
+
+Dense-window finding (spec §11.7): `multicast_max_packet_flits=32` is only
+the hard admission cap — the usable cap is set by
+`multicast_buffer_capacity` + `full_packet` atomic reservation, so packets
+near the hard cap leave room for only ~2 residents and the third waits HOL;
+at ≥s16 density the reservations stop draining and the port wedges (missing
+`WINDOW_DONE`, `multicast_admission_failures` in the 10^5 while
+`admitted==completed`, `active_packets/branches` stuck at 2/4). Hence the
+2048 B fan-out cap.
+
+s32-layer-b branch deadlock ROOT CAUSE (spec §11.8, 2025-11-20): NOT the
+Local-out-VC tap coupling — the binders were `multicast_max_branches=8`
+(a TABLE-WIDE cap on resident fork-buffer branches; plan-side demand at the
+freeze reached 18 branches at r1c2) plus `multicast_buffer_capacity=64`
+(residency turnover). full_packet refusal keeps the head flit in the input
+VC without returning credit, closing an "input VC → fork-table reservation
+→ out-VC → next input VC" cycle across the column SCC that the XY/dateline
+flit-level channel order does not cover. Fix = default raise to 128/32 in
+`configs/network/Network.py` (measured minimum: branches≥12 ∧ capacity≥128;
+no code change). Probe discipline: a deadlocked run with a raised
+`--garnet-deadlock-threshold` does NOT panic and exits 0 — judge by last
+event tick + ARRIVE count, never by exit code. Nonzero
+`multicast_admission_failures` alone is normal backpressure (retries):
+`admitted == completed` and `tap_flits_dropped == 0` mean lossless.
+
+Fork storage modes (2025-11-20, branch `private-fifo-fork`):
+`--multicast-fork-mode=private` (spec §12.4) replaces the shared buffer's
+join — one flit entry freed only when EVERY branch sent it — with a
+per-branch private FIFO: each arriving flit is copied per live branch and a
+branch's send frees only its own slot, so no fork entry has a conjunction
+release and the only new wait edge (branch FIFO full -> input VC holds the
+flit, no credit) vanishes when `S >= max_packet_flits`. vcs_per_vnet=1 scan
+(`--allow-unsafe-vcs1`, CAP=128/B_MAX=32, 8 dense windows): `S=8` (which is
+< L for the 15/16-flit dense packets) deadlocks 7/8 windows — the streaming
+hold is a bounded conjunction again, and raising CAP to 512/4096 does not
+help while copybuf taps (no LOCAL branch) pass; `S=16` and `S=0`
+(auto) pass 8/8, A–F + per-link EXACT, lossless. Makespans at vcs=1 are
+identical to `shared` on s4/s8 and ~3% faster on s32-a. Private mode does
+NOT fix the br=8/cap=64 s32-b deadlock (freeze 4 153 000) — admission
+refusal still pins the head, so §12.2 sizing and the 128/32 defaults stay
+mandatory; default fork mode remains `shared`.
 
 ## 7. Planned next steps
 

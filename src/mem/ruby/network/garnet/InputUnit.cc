@@ -214,6 +214,18 @@ InputUnit::inNetPreConsume()
     // the shared fork buffer (branch read pointers advance independently).
     if (mu->enabled() && m_mc_packet[vc] >= 0) {
         const int pkt = m_mc_packet[vc];
+        // Private-FIFO fork mode: a branch FIFO may be full even though the
+        // packet-level reservation succeeded (the FIFOs stream the packet).
+        // Hold the flit in the input VC and return NO credit: the wait edge
+        // is then the ordinary channel (branch output port -> downstream
+        // input VC), not the fork entry's conjunction release, so the XY /
+        // dateline channel order already covers it.  Nothing is consumed, so
+        // the retry next cycle is side-effect free.
+        if (!mu->canStoreFlit(pkt)) {
+            mu->noteFifoStall();
+            m_router->schedule_wakeup(Cycles(1));
+            return true;
+        }
         m_in_link->consumeLink();
         peek->set_in_net_kind(InNetKind::Multicast);
         peek->increment_hops();
