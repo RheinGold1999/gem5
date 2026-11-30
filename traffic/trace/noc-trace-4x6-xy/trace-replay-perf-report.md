@@ -1,8 +1,9 @@
 # trace 回放性能报告 —— `noc-trace-4x6-xy`(当前默认 trace)
 
-> 报告配置:**当前默认**(2025-11-07 起):`vcs_per_vnet=2`、
+> 报告配置:**历史配置**(2025-11-07,copy-leg 时代):`vcs_per_vnet=2`、
 > `router_latency=2`、`--trace-mcast-replication=serial`、
-> `--trace-tap-real=true`(tap 副本真实穿越 Local 口)。与历史报告
+> `--trace-tap-real=true`(tap 副本真实穿越 Local 口)。该机制已删除,数字
+> 不可用当前 build 复现;当前默认见 `trace-replay-spec.md` §11.9。与历史报告
 > (`../noc-trace-4x6/trace-replay-perf-report.md`,vcs=1/latency=1/off/
 > 虚拟 tap)不可直接对比,复现历史数字需显式传旧参数(见 AGENTS.md §6)。
 

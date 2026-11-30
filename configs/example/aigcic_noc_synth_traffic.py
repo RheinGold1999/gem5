@@ -152,31 +152,51 @@ parser.add_argument(
 parser.add_argument(
     "--trace-tap-copy-mode",
     choices=["copybuf", "branch"],
-    default="branch",
+    default="copybuf",
     help="Shape of a real tap copy at the router's Local output port.  "
-         "'branch' (default): the copy rides the in-router multicast engine "
+         "'copybuf' (default): the copy is cloned into a "
+         "PER-INPUT-PORT buffer at hook time and read by the local out NI at "
+         "one flit per buffer per cycle, IN PARALLEL with the ordinary "
+         "1 flit/cycle Local port -- the copy takes no out-VC, SA grant or "
+         "credit (no-tap makespan is reproduced bit for bit), but it is "
+         "causally free accounting.  'branch': the copy rides the in-router "
+         "multicast engine "
          "as an extra LOCAL branch of the tapped packet (requires "
          "--enable-multicast): it shares the fork buffer with the other "
          "legs, then sends a real multi-flit packet through the Local output "
          "port with its own out-VC / credit / unified-arbitration turn -- "
          "the copy is a first-class packet, visible to the NI and to every "
-         "network stat.  'copybuf': the copy is cloned into a "
-         "PER-INPUT-PORT buffer at hook time and read by the local out NI at "
-         "one flit per buffer per cycle, IN PARALLEL with the ordinary "
-         "1 flit/cycle Local port -- the copy takes no out-VC, SA grant or "
-         "credit (no-tap makespan is reproduced bit for bit), but it is "
-         "causally free accounting.  Both shapes require --trace-tap-real.",
+         "network stat.  Both shapes require --trace-tap-real.",
 )
 parser.add_argument(
     "--trace-tap-copybuf-depth",
     type=int,
-    default=16,
+    default=32,
     metavar="FLITS",
     help="Depth of each per-input-port tap-copy buffer in "
-         "--trace-tap-copy-mode=copybuf (default 16 flits).  A copy that "
+         "--trace-tap-copy-mode=copybuf (default 32 flits).  A copy that "
          "finds its buffer full is dropped (counted in "
          "trace_tap_copy_buf_dropped): a pending copy never back-pressures "
          "the primary stream.",
+)
+parser.add_argument(
+    "--trace-fanout-reinject",
+    dest="trace_fanout_reinject",
+    action="store_true",
+    default=None,
+    help="Replay plan fan-outs by ejecting at the fork router and having "
+         "the owning tester re-inject every non-straight leg as its own "
+         "stream (the legacy multicast-off semantics), instead of the "
+         "in-router multicast engine.  DEFAULT ON when --enable-multicast "
+         "is off; --enable-multicast switches the fan-out to the in-router "
+         "fork engine and takes precedence.  The tap copy then takes the "
+         "copybuf shape (branch requires the engine).",
+)
+parser.add_argument(
+    "--no-trace-fanout-reinject",
+    dest="trace_fanout_reinject",
+    action="store_false",
+    help=argparse.SUPPRESS,
 )
 parser.add_argument(
     "--trace-repeat",
@@ -394,6 +414,12 @@ parser.add_argument(
     help="Only nodes in the first N rows send/receive. 0 disables. Default is 4.",
 )
 
+# NOTE: the fork-buffer/deadlock knobs already exist in
+# configs/network/Network.py and are wired there:
+#   --garnet-deadlock-threshold (raise it to let the TraceScheduler stall
+#    watchdog dump the dependency frontier before the NI panic),
+#   --multicast-buffer-capacity, --multicast-max-packet-flits.
+
 #
 # Add the ruby specific and protocol specific options
 #
@@ -424,9 +450,19 @@ parser.set_defaults(
     mem_type="SimpleMemory",
     link_width_bits=1024,
     vcs_per_vnet=2,
-    # 2-stage router pipeline: flit waits (latency-1) cycles in the input VC
+    # 3-stage router pipeline: flit waits (latency-1) cycles in the input VC
     # before SA (see InputUnit::wakeup); the pre-[A3] default was 1.
-    router_latency=2,
+    router_latency=3,
+    # NI egress pipeline: cycles a flit waits in the NI out VC after
+    # flitization before the out-link event (1 = flitization -> wire in 1
+    # cycle; 2 models a 2-stage NI). First-hop credit-loop window =
+    # L+N+3 cycles (router-hop window = L+4): keep
+    # buffers_per_data_vc >= L+N+3 for a bubble-free single-VC stream.
+    ni_out_latency=2,
+    # Per-VC input-buffer depth (credit count). 8 >= the first-hop window
+    # L+N+3 = 3+2+3 = 8, so one VC's 16-flit burst streams back-to-back
+    # with no credit-loop bubbles at the current L/N defaults.
+    buffers_per_data_vc=8,
     # 128 B data payload: with 1024-bit links a DATA/PUTX packet is
     # still exactly 1 flit (ceil(128B/128B)); the Ruby line size must
     # be raised together with it (data_msg_size <= cacheline_size).
@@ -460,17 +496,19 @@ if args.synthetic == "trace":
               "addresses target the per-node dir windows).")
     if args.cross_die_ratio > 0:
         fatal("--synthetic=trace does not model cross-die traffic.")
-    if args.trace_tap_copy_mode == "copybuf":
-        if not args.trace_tap_real:
-            fatal("--trace-tap-copy-mode=copybuf requires "
-                  "--trace-tap-real (a copy buffer holds real tap copies).")
+    # Default fan-out realization: eject + owning-tester re-inject with the
+    # multicast engine OFF and copybuf tap.  --enable-multicast switches the
+    # fan-out to the in-router fork engine and takes precedence over (the
+    # now-default) reinject.
+    if args.enable_multicast:
+        args.trace_fanout_reinject = False
+    elif args.trace_fanout_reinject is None:
+        args.trace_fanout_reinject = True
+    if args.trace_tap_real and args.trace_tap_copy_mode == "copybuf":
         if args.trace_tap_copybuf_depth < 1:
             fatal("--trace-tap-copybuf-depth=%d must be >= 1 flit.",
                   args.trace_tap_copybuf_depth)
-    if args.trace_tap_copy_mode == "branch":
-        if not args.trace_tap_real:
-            fatal("--trace-tap-copy-mode=branch requires --trace-tap-real "
-                  "(a branch carries a real copy of the tapped stream).")
+    if args.trace_tap_real and args.trace_tap_copy_mode == "branch":
         if not args.enable_multicast:
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
@@ -825,13 +863,17 @@ if args.synthetic == "trace":
     system.ruby.network.trace_plan_file = args.trace_plan
     system.ruby.network.allow_unsafe_vcs1 = args.allow_unsafe_vcs1
     system.ruby.network.trace_tap_real = args.trace_tap_real
+    # Virtual tap (--no-trace-tap-real): no copies are ever delivered, so
+    # neither shape applies -- both SimObject flags stay off and the copy
+    # mode is ignored (it only describes how a REAL copy would travel).
     system.ruby.network.trace_tap_copybuf = (
-        args.trace_tap_copy_mode == "copybuf")
+        args.trace_tap_real and args.trace_tap_copy_mode == "copybuf")
     system.ruby.network.trace_tap_branch = (
-        args.trace_tap_copy_mode == "branch")
+        args.trace_tap_real and args.trace_tap_copy_mode == "branch")
     system.ruby.network.multicast_tap_abandon_cycles = (
         args.multicast_tap_abandon_cycles)
     system.ruby.network.trace_tap_copybuf_depth = args.trace_tap_copybuf_depth
+    system.ruby.network.trace_fanout_reinject = args.trace_fanout_reinject
     system.trace_scheduler = TraceScheduler(
         plan_file=args.trace_plan,
         network=system.ruby.network,

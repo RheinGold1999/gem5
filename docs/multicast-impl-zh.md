@@ -4,6 +4,10 @@
 **如何被共享 fork buffer 接住、如何由每个分支独立发送、如何与正常流量共享出端口**。
 只讲组播;归约（reduction）是独立模块,见 `docs/multicast-reduction-router-impl.md`。
 
+> 若要按本文的设计去做 **RTL / 独立硬件实现**,请看与仿真器无关的
+> [`docs/multicast-engine-spec.md`](multicast-engine-spec.md)（信号/表/状态机/拍级规则/
+> 尺寸规则/断言/验证计划）;本文是同一机制的软件实现讲解,两者互为补充。
+
 相关代码（全部在 `src/mem/ruby/network/garnet/` 下）:
 
 | 文件 | 作用 |
@@ -21,16 +25,21 @@
 
 ## 1. 开关语义
 
-`--enable-multicast`（默认 **off**）只是让"路由器内复制"这条通路存在:
+`--enable-multicast`（默认 **off**）选择 fan-out 的复制实现;两条路径互斥:
 
-* **off**:没有任何 flit 带 `InNetKind::Multicast`,组播引擎不接收 flit、不申请出 VC、
-  不参与仲裁;每个 flit 走原生 Garnet 的 crossbar 通路。四个默认 trace 窗口的
-  makespan / 逐链路 flit 数与改动前**逐 tick 相同**,这是"关闭即原生"的硬证据。
-* **on**:只有 **trace hook 判定为 fan-out（`HookResult.copies` 非空）的包**进入
-  引擎;其余所有流量（合成流量、无 fan-out 的 trace 流、跨 die 流量）仍走原生通路。
+* **engine off（driver 默认）**：没有任何 flit 带 `InNetKind::Multicast`，组播
+  引擎不接收 flit/不申请 out-VC/不参与仲裁。带 fan-out 的 plan 仍可回放：hook
+  只改写直行/首选 continuation，fork router 负责 eject，归属 tester 通过
+  `relayLeg(...)` 重新注入其余腿（`--trace-fanout-reinject`，engine off 时
+  driver 默认打开；旧 multicast-off 语义）。tap 走 `copybuf`。
+* **engine on（可选）**：只有 **trace hook 判定为 fan-out
+  （`HookResult.copies` 非空）的包**进入引擎；其余所有流量（合成流量、
+  无 fan-out 的 trace 流、跨 die 流量）仍走原生通路。tap 可选 `branch`
+  （`copybuf` 也可）。engine on 会把 `--trace-fanout-reinject` 强制关掉，
+  两者同时设置是 fatal。
 
-也就是说开关本身不改变任何既有流量的路径,改变的只是"需要复制的那部分包"由谁复制:
-以前由 `TraceVc` + SwitchAllocator 的多 leg 复制,现在由 fork buffer + 分支完成。
+因此开关不改变既有流量的路径,只改变"需要复制的包"由谁复制;旧 copy-leg
+（`TraceVc`+SwitchAllocator 多 leg）已删除(§12)。
 
 ---
 
@@ -366,25 +375,31 @@ schedule_wakeup(Cycles(1));
 | 选项 | 默认 | 含义 |
 |---|---|---|
 | `--enable-multicast` | off | 打开组播引擎 |
-| `--multicast-buffer-capacity` | 64 | 共享 fork buffer 的 entry 数 |
+| `--multicast-buffer-capacity` | 128 | 共享 fork buffer 的 entry 数 |
 | `--multicast-max-packet-flits` | 32 | 单包 flit 上限（必须 ≤ capacity） |
 | `--multicast-max-flows` | 16 | 并发流上限 |
 | `--multicast-max-packets` | 32 | 并发 packet 上下文上限 |
-| `--multicast-max-branches` | 8 | 并发分支描述符上限 |
+| `--multicast-max-branches` | 32 | 全表驻留分支上限（不是每包上限） |
 | `--multicast-flow-buffer-quota` | 0 | 每流配额（0 = 整个 buffer） |
 | `--multicast-max-outstanding-flits` | 0 | `flits×branches` 上限（0 = 不限） |
 | `--multicast-buffer-read-ports` | 1 | v1 保留（每分支每拍 1 flit） |
 | `--multicast-admission-policy` | full_packet | v1 只支持 `full_packet`,其它值 fatal |
+
+fan-out 实现选择:engine off → driver 默认 `--trace-fanout-reinject` on;
+engine on → reinject 强制 off。tap 默认 `copybuf`(depth 32),`branch` 仅
+engine on。
 
 额外的硬性检查（`Router` 构造时）:
 
 * `--enable-multicast` 要求 **`--vcs-per-vnet >= 2`**(已经没有任何 VC class 映射;
   分支取该 vnet 的一个空闲 out-VC,不能与主流的唯一 VC 共用)。`--allow-unsafe-vcs1`
   只为死锁分析保留。
-* `--enable-multicast` 只允许 `--trace-tap-copy-mode=copybuf|branch`。
-  旧的 serial/parallel 复制以及 perflit/packet/`--trace-tap-bw` 已经从本分支删除
-  (见 §12):fan-out 只由 router 内的组播引擎实现,因此带 fan-out 的 plan 在
-  关闭 `--enable-multicast` 时会直接在 plan 加载期 fatal。
+* tap 形状只有 `--trace-tap-copy-mode=copybuf|branch`；`branch` 要求
+  `--enable-multicast`，`copybuf` 两种 engine 状态都可用。旧的 serial/parallel
+  复制以及 perflit/packet/`--trace-tap-bw` 已删除(见 §12)。
+* `--enable-multicast` 与 `--trace-fanout-reinject` 互斥(engine on 会把
+  reinject 强制关掉);带 fan-out 的 plan 只在两者都未设置时才在加载期 fatal。
+  默认 engine off 且 reinject on，所以带 fan-out 的 plan 可直接回放。
 * `--enable-reduction` 必须给 `--reduction-tree-config`,否则 driver fatal
   （没有树就没有任何端口能成为贡献者,打开等于静默无效）。
 
@@ -493,19 +508,21 @@ g++ -std=c++17 -O2 -I src -o /tmp/t_fork tests/router_in_network/test_fork_buffe
 
 ### 9.2 trace replay（默认 trace `noc-trace-4x6-xy`,repeat=1）
 
-组播引擎是本版本**唯一**的复制路径:带 fan-out 的 plan 在关闭
-`--enable-multicast` 时会 fatal,所以旧的"关闭态"参考列不再可跑。
+fan-out 默认由 engine off 的 eject+tester reinject 实现(§1/§6);组播引擎
+是 engine-on 的可选路径。下表两列均为 **engine on**(旧配置 vcs=2 /
+router_latency=2),不是当前 driver 默认；当前默认的数字尚未重新测量。
 
-| 窗口 | 默认（branch） | copybuf | reconcile | 逐链路 flit |
+| 窗口 | branch（engine on） | copybuf | reconcile | 逐链路 flit |
 |---|---|---|---|---|
 | s1-layer-a | 2 131 000 | 2 156 000 | A–F PASS | EXACT（13633） |
 | s1-layer-b | 1 821 000 | 1 819 000 | A–F PASS | EXACT（11920） |
 | s4-layer-a | 6 502 000 | 6 439 000 | A–F PASS | EXACT（47636） |
-| s4-layer-b | 5 927 000 | 5 891 000 | A–F PASS | EXACT（42904） |
+| s4-layer-b | 5 928 000 | 5 891 000 | A–F PASS | EXACT（42904） |
 
-默认 tap 形状为 **`branch`**:tap 拷贝是组播引擎的**一等包**(fork buffer →
-Local out-VC → Local 口 → NI),因此它出现在网络统计和 Local 链路计数里;
-`copybuf` 作为可选的“无因果开销”口径保留,用于复现无 tap 时序。
+当前 driver 默认 tap 形状是 **`copybuf`**(engine off + reinject,depth 32);
+上表两列均为 **engine on** 的参考:branch 拷贝是组播引擎的**一等包**
+(fork buffer → Local out-VC → Local 口 → NI),因此它出现在网络统计和 Local
+链路计数里;copybuf 仍作为“无因果开销”口径,用于复现无 tap 时序。
 
 **流水线对齐**:fork buffer 的读出尊重 router 流水线——存入的 flit 在
 `到达拍 + pipe_stages-1` 才对分支可读（`McPacketState::flit_ready_cycle`,
@@ -535,12 +552,13 @@ Local out-VC → Local 口 → NI),因此它出现在网络统计和 Local 链�
 4. **fan-out 计划来自 trace hook**:没有 trace plan（纯合成流量）时不会有
    `HookResult.copies`,组播引擎即使打开也不会被触发。要让合成流量产生 fan-out,
    需要在网络层协议/Tester 里显式构造 `MulticastRoute`。
-5. **本地 tap 拷贝只有两种实现**:默认 `branch`(拷贝作为被 tap 包的
-   **额外 LOCAL 分支**走组播引擎,共享 fork buffer,真正以多 flit 包从
-   Local 口发出,占用自己的 out-VC/credit/统一仲裁)与可选的 `copybuf`
-   (hook 时克隆进 input 端口自己的 FIFO,不占 Local 口/out-VC/credit)。
-   旧的 perflit/packet/`--trace-tap-bw` 已删除(见 §12)。流水线对齐后两者
-   相差在 ±1.2% 内(见 §9.2/§11),剩下的差异就是真实 tap 传输代价。
+5. **本地 tap 拷贝只有两种实现**:默认 `copybuf`(engine off 时的 driver
+   默认;hook 时克隆进 input 端口自己的 FIFO,不占 Local 口/out-VC/credit)
+   与可选的 `branch`(需 engine on;拷贝作为被 tap 包的额外 LOCAL 分支走
+   组播引擎,共享 fork buffer,真正以多 flit 包从 Local 口发出,占用自己的
+   out-VC/credit/统一仲裁)。旧的 perflit/packet/`--trace-tap-bw` 已删除
+   (见 §12)。流水线对齐后两者相差在 ±1.2% 内(见 §9.2/§11),剩下的差异
+   就是真实 tap 传输代价。
 6. **只有 LOCAL 分支可被放弃**:`--multicast-tap-abandon-cycles`(默认 0
    = 永不放弃,即拷贝无损;N>0 才选择有损)到期后丢弃该 tap 分支尚未发出的引用;网络内分支永不丢弃,
    因此 trace 的 fan-out 永远完整。放弃是唯一的“有损”路径(有统计计数)。
@@ -611,7 +629,8 @@ Local 口。`branch` 是保真形状(拷贝是真实网络流量,NI 与全部统
 
 ## 12. 旧复制方式的删除(serial/parallel、perflit、packet、tap-bw)
 
-本分支只保留"router 内组播引擎"一种 fork 方式。删除的内容:
+本分支保留两种互斥的 fan-out 实现:默认 eject + tester reinject,以及可选的
+router 内组播引擎。删除的是旧 copy-leg 机制:
 
 * `TraceReplay` 的 class 映射(`cls_row`/`cls_col`)以及 allocator 里所有
   `HookResult.copies` 的 copy-leg 消费者;`hr.copies` 现在只承载引擎分支

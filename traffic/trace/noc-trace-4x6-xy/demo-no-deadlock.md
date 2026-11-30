@@ -1,6 +1,7 @@
 # 演示记录:serial 复制 + tap 真实化下的多方向并发流动(供死锁讨论)
 
-> 配置:`--vcs-per-vnet=2 --router-latency=1 --trace-mcast-replication=serial`
+> **历史记录(不可复现)**:copy-leg `--trace-mcast-replication` 已删除。
+> 配置(当时):`--vcs-per-vnet=2 --router-latency=1 --trace-mcast-replication=serial`
 > `--trace-tap-real=true`(默认),窗口 s1-layer-a,repeat=1。
 > 结果:正常完成(2 137 000 ticks),无死锁;逐链路 flit 与 `links.csv` 76 条
 > 零差异;`reconcile_event_log.py` A–F 全 PASS。

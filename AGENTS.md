@@ -139,9 +139,10 @@ scons build/NULL_AIGCIC_NOC/gem5.opt -j <N>
 python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/mesh_4x6/<scenario>/stats.txt
 
 # trace replay (DEFAULT trace = noc-trace-4x6-xy; plan must be compiled first,
-# CDG / reconciliation / F17 all fatal on failure).  Optional in-router
-# multicast replication: --trace-mcast-replication={off,serial,parallel}
-# (default off; only same-axis fan-outs are replicated -- see the spec §11.6)
+# CDG / reconciliation / F17 all fatal on failure).  Fan-out realization:
+# default engine off -> eject + owning-tester reinject (--trace-fanout-reinject);
+# opt-in in-router fork engine via --enable-multicast (requires vcs_per_vnet>=2).
+# Tap default copybuf (depth 32); branch requires the engine.  See spec §11.9.
 python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s1-layer-a
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/trace/xy_s1-layer-a \
     configs/example/aigcic_noc_synth_traffic.py \
@@ -285,6 +286,11 @@ range, NI queueing explaining all system-latency differences. Any change
 to defaults (link width, payload, outstanding, DRAM model, mesh) must be
 compared against it, and §6 updated if the baseline moves.
 
+NOTE (2025-11-30): the VC and cross-die sweeps below were measured under the
+pre-change driver defaults (`router_latency=2`, `ni_out_latency=1`,
+`buffers_per_data_vc=4`). The working-tree defaults are now 3/2/8; the
+numbers remain the historical reference until a current-default re-take.
+
 Cross-die sweep baseline (README-NOC.md §6.4, VC=2, ideal D2D/DRAM):
 throughput 0.430/0.452/0.475/0.410/0.262 pkts/cyc/node for cross-die
 share 0/10/20/30/50%, peak at ~20%; bottleneck = the row E/W corridors
@@ -295,17 +301,27 @@ around columns 1-3 plus the funnel dir's single response-injection port
 **Trace-replay baseline (default trace `noc-trace-4x6-xy`, repeat=1,
 XY turn mode — the current reference).**
 
-This build has exactly ONE replication mechanism: the in-router multicast
-engine. A fan-out in the plan is realized by `MulticastUnit` (fork buffer +
-independent branches); the legacy copy-leg replication
-(`--trace-mcast-replication=serial|parallel`), the `perflit`/`packet` tap
-shapes and `--trace-tap-bw` are GONE. Consequence: a plan containing a
-fan-out with `--enable-multicast` off now **fatals at load** ("in-router
-fork is the only multicast replication in this build"), so the old
-multicast-off reference numbers cannot be reproduced from this build.
+Fan-out replay has TWO mutually exclusive realizations; the legacy copy-leg
+replication (`--trace-mcast-replication=serial|parallel`), the
+`perflit`/`packet` tap shapes and `--trace-tap-bw` are GONE:
 
-Current numbers (driver defaults `vcs_per_vnet=2`, `router_latency=2`,
-`--enable-multicast`, tap shape **`branch`** — see below), all four windows:
+* **engine off (driver default)**: eject + owning-tester re-inject
+  (`--trace-fanout-reinject`, auto-on whenever `--enable-multicast` is off).
+  The hook rewrites only the straight/primary continuation and
+  `TraceReplay::onArrival()` emits every other continuation through
+  `m_scheduler->relayLeg(...)`, i.e. the fork router ejects and its tester
+  re-injects each leg as its own stream (legacy multicast-off semantics).
+* **engine on (opt-in)**: `MulticastUnit` fork buffer + independent
+  branches; no tester leg injection for that fan-out.
+
+The two are mutually exclusive (fatal if both are set). A plan containing a
+fan-out now fatals at load only when NEITHER is set; the old copy-leg
+multicast-off reference numbers remain historical.
+
+Engine-on branch reference (measured with `vcs_per_vnet=2`,
+`router_latency=2`, `buffers_per_data_vc=4`, `ni_out_latency=1`,
+`--enable-multicast`, tap shape **`branch`** — the pre-change driver
+defaults), all four windows:
 reconcile A–F PASS, per-link flits EXACT (13 633 / 11 920 / 47 636 / 42 904),
 0 abandoned branches. Re-taken 2025-11-20 at the new engine defaults
 (`multicast_buffer_capacity=128` / `multicast_max_branches=32`, §11.8):
@@ -313,12 +329,20 @@ s1 and s4-a replay bit-identically (they had 0 admission failures under the
 old 64/8 defaults); s4-layer-b branch had 2 refusals under the old defaults
 and now replays clean at 5 928 000 (was 5 927 000):
 
-| window | branch (default) | copybuf |
+| window | branch (engine on) | copybuf |
 |---|---|---|
 | s1-layer-a | 2 131 000 | 2 156 000 |
 | s1-layer-b | 1 821 000 | 1 819 000 |
 | s4-layer-a | 6 502 000 | 6 439 000 |
 | s4-layer-b | 5 928 000 | 5 891 000 |
+
+The CURRENT working-tree driver defaults are different: `router_latency=3`,
+`ni_out_latency=2`, `buffers_per_data_vc=8`, `vcs_per_vnet=2`,
+`--enable-multicast` OFF + `--trace-fanout-reinject` ON, tap **`copybuf`**
+with `--trace-tap-copybuf-depth=32`. The current-default replay numbers have
+not been re-taken; the table above (and the dense tables below, whose runner
+still passes `--enable-multicast`) is the engine-on reference, not the
+driver-default column.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
@@ -349,9 +373,11 @@ classes still existed and is kept in
 `docs/multicast-reduction-router-impl.md` §6.1 as evidence, not a proof.
 
 Tap delivery (`--trace-tap-real`, default true) — two shapes,
-`--trace-tap-copy-mode`:
+`--trace-tap-copy-mode` (driver default **`copybuf`**,
+`--trace-tap-copybuf-depth=32`; `branch` is opt-in and requires
+`--enable-multicast`):
 
-* `branch` (**default**): the copy rides the in-router multicast engine as
+* `branch` (opt-in): the copy rides the in-router multicast engine as
   an extra LOCAL branch of the tapped packet. It shares the fork buffer (no
   per-input-port FIFO), is admitted together with the packet, owns a real
   Local out-VC while sending and takes a normal unified-arbitration turn, so
@@ -362,13 +388,13 @@ Tap delivery (`--trace-tap-real`, default true) — two shapes,
   (`multicast_tap_branch_abandoned` / `multicast_tap_flits_dropped`). A
   branch that owns an out-VC is never abandoned (Garnet frees the VC only
   via the downstream TAIL free-signal). Requires `--enable-multicast`.
-* `copybuf` (opt-in, `--trace-tap-copybuf-depth=16`): the copy is cloned at
+* `copybuf` (driver default, `--trace-tap-copybuf-depth=32`): the copy is cloned at
   hook time into the FIFO of the input port the stream arrived on, takes no
   out-VC / SA grant / credit, and is drained by the local out NI at one flit
   per buffer per cycle in parallel with the ordinary Local port. A full FIFO
   drops (counted), never back-pressures the primary. It is causally free
   accounting: with `--trace-tap-copybuf-depth=1` (34 copies dropped) the
-  event stream and makespan are identical to depth=16, i.e. this shape
+  event stream and makespan are identical to the default depth, i.e. this shape
   reproduces no-tap timing bit for bit but does not model the copy as
   network traffic.
 
@@ -390,15 +416,18 @@ scale exactly ×k (s8 ×2, s16 ×4, s32 ×8); `lclock_max` is unchanged
 (392/339); rule-b injection occupancy `r0c5` = 121/238/473% (a) and
 136/268/534% (b).
 
-Canonical runner: `tools/run_dense_trace.sh <window>` (`TAP=branch` default,
-`TAP=copybuf` for the sensitivity column — write it to
+Canonical runner: `tools/run_dense_trace.sh <window>` passes
+`--enable-multicast` explicitly and defaults to `TAP=branch` (the engine-on
+reference column, NOT the driver default); `TAP=copybuf` is the sensitivity
+column — write it to
 `OUT=log/aigcic_noc/trace/dense_<win>-copybuf`, never the same dir as the
-branch column; `SIM_CYCLES=200000000`). Reference makespans
-(vcs_per_vnet=2, repeat=1, engine defaults `multicast_buffer_capacity=128`
+branch column; `SIM_CYCLES=200000000`. Reference makespans (engine on,
+vcs_per_vnet=2, repeat=1, engine defaults `multicast_buffer_capacity=128`
 / `multicast_max_branches=32` since 2025-11-20 — see the root-cause note
-below), all validated (reconcile A–F PASS, per-link flits EXACT, lossless):
+below; measured under the pre-change driver latency/buffer defaults), all
+validated (reconcile A–F PASS, per-link flits EXACT, lossless):
 
-| window | branch (default) | copybuf | per-link flits |
+| window | branch (engine on) | copybuf | per-link flits |
 |---|---|---|---|
 | s4-layer-a | 6 502 000 | 6 439 000 | 47 636 |
 | s4-layer-b | 5 928 000 | 5 891 000 | 42 904 |

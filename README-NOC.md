@@ -524,8 +524,10 @@ fire-and-forget write change (back then every access fetched AND wrote
 back, ≈4 msgs/access). That behavior is no longer reachable via flags —
 treat these numbers as historical. Current semantics: R and W both cost
 2 msgs/access; with the default 0.5 mix the same traffic table now
-accepts roughly twice the accesses at the same message load. Re-run the
-sweep before comparing against these rows.
+accepts roughly twice the accesses at the same message load. They also
+predate the working-tree latency/buffer defaults (`router_latency=3`,
+`ni_out_latency=2`, `buffers_per_data_vc=8`; these runs used 2/1/4),
+so re-run the sweep before comparing against these rows.
 
 * **legacy layout** (now needs `--addr-layout=legacy`; measured before
   it became non-default, with the then-64 B-line default — packet and

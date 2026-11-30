@@ -229,7 +229,7 @@ router 钩子不直接调 tester。
 | `tools/trace_plan/compile_trace_plan.py` | plan 编译器 + 单类/类 CDG 检查 + 对账 + **F16 边分类** + **F17 XY 维序(`--require-xy`,默认 on)** |
 | `src/mem/ruby/network/garnet/TraceReplay.{hh,cc}` | plan 加载、释放组、钩子行为表(§5.1/5.2)、**`turn_allowed()`(X1)**、fan-out 计划(`HookResult.copies` → router 内组播引擎,§11) |
 | `src/mem/ruby/network/garnet/InputUnit.cc` 等 | 头 flit 钩子接入(REWRITE/EJECT/terminal)、引擎准入(peek→admit)、`RouteInfo::trace_id` 随流携带 |
-| `src/mem/ruby/network/garnet/router_in_network/*` | fork buffer / 分支发送 / 归约引擎(唯一复制路径,§11) |
+| `src/mem/ruby/network/garnet/router_in_network/*` | fork buffer / 分支发送 / 归约引擎(engine-on 复制路径,§11) |
 | `src/mem/ruby/network/garnet/SwitchAllocator.{hh,cc}` | 每端口统一仲裁(普通 flit + internal 请求,§11) |
 | `src/mem/ruby/network/garnet/CrossbarSwitch.cc` | 每 inport 每拍 1 flit + internal slot |
 | `src/mem/ruby/network/garnet/NetworkInterface.cc` | `calculateVC` 无 class 约束(trace/合成都一样) |
@@ -243,10 +243,16 @@ router 钩子不直接调 tester。
 
 ## 6. 统计与分析口径
 
-**默认配置(当前分支)**:`--vcs-per-vnet=2`、`--router-latency=2`
-(flit 在输入 VC 等 latency−1 拍再进 SA)、`--enable-multicast`(带 fan-out
-的 plan 必须打开)、tap 形状 `copybuf`。下文 §6 基准表与 §11 的数字凡未注明者
-均按各自运行时的 config.ini 为准;旧基线(vcs=1/latency=1/off)用的
+**默认配置(当前工作区,2025-11-30)**:`--vcs-per-vnet=2`、
+`--router-latency=3`(flit 在输入 VC 等 latency−1 拍再进 SA)、
+`--ni-out-latency=2`、`--buffers-per-data-vc=8`;**`--enable-multicast`
+关闭**,fan-out 由 `--trace-fanout-reinject`(engine off 时 driver 默认打开)
+实现:hook 只改写直行/首选 continuation,fork router eject,归属 tester 通过
+`relayLeg(...)` 重新注入其余腿;`--enable-multicast` 打开时切回 router 内
+fork 引擎并强制 reinject 关闭,两者互斥。tap 默认 `copybuf`、
+`--trace-tap-copybuf-depth=32`;`branch` 需 `--enable-multicast`。下文 §6
+基准表与 §11 的数字均按各自运行时 config.ini 为准(旧表在 vcs=2 /
+router_latency=2 / buffers=4 / ni=1 / engine-on branch 下测得,不是当前默认);
 `--trace-mcast-replication` 已删除,不再可复现。
 
 **ni_src 门状态(trace 模式语义)**:held rec 永不出 tester 门,因此——
@@ -377,16 +383,19 @@ python3 tools/trace_plan/reconcile_event_log.py \
 
 ## 11. router 内复制与暂存(已实现:multicast 复制;未实现:reduce 合并缓冲)
 
-> 状态:**multicast 网内复制已实现**,且现行实现只有一种:router 内组播引擎
-> (§11.2 的 serial/parallel 复制 **已从本分支删除**,perflit/packet/tap-bw
-> 也一并删除;§11.2/§11.3/§11.5 保留为历史记录,数字不可用当前 build 复现)。
+> 状态(2025-11-30):fan-out 复制有**两条互斥的现行路径**:(a) **默认**的
+> eject + 归属 tester 重新注入(`--trace-fanout-reinject`,engine off 时 driver
+> 默认打开;hook 只改写直行/首选 continuation,其余腿由 `relayLeg(...)` 注入);
+> (b) **可选的** router 内组播引擎(`--enable-multicast`;§11.2 的
+> serial/parallel copy-leg **已删除**,perflit/packet/tap-bw 也一并删除;
+> §11.2/§11.3/§11.5/§11.6 保留为历史记录)。两者同时设置是 fatal;带 fan-out
+> 的 plan 只在两者都未设置时才在加载期 fatal。
 > **reduce 暂存仍为讨论稿未实现**(§11.1-④),不得据此写代码。
 > §11.0/§11.1 是最初评估记录(供追溯)。
-> 现行语义:带 fan-out 的 plan 必须开 `--enable-multicast`(否则加载期 fatal),
-> 分支按该 vnet 的空闲 out-VC 发送,不再有 VC class;tap 只有 `copybuf`/`branch`
-> 两种形状(§11.5.2)。现行参考 makespan(copybuf):2 167 000 / 1 822 000 /
-> 6 439 000 / 5 891 000,branch:2 131 000 / 1 821 000 / 6 502 000 / 5 927 000
-> （fork buffer 读出与 router 流水线对齐后的数字,见 §11.5.2）。
+> 分支按该 vnet 的空闲 out-VC 发送,不再有 VC class;tap 形状 `copybuf`
+> (driver 默认)/`branch`(需 engine),见 §11.5.2。§11.5.2/§11.7/§11.8 的
+> branch/copybuf 数字均为 **engine-on、旧 latency/buffer 配置**下的参考,
+> 不是当前 driver 默认列(见 §11.9)。
 
 ### 11.0 现状 eject 清单([A3]+XY 转弯模式之后,`-xy` 窗口 repeat=1 实测)
 
@@ -605,8 +614,8 @@ tap 与依赖释放之间出现人为错拍。parallel 档无顺序问题(同拍
 ### 11.5 vcs=1 + tap-real 的死锁与本节的 per-flit 修复(`--trace-tap-copy-mode=perflit`)
 
 > **历史记录(已删除)**:`perflit`/`packet`/`--trace-tap-bw` 已随 copy-leg
-> 一起删除;当前 tap 形状只有 `branch`(**默认**,见 §11.5.2)与
-> `copybuf`(可选,见 §11.5.1)。
+> 一起删除;当前 tap 形状只有 `copybuf`(driver 默认,见 §11.5.1)与
+> `branch`(需 engine,见 §11.5.2)。
 
 **现象(实测)**:`--vcs-per-vnet=1 --trace-mcast-replication=serial
 --trace-tap-real`(§11.4 的 packet 形态)在四个窗口里 **3 个死锁**:
@@ -681,11 +690,10 @@ credit,**Local 出 VC 逐 flit 释放**(E1 消失);输入 VC 的腿序不变
 
 **结论**:perflit 是 vcs=1 下 tap-real 的**正确性**修复(消除死锁),
 但**不是性能优化**。perflit 的定位:① 必须在 vcs=1 上跑 tap 时使用;
-② 作为"副本不得独占 Local 出 VC"这一不变式的可验证实现。要真正拿回
-吞吐须走 §11.5.1 的 copybuf(已实现,现为可选项;默认已改为 §11.5.2 的
-branch)。
+② 作为"副本不得独占 Local 出 VC"这一不变式的可验证实现。copybuf 现为
+driver 默认(engine off + reinject);branch 需 engine on,见 §11.5.2。
 
-### 11.5.1 M3(当时的默认,现为可选项):`--trace-tap-copy-mode=copybuf` —— 每 input 一个副本 buffer
+### 11.5.1 M3(当前默认):`--trace-tap-copy-mode=copybuf` —— 每 input 一个副本 buffer
 
 **动机**:perflit 只是把"副本独占 Local 出 VC"的时长压到 1 flit,
 副本仍与主流共享同一条 1 flit/cycle 的 Local 通路(以及 SA 授权、
@@ -696,7 +704,7 @@ credit、dir NI 准入)。要让"副本对主流零影响",副本必须**完全�
 - `TraceReplay::hook` 在 LOCAL tap 处不再生成 `CopyInfo` 腿,而是把刚到达
   的 head flit 交给 `Router::pushTapCopy(inport, t_flit)`;副本在该 input
   port 自己的 FIFO(`std::vector<std::deque<flit*>> m_tap_copy_fifos`,
-  深度 `--trace-tap-copybuf-depth=16`)里,满则**丢弃**
+  深度 `--trace-tap-copybuf-depth=32`)里,满则**丢弃**
   (`trace_tap_copy_buf_dropped`),**永不反压主流**。
 - `Router::drainTapCopy()`(在每个 `Router::wakeup()` 末尾)每拍从**每个**
   非空 FIFO 取 1 条到 monitor 并删除 —— 即"local out NI 每拍从每个 buffer
@@ -718,9 +726,9 @@ Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
 实测 `flit::clone` 里 SIGSEGV、`this` 是栈地址)——必须由 hook 透传
 `t_flit`,不能再 peek。
 
-**验证(4 窗口,默认 vcs=2 / latency=2 / serial mcast)**:
+**验证(历史配置:vcs=2 / latency=2 / serial mcast;packet 形状已删除)**:
 
-| window | copybuf makespan | 无 tap(`--no-trace-tap-real --trace-tap-copy-mode=packet`) | 旧 perflit+tap 参照 | 副本数 / 字节 | reconcile |
+| window | copybuf makespan | 无 tap(`--no-trace-tap-real`) | 旧 perflit+tap 参照 | 副本数 / 字节 | reconcile |
 |---|---|---|---|---|---|
 | s1-layer-a | 2 313 000 | 2 313 000 | 2 471 000 | 1067 / 259 056 | PASS |
 | s1-layer-b | 1 971 000 | 1 971 000 | 2 102 000 | 830 / 222 176 | PASS |
@@ -730,21 +738,20 @@ Formula)。**坑**:hook 在 flit 已从输入 VC 取走之后才调用,
 - **逐位一致性证明**:copybuf 与 no-tap 的 `events.txt` 去掉 `TAP_LOCAL`
   /`TAP` 记账行后**逐字节相同**;`ext_in_link_utilization` /
   `ext_out_link_utilization` 逐值相同;makespan 四窗口逐值相同。即"副本
-  对主流时序影响严格为零",这是当时把 copybuf 设为默认的验收依据
-  (现在的默认是 branch,见 §11.5.2)。
+  对主流时序影响严格为零",这是 copybuf 的验收依据;它现为 driver 默认
+  (engine off + reinject,§6),branch 仅在 engine on 时可选(见 §11.5.2)。
 - 相对旧 perflit+tap 参照快 6.4% / 6.2% / 6.8% / 5.3%(副本不再挤占 Local 口
   与协议 buffer)。
 - 副本投递保真:每字节仍是一份真实副本,计数与 perflit 基线一致。
 
-**门禁**:copybuf 需要 `--trace-tap-real`(否则 fatal,并提示 no-tap 基线
-该用 `--trace-tap-copy-mode=packet`);与 `--trace-tap-bw > 0` 互斥;
-`--trace-tap-copybuf-depth >= 1`。`--trace-tap-copy-mode=perflit` /
-`packet` 仍可显式选用(§11.5 的历史对照与 vcs=1 分析)。
+**门禁**:copybuf 需要 `--trace-tap-real`(否则 fatal;no-tap 基线用
+`--no-trace-tap-real`,不再有 packet 形状)；`--trace-tap-copybuf-depth >= 1`。
+tap 形状只有 `copybuf|branch`(perflit/packet/`--trace-tap-bw` 已删除)。
 
-### 11.5.2 默认:`--trace-tap-copy-mode=branch` —— 拷贝作为组播分支
+### 11.5.2 可选(需 engine):`--trace-tap-copy-mode=branch` —— 拷贝作为组播分支
 
-`--enable-multicast` 打开时,tap 拷贝走 router 内组播引擎(这是**默认**
-形状,`copybuf` 为可选):不克隆进
+`--enable-multicast` 打开时可选用 branch 形状(driver 默认仍是
+`copybuf`+reinject;branch 不再是默认):不克隆进
 input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork buffer,
 再以真正的多 flit 包从 **Local 输出端口**发出(自己的 out-VC / credit /
 统一仲裁)。数据通路不需新代码(`deliverLocalTap` 在 copybuf 关闭时本来
@@ -752,6 +759,7 @@ input 端口 FIFO,而是作为被 tap 包的**额外 LOCAL 分支**共享 fork b
 + 放弃策略。
 
 **门禁**(config 期 fatal):需要 `--trace-tap-real` 与 `--enable-multicast`;
+engine 与 `--trace-fanout-reinject` 互斥(engine on 会把 reinject 强制关掉),
 tap 形状只有 `copybuf|branch` 两种(perflit / packet / `--trace-tap-bw`
 已随旧复制路径删除)。
 
@@ -766,12 +774,15 @@ tap 形状只有 `copybuf|branch` 两种(perflit / packet / `--trace-tap-bw`
 
 **对照**(两列都开 `--enable-multicast`,其余参数相同):
 
-| window | branch(默认) | copybuf | 差 | reconcile | 每链路 flit |
+| window | branch(engine on) | copybuf | 差 | reconcile | 每链路 flit |
 |---|---|---|---|---|---|
 | s1-layer-a | 2 131 000 | 2 156 000 | −1.2% | PASS | EXACT 13633 |
 | s1-layer-b | 1 821 000 | 1 819 000 | +0.1% | PASS | EXACT 11920 |
 | s4-layer-a | 6 502 000 | 6 439 000 | +1.0% | PASS | EXACT 47636 |
-| s4-layer-b | 5 927 000 | 5 891 000 | +0.6% | PASS | EXACT 42904 |
+| s4-layer-b | 5 928 000 | 5 891 000 | +0.6% | PASS | EXACT 42904 |
+
+(s4-layer-b branch 在引擎默认 128/32 下重测为 5 928 000;旧默认 64/8
+下有 2 次准入拒绝,测得 5 927 000。其余三窗 0 次拒绝,bit 级不变。)
 
 **流水线对齐(重要)**:fork buffer 的读出遵守 router 流水线——存入的 flit
 在 `到达拍 + pipe_stages-1` 才对分支可读(`flit_ready_cycle` + 对应的
@@ -784,7 +795,263 @@ tap 拷贝走 Local **ext** link,不改变 `int_links`,每链路计数仍 EXACT�
 组播引擎不是瓶颈:0 次 admission 失败、默认 0(永不放弃)下 0 放弃、
 每 router 峰值占用 2/2/5/5。
 
-**注**:默认形状改为 branch 后,§11.5.1 的 copybuf 表(copybuf 与 no-tap
-逐 tick 相同,2 313 000 等)只是**可选项参照**;"引擎关闭"时代的基线
-(copy-leg 复制、2 313 000 等)当前已不可复现——带 fan-out 的 plan 关闭引擎
-会在加载期 fatal,那组数字只作历史对照。
+**注**:2025-11-30 起 driver 默认重新是 copybuf(engine off + reinject),
+branch 只是 engine-on 的可选形状;§11.5.1 的 copybuf 表仍是 copybuf 口径的
+参照。"引擎关闭"时代的 copy-leg 基线(2 313 000 等)已不可复现;现在的
+engine-off 默认走 eject+tester reinject,本表两列都是 engine-on 数字。
+
+### 11.7 更密窗口:`s8/s16/s32-layer-{a,b}`(2025-11-18)
+
+**动机**:把 s4 的流量密度按整数倍放大,得到接近饱和的窗口,用于压测与瓶颈
+归因(用户需求见 m00001)。窗口仍属于**默认 trace 家族** `noc-trace-4x6-xy`
+(全局先横后纵),格式、语义、回放规则与 §2–§4 完全一致。
+
+**生成器** `tools/trace_plan/scale_trace_window.py`:
+
+```
+python3 tools/trace_plan/scale_trace_window.py \
+    --base traffic/trace/noc-trace-4x6-xy/s4-layer-a \
+    --target-s 16 --out traffic/trace/noc-trace-4x6-xy/s16-layer-a
+python3 tools/trace_plan/compile_trace_plan.py traffic/trace/noc-trace-4x6-xy/s16-layer-a
+```
+
+参数:`--base <目录>`(S 从目录名 `s(\d+)-layer-` 推断,或 `--base-s`)、
+`--target-s`(须为基数的整数倍,k = target/base)、`--mcast-max-bytes`
+(默认 **2048**,见下)、`--flit-bytes`(默认 128)。规则由 s1→s4 的逐算子
+实测反推:
+
+1. **复制型算子**(`A16`、`M07`、`M08`,以及 `M05` 的单播腿):消息条数
+   ×k、每跳字节不变;副本的 `after` 与原件**完全相同**(同消息依赖指向
+   自身副本,跨消息依赖指向 copy 0),`lclock` 不变。这与 s1→s4 的实测
+   一致(A16 的 4 份副本共享同一份依赖列表 t001529;…;t001630)。
+2. **其余算子**:消息条数不变,每跳字节 ×k。
+3. **fan-out 分包**:放大后的多播载荷超过 `--mcast-max-bytes` 时拆成
+   ⌈bytes/cap⌉ 条同 dst/同路径/同依赖/同 `joins` 的消息(末片可略小,
+   例如 25344 B → 7 片 3621×4 + 3620×3)。单播/归约不参与分包(它们
+   不进 fork buffer,§4 的 data 类 flit 化按 `DataLength` 整包算)。
+4. 重排与重建:每 router 的 `seq` 按基窗口顺序(副本紧跟原件)重编为
+   1..N;`records.csv` 按 `(lclock, router, seq)` 排序后重编 `rec` =
+   `t%06d`;依赖在排序后回填;`messages.csv`、`links.csv`、
+   `routers/*.csv`、`summary.json` 全部重建,再由
+   `compile_trace_plan.py` 做 EXACT 对账(§7 的 A–F 门)。
+
+**窗口表**(cap = 2048 B;"链路 flit"= `links.csv` 汇总,运行侧 EXACT):
+
+| 窗口 | 记录 | 消息 | 单播/多播/归约/allreduce | 链路字节 | 链路 flit | tap 记录 | `lclock_max` | 相对 s4 |
+|---|---|---|---|---|---|---|---|---|
+| `s4-layer-a`(基数) | 10,196 | 1,652 | 604/624/420/4 | 5,709,752 | 47,636 | 2,385 | 392 | ×1 |
+| `s8-layer-a` | 19,168 | 2,912 | 888/1,216/804/4 | 11,419,504 | 94,562 | 4,579 | 392 | ×2 |
+| `s16-layer-a` | 36,582 | 5,358 | 1,456/2,326/1,572/4 | 22,839,008 | 188,485 | 8,701 | 392 | ×4 |
+| `s32-layer-a` | 71,462 | 10,250 | 2,592/4,546/3,108/4 | 45,678,016 | 376,589 | 16,931 | 392 | ×8 |
+| `s4-layer-b`(基数) | 9,417 | 1,464 | 468/578/414/4 | 5,155,384 | 42,904 | 2,144 | 339 | ×1 |
+| `s8-layer-b` | 18,221 | 2,712 | 752/1,158/798/4 | 10,310,768 | 85,504 | 4,246 | 339 | ×2 |
+| `s16-layer-b` | 35,355 | 5,138 | 1,320/2,248/1,566/4 | 20,621,536 | 170,775 | 8,215 | 339 | ×4 |
+| `s32-layer-b` | 69,787 | 9,998 | 2,456/4,436/3,102/4 | 41,243,072 | 341,325 | 16,200 | 339 | ×8 |
+
+链路字节严格 ×k(s8 ×2、s16 ×4、s32 ×8);`lclock_max` 与基窗口相同
+(依赖图不变,只是每个节点多了副本)。plan 注入占用(rule b)超出 100%
+是密度放大的预期结果:s8-a `r0c5=121.0%`、s16-a `r0c5=238.3%`、
+s32-a `r0c5=473.0%`、s8-b `135.7%`、s16-b `268.4%`、s32-b `534.3%`
+(窗口估计仍是 5880 / 5085 周期)。
+
+**关键发现(旧默认 64/8 下):fork buffer 的可用包长远小于 32 flit**
+
+- `multicast_max_packet_flits = 32` 只是**硬性准入**上限(超长包直接
+  `BadPacketLength`,永不截断);可用上限由
+  `multicast_buffer_capacity = 64` + `multicast_admission_policy =
+  full_packet` 决定——整包原子预留,所以 23 flit 的包只能同时驻留 2 个
+  (46/64),第 3 个留在链路上做 HOL 等待(不还 credit)。
+- 密度 ≥s16 时驻留包的剩余 flit 到不齐 → 分支读不出
+  (`MulticastUnit::branchReady`: `br.read_index >= pkt.arrived`)→
+  `releasePacket` 不释放预留 → 准入**永久**失败,端口卡死。特征:事件流
+  在几千周期处停止、`WINDOW_DONE` 缺失、`multicast_admission_failures`
+  增长到数十万而 `admitted == completed`、`active_packets/branches`
+  停在 2/4、`multicast_admission_stall_cycles = 0`。
+- 实测矩阵(s16/s32 layer-a,20 万周期上限,`--enable-multicast`):
+
+| 配置 | 结果 |
+|---|---|
+| s16 branch,vcs=2 / vcs=3 | 死锁 |
+| s16 branch,`--multicast-tap-abandon-cycles=200` | 死锁(放弃只对尚未发出 flit 的 LOCAL 分支生效) |
+| s16 branch,vcs=4 | 完成 21,899,000 |
+| s16 **branch + cap 2048** | 完成 22,294,000 |
+| s16 branch + cap 1024 | 完成 22,577,000 |
+| s32 branch,vcs=2 / 4 / 6 / 8 | 死锁 |
+| s32 branch + cap 2048 | 完成 45,228,000 |
+| s32 branch + cap 1024(layer-b) | **仍死锁**(见下) |
+| s16/s32 copybuf,vcs=2 | 完成 22,992,000 / 45,210,000 |
+
+所以 dense 窗口的生成器默认把 fan-out 包限在 **2048 B = 16 flit**
+(每个输入口可驻留 4 个),这是 **engine-on branch 形状** 在 s8 / s16 / s32-a
+跑通的前提;当前 driver 默认(engine off + reinject + copybuf)不受这个
+fork-buffer 预留限制。s4 基
+窗口保持原样(25 flit,负载低,无须分包),因此**基窗口与 dense 窗口的
+cap 不同**,这不是不一致,而是各自密度下的可用上限。
+
+**s32-layer-b 在旧默认下的 branch 死锁(历史,已被 §11.8 修正)**:即使 cap 2048,该窗口在
+`--trace-tap-copy-mode=branch` 下触发**真死锁检测**
+(`NetworkInterface.cc:664: panic: panic condition vc_busy_counter[vnet]
+> m_deadlock_threshold occurred: system.ruby.network.netifs10: Possible
+network deadlock in vnet: 0 at time: 54213000`,vcs=2/3/4/6 全部复现,
+cap 2048/1024 都复现,事件流在 ~5k 周期处即停止、`admission_failures =
+0`)。当时的归因是 branch 的 tap 拷贝要占一个 Local out-VC、在 534% 注入占用
+下等待环闭合(§11.8 证明不完整:真正 binder 是 fork buffer 的两个旋钮)。
+`copybuf` 不占 out-VC,该窗口可用
+`TAP=copybuf` 回放。结论:本窗口集下 branch 形状的可行边界在
+**s32-layer-a(473%)可行 / s32-layer-b(534%)不可行**之间。
+
+> **2025-11-20 修订**:上述"与 fork buffer 无关、Local out-VC 等待环"
+> 的归因不完整。根因是 `multicast_max_branches=8`(全表驻留分支上限)
+> 与 `multicast_buffer_capacity=64`(驻留周转不足)两个旋钮,与
+> out-VC 争用无关(vcs=2..8 均死锁排除了 VC 因素)。提高两个默认值后
+> branch 可完整回放 s32-layer-b 且快于 copybuf,见 §11.8;本节表格与
+> 结论保留为旧默认值下的历史记录。
+
+**运行与验收**
+
+- 参考 runner:`tools/run_dense_trace.sh <window>` 显式传
+  `--enable-multicast`,默认 `TAP=branch`(**engine-on 参考列**,不是 driver
+  默认);`TAP=copybuf` 为对照;`SIM_CYCLES` 默认 200000000 = 20 万周期 ≈
+  窗口估计的 34 倍。
+- 八窗口全部:`reconcile_event_log.py` **A–F 全 PASS**;
+  `check_link_flits.py` **每链路 EXACT**(总数见表);所有 branch 运行
+  `multicast_tap_flits_dropped = 0`、`multicast_tap_branch_abandoned = 0`、
+  `admitted == completed`。
+
+**参考结果**(engine on,vcs_per_vnet=2、router_latency=2、repeat=1、
+20 万周期上限;**旧引擎默认 branches=8/capacity=64 下测得**,历史记录——
+现行引擎基线见 §11.8;不是当前 driver 默认):
+
+| window | branch(engine on) | copybuf | 差 | reconcile | 每链路 flit |
+|---|---|---|---|---|---|
+| s4-layer-a | 6 502 000 | 6 439 000 | +1.0% | A–F PASS | EXACT 47,636 |
+| s4-layer-b | 5 927 000 | 5 891 000 | +0.6% | A–F PASS | EXACT 42,904 |
+| s8-layer-a | 11 688 000 | 11 590 000 | +0.8% | A–F PASS | EXACT 94,562 |
+| s8-layer-b | 10 903 000 | 10 777 000 | +1.2% | A–F PASS | EXACT 85,504 |
+| s16-layer-a | 22 294 000 | 22 990 000 | −3.0% | A–F PASS | EXACT 188,485 |
+| s16-layer-b | 20 655 000 | 21 271 000 | −2.9% | A–F PASS | EXACT 170,775 |
+| s32-layer-a | 45 228 000 | 43 063 000 | +5.0% | A–F PASS | EXACT 376,589 |
+| s32-layer-b | **死锁**(vnet0) | 41 848 000 | — | A–F PASS(copybuf) | EXACT 341,325 |
+
+两条形状的差在 s16/s32 上扩大到 −3%…+5%(s4 时只有 ±1%):高密度下
+branch 拷贝要串行占用 Local 口,与注入争用,方向可以两边倒;copybuf
+的拷贝是并行 FIFO、因果自由,所以两者不是严格的"快/慢"排序,而是
+同一窗口的两种传输模型。
+
+**注**:`multicast_admission_failures` 非零是**正常背压**(每拍重试
+计数),只要 `admitted == completed` 且 `dropped = 0` 就没有丢包,
+例如 s32-layer-a branch 为 2,448 次失败 / 14,617 包全部完成。
+
+### 11.8 s32-layer-b branch 死锁根因与引擎默认值修复(2025-11-20)
+
+**任务**:定位 §11.7 记录的 s32-layer-b branch 死锁(m00950)。结论:
+§11.7 当时"branch tap 占 Local out-VC、等待环闭合"的归因**不完整**——
+真正的 binder 是 fork buffer 的两个配置旋钮(下述实验排除了 VC/flow/
+容量单独因素),修复是改两个默认值,无代码改动。
+
+**判别方法**:用已存在的 `--garnet-deadlock-threshold` 提高检测阈值
+(默认 50000 会在首个 watchdog 转储前就 panic,且 panic 时 gem5 写空
+stats.txt)。探针判别式 = 最后事件 tick 是否越过冻结点(4 997 000)
+且 ARRIVE 数是否 >2770;**死锁跑在阈值足够大时不会 panic、exit 0**,
+不能以事件行数或退出码判别。
+
+**排除与确认**(s32-layer-b、branch tap、vcs=2、cap 2048 窗口):
+
+| 实验 | 结果 |
+|---|---|
+| `--multicast-buffer-capacity=128/256`(branches=8) | 与默认 64 在**同一 tick 4 997 000** 冻结,40 条 stuck 记录完全一致 |
+| `--multicast-max-flows=16…128` | 全部同样冻结(`route->flow_id = src_ni`,InputUnit.cc:283,flow 槽不是 binder) |
+| vcs = 2/3/4/6/8 | 全部死锁(VC 数无关) |
+| `--multicast-max-branches=64` | **越过冻结点**(ARRIVE 2770→3263);12/16/24/64 结果相同 → 最小值在 (8,12] |
+| branches≥12 但 capacity=64 | 仍在 5 355 000 冻结(第二 binder) |
+| branches=64 + capacity=128/256 | 20M 探针窗跑满不冻结 |
+| branches=32 + capacity=128 全窗 | **完成 40 975 000**,A–F 全 PASS(0 violations)、per-link EXACT、无损 |
+
+**根因机理**:
+
+- `ForkBufferTable::admit`(ForkBufferTable.hh:161)按
+  `m_active_branches + branches > m_max_branches` 拒绝——
+  `m_active_branches` 是**全表累计**(所有驻留包的分支之和),不是每包
+  上限;原 `--multicast-max-branches` 的 help 文案("per packet")有误,
+  已更正。默认 8。冻结点处 plan 侧分支需求:r1c2=18(6 包×3 腿)、
+  r1c3=15、r1c4=12 → 上限 8 只允许 2 包驻留。
+- full_packet 原子预留策略下,admit 失败的头 flit 留在 input VC
+  **不还 credit**(InputUnit.cc:326),upstream 在链路中段停车并占住
+  out-VC。驻留包的分支要向下游发,下游的 input VC 同样被它自己的被拒
+  包占着 → "input VC → fork-table 预留 → out-VC → 下游 input VC" 的
+  资源环。s32-b 的 A14 波在列方向双向同时施压(每路由 5-6 个并发
+  3-4 分支包),环在列 SCC 内闭合,NI 侧 vnet-0 out-VC 永久忙 →
+  `NetworkInterface.cc:664` 检测。**§3 的 XY/dateline flit 级信道序
+  不覆盖这条资源环**——这是 fork buffer 引入的新依赖维度。
+- copybuf 幸存的原因:tap 副本不进 fork buffer,每包只有 2 个网络分支
+  (8 槽恰好容纳 4 包 × 2 分支),周转足够。
+
+**修复(改默认值)**:`configs/network/Network.py` 的
+`multicast_max_branches` 8→32、`multicast_buffer_capacity` 64→128。
+依据:(a) 旧默认 8 违反引擎自身准则——cap 2048 窗口下 capacity=64
+可驻 4 包 × 每包至多 4 分支(3 网络腿 + 1 tap)= 16 分支需求,branches
+必然先于 capacity 成为 binder;(b) 实测最小组合 branches≥12 ∧
+capacity≥128,新默认含余量;(c) s4/s8 无准入失败,新默认下 s4 数字与
+旧基线一致(见下表),证明提上限只放开拒绝、不改变无拒绝路径的时序。
+
+**重测基线**(engine on,2025-11-20,新默认 branches=32/capacity=128,
+其余配置同 §11.7;branch 列在 `log/aigcic_noc/trace/dense_<win>`,copybuf
+对照列在 `dense_<win>-copybuf`;旧默认数字保留在 §11.7 表与
+`log/aigcic_noc/trace/dbg_s32b/old_br8cap64/`;不是当前 driver 默认):
+
+| window | branch(engine on) | copybuf | 差 | reconcile | 每链路 flit |
+|---|---|---|---|---|---|
+| s4-layer-a | 6 502 000 | 6 439 000 | +1.0% | A–F PASS | EXACT 47,636 |
+| s4-layer-b | 5 928 000 | 5 891 000 | +0.6% | A–F PASS | EXACT 42,904 |
+| s8-layer-a | 11 709 000 | 11 590 000 | +1.0% | A–F PASS | EXACT 94,562 |
+| s8-layer-b | 10 857 000 | 10 777 000 | +0.7% | A–F PASS | EXACT 85,504 |
+| s16-layer-a | 22 997 000 | 22 990 000 | +0.03% | A–F PASS | EXACT 188,485 |
+| s16-layer-b | 20 693 000 | 21 271 000 | −2.7% | A–F PASS | EXACT 170,775 |
+| s32-layer-a | 43 881 000 | 43 063 000 | +1.9% | A–F PASS | EXACT 376,589 |
+| s32-layer-b | **40 975 000** | 41 848 000 | −2.1% | A–F PASS | EXACT 341,325 |
+
+16 个运行全部:reconcile A–F 全 PASS(ARRIVE 数 = 记录总数,无缺失)、
+`check_link_flits.py` 每链路 EXACT、无损(`admitted == completed`、
+`tap_flits_dropped = 0`、`tap_branch_abandoned = 0`;admission_failures:
+s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
+
+- **copybuf 列与旧默认表 bit 级一致**(copybuf 模式在所有密度下
+  admission_failures = 0,提上限不改变其时序)——天然回归证明。
+- s4-a branch 同样 bit 级一致(0 次失败);s8 ±0.4%(个别拒绝被放开)。
+- s16-a branch 22 997 000 比旧默认 22 294 000 慢 3.1%:旧 branches=8
+  的拒绝节流了注入(人为背压),快是假象;上限放开后是真实传输时序。
+- s32-b branch 比 copybuf 快 2.1%——§11.7 的"branch 密度信封"结论废止,
+  8 窗口在 engine-on branch 形状下全部可回放。
+
+**给 engine spec 的 sizing 建议**:
+`multicast_max_branches ≥ (CAP/L_MAX) × (max_fanout + 1)`(每驻留包
+的分支 = 网络腿数 + tap)且 `CAP ≥ 并发驻留包数 × L_MAX`;dense 窗口的
+并发驻留需求随 S 增长(s32-b 处 r1c2 已达 6 包 × 3 腿),更高密度
+(s64+)需先按此式复核。
+
+### 11.9 当前 driver 默认(2025-11-30,工作区未提交)
+
+本文件里的数字都按各自运行时 config.ini 解释;下列才是当前工作区默认:
+
+| 参数 | 当前工作区默认 | 说明 |
+|---|---|---|
+| `--vcs-per-vnet` | 2 | 不变 |
+| `--router-latency` | 3 | 原参考表用 2 |
+| `--ni-out-latency` | 2 | 原参考表用 1 |
+| `--buffers-per-data-vc` | 8 | 原参考表用 4 |
+| `--enable-multicast` | off | fan-out 默认走 reinject |
+| `--trace-fanout-reinject` | on(auto) | engine off 时的 driver 默认;engine on 强制 off |
+| `--trace-tap-copy-mode` | copybuf | `branch` 仅 engine on |
+| `--trace-tap-copybuf-depth` | 32 | 原参考表用 16 |
+| `multicast_buffer_capacity` | 128 | 引擎默认 |
+| `multicast_max_branches` | 32 | 全表驻留上限 |
+| `--enable-reduction` | off | |
+
+- engine off = eject + 归属 tester reinject;engine on = router 内
+  `MulticastUnit` fork engine。两者互斥;两者都关且 plan 含 fan-out 才在
+  加载期 fatal。tap 在 engine off 下只能是 copybuf;branch 需 engine on。
+- §11.5.2/§11.7/§11.8 的 branch/copybuf 两列都是 **engine-on、旧
+  latency/buffer 配置**下测得的参考,不是当前 driver 默认列。
+- **TODO**:当前默认(engine off + reinject + copybuf depth 32、
+  router_latency=3/buffers=8/ni_out_latency=2)的四窗口与 dense 基线尚未
+  重测;重测后应替换/并列本节,并把各表头的 "engine on" 标清楚。

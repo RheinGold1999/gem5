@@ -123,9 +123,15 @@ GarnetNetwork::GarnetNetwork(const Params &p)
              "multi-flit packet through the Local port");
     fatal_if(p.trace_tap_copybuf_depth == 0,
              "trace_tap_copybuf_depth must be >= 1 flit");
+    fatal_if(p.trace_fanout_reinject && p.enable_multicast,
+             "trace_fanout_reinject and enable_multicast are two different "
+             "fan-out realizations: the engine replicates in-router, the "
+             "reinject path ejects and the owning tester re-injects each "
+             "non-straight leg");
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setReplicationInRouter(p.enable_multicast);
+        m_trace_replay->setFanoutReinject(p.trace_fanout_reinject);
         m_trace_replay->setTapReal(m_trace_tap_real);
         m_trace_replay->setReductionInRouter(p.enable_reduction);
     }

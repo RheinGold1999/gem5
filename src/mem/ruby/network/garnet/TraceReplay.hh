@@ -120,6 +120,13 @@ class TraceReplay
     void setReplicationInRouter(bool on) { m_rep_in_router = on; }
     bool replicationInRouter() const { return m_rep_in_router; }
 
+    // Fan-outs may also be replayed without the engine: eject at the fork
+    // router and let the owning tester re-inject every non-straight leg as
+    // its own stream (--trace-fanout-reinject; the legacy multicast-off
+    // semantics).  This flag only relaxes the plan-load fatal -- the
+    // hook/relay machinery is engine-independent either way.
+    void setFanoutReinject(bool on) { m_fanout_reinject = on; }
+
     // Real tap delivery (GarnetNetwork param trace_tap_real): tap copies are
     // ejected through the Local output port (a Local leg in the fan-out
     // list, emitted FIRST) into the NI and the dir, instead of a virtual
@@ -340,6 +347,7 @@ class TraceReplay
 
     TraceScheduler *m_scheduler = nullptr;
     bool m_rep_in_router = false;   // the router engine realizes fan-out
+    bool m_fanout_reinject = false; // tester re-inject realizes fan-out
     bool m_tap_real = false;
     bool m_red_in_router = false;   // the router engine realizes merges
 };

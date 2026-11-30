@@ -87,6 +87,14 @@ class GarnetNetwork(RubyNetwork):
         "finds its FIFO full is dropped and counted in "
         "trace_tap_copy_buf_dropped (it never back-pressures the primary).",
     )
+    trace_fanout_reinject = Param.Bool(
+        False,
+        "Replay plan fan-outs via eject + owning-tester re-inject (the "
+        "legacy multicast-off semantics): the non-straight legs of a fan-out "
+        "are re-injected by the fork router's tester as independent streams. "
+        "Mutually exclusive with enable_multicast; with this off, a plan "
+        "containing a fan-out requires enable_multicast.",
+    )
     allow_unsafe_vcs1 = Param.Bool(
         False,
         "Permit router_in_network features that need more than one VC per "
@@ -126,7 +134,7 @@ class GarnetNetwork(RubyNetwork):
         False, "router_in_network: enable in-router multicast replication"
     )
     multicast_buffer_capacity = Param.UInt32(
-        64, "router_in_network: shared fork buffer entries (flits)"
+        128, "router_in_network: shared fork buffer entries (flits)"
     )
     multicast_max_packet_flits = Param.UInt32(
         32, "router_in_network: max flits of one admitted multicast packet"
@@ -138,7 +146,7 @@ class GarnetNetwork(RubyNetwork):
         32, "router_in_network: max concurrent multicast packet contexts"
     )
     multicast_max_branches = Param.UInt32(
-        8, "router_in_network: max branches (one shared entry set) per packet"
+        32, "router_in_network: max branches resident table-wide (not per packet)"
     )
     multicast_flow_buffer_quota = Param.UInt32(
         0, "router_in_network: per-flow buffer quota (0 = whole buffer)"
@@ -215,6 +223,10 @@ class GarnetNetworkInterface(ClockedObject):
     garnet_deadlock_threshold = Param.UInt32(
         Parent.garnet_deadlock_threshold, "network-level deadlock threshold"
     )
+    ni_out_latency = Param.Cycles(
+        1, "cycles a flit waits in the NI out VC after flitization "
+        "before the out-link event is scheduled (1 = legacy 1-cycle NI)"
+    )
 
 
 class GarnetRouter(BasicRouter):
@@ -246,7 +258,8 @@ class GarnetRouter(BasicRouter):
         Parent.multicast_max_packets, "max concurrent multicast packets"
     )
     multicast_max_branches = Param.UInt32(
-        Parent.multicast_max_branches, "max branches per multicast packet"
+        Parent.multicast_max_branches,
+        "table-wide max resident multicast branches (not per packet)"
     )
     multicast_flow_buffer_quota = Param.UInt32(
         Parent.multicast_flow_buffer_quota, "per-flow buffer quota"

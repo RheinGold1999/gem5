@@ -329,11 +329,16 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         if (a.conts.size() > 1 || a.replicate)
             m_forks++;
     }
-    fatal_if(!m_rep_in_router && m_forks > 0,
-             "TraceReplay: %s has %d fan-out point(s) but --enable-multicast "
-             "is off: in-router fork is the only multicast replication in "
-             "this build (the legacy serial/parallel copy legs were removed)",
+    fatal_if(!m_rep_in_router && !m_fanout_reinject && m_forks > 0,
+             "TraceReplay: %s has %d fan-out point(s) but neither "
+             "--enable-multicast nor --trace-fanout-reinject is set: "
+             "in-router fork is the only in-network replication in this "
+             "build (the legacy serial/parallel copy legs were removed)",
              plan_path, m_forks);
+    fatal_if(m_rep_in_router && m_fanout_reinject,
+             "TraceReplay: --enable-multicast and --trace-fanout-reinject "
+             "are two different fan-out realizations (in-router fork vs "
+             "eject + owning-tester re-inject); pick one", plan_path);
     fatal_if(m_rep_in_router && m_forks == 0,
              "TraceReplay: --enable-multicast is on but %s contains no "
              "fan-out point: the multicast engine would never admit a packet. "

@@ -11,6 +11,11 @@ Two independent switches, both default **off**:
 | `--enable-multicast` | every flit takes the stock Garnet path (normal crossbar request only); the fork buffer / branch machinery does not exist at runtime |
 | `--enable-reduction` | no reduction input port is claimed, no operand buffer is allocated; normal flits are untouched |
 
+Note: `--enable-multicast` off does NOT disable fan-out replication in the
+driver. The driver's default `--trace-fanout-reinject` replays a plan
+fan-out by eject + owning-tester re-injection; the engine-off row above
+describes the ROUTER only.
+
 Both off ⇒ the router is bit-identical to the pre-change Garnet router. This
 is verified below (all four trace windows reproduce the reference makespan
 and the reference per-link flit counts exactly).
@@ -41,11 +46,13 @@ and the reference per-link flit counts exactly).
 ### 2.1 What engages it
 
 Engagement is driven by the trace hook, and only there: a **head flit whose
-`HookResult.copies` is non-empty**. This is the ONLY replication path in the
-build — the legacy copy-leg replication (`serial`/`parallel`), the
-`perflit`/`packet` tap shapes and `--trace-tap-bw` were removed (see §11), so
-a plan with a fan-out and `--enable-multicast` off fatals at load. Every
-other flit — body/tail of a non-fan-out packet, all synthetic traffic, all
+`HookResult.copies` is non-empty**. The engine is the OPT-IN fan-out path;
+the default is eject + owning-tester re-inject (`--trace-fanout-reinject`,
+auto-on when `--enable-multicast` is off). The legacy copy-leg replication
+(`serial`/`parallel`), the `perflit`/`packet` tap shapes and
+`--trace-tap-bw` were removed (see §11), and the two current paths are
+mutually exclusive (fatal if both are set). A plan with a fan-out fatals at
+load only when NEITHER is set. Every other flit — body/tail of a non-fan-out packet, all synthetic traffic, all
 cross-die traffic — takes the stock path untouched.
 
 Because admission must be decided *before* the head is popped (a rejected
@@ -275,11 +282,11 @@ out-VC state directly.
 | option | default | meaning |
 |---|---|---|
 | `--enable-multicast` | off | enable the fork-buffer engine |
-| `--multicast-buffer-capacity` | 64 | shared fork buffer entries |
+| `--multicast-buffer-capacity` | 128 | shared fork buffer entries |
 | `--multicast-max-packet-flits` | 32 | hard max packet length (flits) |
 | `--multicast-max-flows` | 16 | concurrent flows |
 | `--multicast-max-packets` | 32 | concurrent packet contexts |
-| `--multicast-max-branches` | 8 | concurrent branch descriptors |
+| `--multicast-max-branches` | 32 | table-wide resident branch descriptors (not per packet) |
 | `--multicast-flow-buffer-quota` | 0 | per-flow quota (0 = whole buffer) |
 | `--multicast-max-outstanding-flits` | 0 | per-packet cap `length*branches` (0 = unlimited) |
 | `--multicast-buffer-read-ports` | 1 | reserved for v2; v1 = 1 flit/branch/cycle |
@@ -292,14 +299,19 @@ out-VC state directly.
 | `--reduction-tree-config` | "" | tree records, see §3.1 |
 | `--reduction-enable-local-contributor` | off | allow `local=1` nodes |
 
+Fan-out realization (driver level): engine off → driver default
+`--trace-fanout-reinject` auto-on; engine on → reinject forced off. Tap
+default `copybuf` (depth 32); `branch` requires the engine.
+
 Additional fatal checks: `--enable-multicast` requires
 `--vcs-per-vnet >= 2` (a branch must own an out-VC of its vnet instead of
 sharing the primary stream's only one; there are no VC classes any more).
 `--allow-unsafe-vcs1` (a driver flag, hidden from `--help`; sets the
 `allow_unsafe_vcs1` Garnet param) bypasses that gate for deadlock analysis at
 `vcs_per_vnet=1` — see §6.1 for the measured result; never use it for
-reference numbers. Also fatal: a plan with a fan-out and `--enable-multicast`
-off (§9.2), and `--trace-tap-copy-mode=branch` without `--enable-multicast`.
+reference numbers. Also fatal: `--enable-multicast` together with
+`--trace-fanout-reinject`; a plan with a fan-out when NEITHER is set (§9.2);
+and `--trace-tap-copy-mode=branch` without `--enable-multicast`.
 
 ## 6. Deadlock analysis
 
@@ -441,7 +453,8 @@ All three pass. Coverage:
 
 ### 9.2 Trace replay (default trace `noc-trace-4x6-xy`, repeat=1)
 
-Command template (same for both-off and multicast-on):
+Command template (engine on shown; omit `--enable-multicast` for the
+current-default reinject path):
 
 ```
 ./build/NULL_AIGCIC_NOC/gem5.opt -d <dir> configs/example/aigcic_noc_synth_traffic.py \
@@ -451,22 +464,25 @@ python3 tools/trace_plan/reconcile_event_log.py <dir>/events.txt traffic/trace/n
 python3 tools/trace_plan/check_link_flits.py <dir>/stats.txt <dir>/config.ini traffic/trace/noc-trace-4x6-xy/<win>
 ```
 
-The engine is the ONLY replication path: a plan with a fan-out and
-`--enable-multicast` off fatals at load, so the old "engine off" reference
-column is no longer runnable for these windows.
+The table is the **engine-on** reference (old driver config: vcs=2,
+router_latency=2); it is not the current default. The current default is
+engine off + `--trace-fanout-reinject` (eject + tester leg), tap `copybuf`
+depth 32; its replay numbers have not been re-taken. A plan with a fan-out
+fatals only when both reinject and engine are off.
 
-| window | default (branch) | copybuf | reconcile | per-link flits |
+| window | branch (engine on) | copybuf | reconcile | per-link flits |
 |---|---|---|---|---|
 | s1-layer-a | 2 131 000 | 2 156 000 | A–F PASS | exact (13633) |
 | s1-layer-b | 1 821 000 | 1 819 000 | A–F PASS | exact (11920) |
 | s4-layer-a | 6 502 000 | 6 439 000 | A–F PASS | exact (47636) |
-| s4-layer-b | 5 927 000 | 5 891 000 | A–F PASS | exact (42904) |
+| s4-layer-b | 5 928 000 | 5 891 000 | A–F PASS | exact (42904) |
 
-The default tap shape is **`branch`**: a tap copy is a first-class packet of
-the in-router engine (fork buffer → Local out-VC → Local port → NI), so it
-shows up in the network stats and in `int_links`/Local-link accounting. The
-`copybuf` shape stays available for causality-free tap accounting and for
-reproducing no-tap timing bit for bit.
+The driver-default tap shape is now **`copybuf`** (depth 32); **`branch`**
+is the opt-in engine-on shape: a tap copy is a first-class packet of the
+in-router engine (fork buffer → Local out-VC → Local port → NI), so it shows
+up in the network stats and in `int_links`/Local-link accounting. `copybuf`
+remains available for causality-free tap accounting and for reproducing
+no-tap timing bit for bit.
 
 **Router-pipeline alignment (post 125678f75b):** a flit stored into the fork
 buffer becomes branch-readable only at `arrival + pipe_stages-1`
@@ -565,10 +581,11 @@ network traffic, visible to the NI and to every stat), `copybuf` the cheaper
 one. The engine is never the bottleneck: 0 admission failures, 0 abandonments
 at the default 0 (never), peak per-router buffer occupancy 2/2/5/5.
 
-The old both-off reference is gone from this build: with a fan-out plan and
-the engine off, TraceReplay fatals at load. The disabled path is still the
-stock router — a synthetic run with both engines off injects the same 434
-flits and registers no `multicast_*`/`reduction_*` stats.
+The old both-off reference is gone from this build: a plan with a fan-out
+and BOTH fan-out paths off (engine off + `--no-trace-fanout-reinject`) makes
+TraceReplay fatal at load. The disabled router path is still stock — a
+synthetic run with both engines off injects the same 434 flits and registers
+no `multicast_*`/`reduction_*` stats.
 
 ## 10. Limitations / follow-ups
 
@@ -604,8 +621,9 @@ flits and registers no `multicast_*`/`reduction_*` stats.
 
 ## 11. Legacy replication removal (serial/parallel, perflit, packet, tap-bw)
 
-The pre-engine `TraceVc` replication is gone; `MulticastUnit` is the only
-fork mechanism. Removed:
+The pre-engine `TraceVc` replication is gone. Two mutually exclusive fan-out
+paths remain: the default eject + owning-tester re-inject, and the opt-in
+`MulticastUnit` fork engine. Removed:
 
 * `TraceReplay` classes (`cls_row`/`cls_col` mapping) and every
   `HookResult.copies` consumer in the allocator — `hr.copies` now only
@@ -626,8 +644,8 @@ fork mechanism. Removed:
   even VC offsets (there are no classes to keep apart), which is why the
   reference makespans improved by 2.4–6.5 % versus the copy-leg build.
 
-Tap delivery is now exactly two shapes (`branch`, the default, and the
-opt-in `copybuf`); `branch` requires `--enable-multicast`. A plan
-containing a fan-out requires `--enable-multicast`, so a "both engines off"
-run must use a fan-out-free plan (synthetic traffic, or a plan without
-forks); the old multicast-off reference table is historical.
+Tap delivery is exactly two shapes: `copybuf` (driver default, depth 32) and
+`branch` (opt-in, requires `--enable-multicast`). A plan containing a fan-out
+needs EITHER `--enable-multicast` OR `--trace-fanout-reinject` (driver
+default when the engine is off); only a run with both off must use a
+fan-out-free plan. The old copy-leg multicast-off table is historical.

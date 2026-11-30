@@ -78,6 +78,16 @@ def define_options(parser):
         in the topology file.""",
     )
     parser.add_argument(
+        "--ni-out-latency",
+        action="store",
+        type=int,
+        default=1,
+        help="""garnet only: cycles a flit waits in the NI out VC
+        (after flitization) before the out-link event is scheduled.
+        1 = legacy behaviour (first flit on the wire 1 cycle after
+        flitization). Has to be >= 1.""",
+    )
+    parser.add_argument(
         "--link-width-bits",
         action="store",
         type=int,
@@ -156,10 +166,11 @@ def define_options(parser):
         action="store_true",
         default=False,
         help="""router_in_network: enable in-router multicast replication.
-            Off = stock Garnet behaviour (a plan with a fan-out then
-            fatals: in-router fork is the only multicast replication in
-            this build).  Requires vcs_per_vnet >= 2 when enabled (a
-            branch needs an output VC of its own).""",
+            Off = stock Garnet crossbar path; a plan fan-out is then
+            realized by the driver's default eject + owning-tester
+            re-inject (--trace-fanout-reinject).  On = the in-router fork
+            engine, which forces reinject off.  Requires vcs_per_vnet >= 2
+            when enabled (a branch needs an output VC of its own).""",
     )
     parser.add_argument(
         "--multicast-buffer-capacity",
@@ -501,7 +512,8 @@ def init_network(options, network, InterfaceClass):
 
     if InterfaceClass != None:
         netifs = [
-            InterfaceClass(id=i) for (i, n) in enumerate(network.ext_links)
+            InterfaceClass(id=i, ni_out_latency=options.ni_out_latency)
+            for (i, n) in enumerate(network.ext_links)
         ]
         network.netifs = netifs
 

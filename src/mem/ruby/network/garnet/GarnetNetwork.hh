@@ -229,6 +229,7 @@ class GarnetNetwork : public Network
     bool m_trace_tap_copybuf = false;
     uint32_t m_trace_tap_copybuf_depth = 16;
     bool m_trace_tap_branch = false;
+    bool m_trace_fanout_reinject = false;
 
     // Configuration
     int m_num_rows;

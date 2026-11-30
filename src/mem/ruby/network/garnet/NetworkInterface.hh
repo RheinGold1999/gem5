@@ -277,6 +277,10 @@ class NetworkInterface : public ClockedObject, public Consumer
     GarnetNetwork *m_net_ptr;
     const NodeID m_id;
     const int m_virtual_networks;
+    // NI egress pipeline: cycles a flit waits in the out VC (after the
+    // flitization wakeup) before the out-link event is scheduled. 1 =
+    // legacy behaviour (drain wakeup at t+1, on the wire at t+1).
+    const Cycles m_ni_out_latency;
     int m_vc_per_vnet;
     std::vector<int> m_vc_allocator;
     std::vector<OutputPort *> outPorts;

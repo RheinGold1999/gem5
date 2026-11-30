@@ -56,7 +56,8 @@ namespace garnet
 
 NetworkInterface::NetworkInterface(const Params &p)
   : ClockedObject(p), Consumer(this), m_id(p.id),
-    m_virtual_networks(p.virt_nets), m_vc_per_vnet(0),
+    m_virtual_networks(p.virt_nets), m_ni_out_latency(p.ni_out_latency),
+    m_vc_per_vnet(0),
     m_vc_allocator(m_virtual_networks, 0),
     m_deadlock_threshold(p.garnet_deadlock_threshold),
     vc_busy_counter(m_virtual_networks, 0)
@@ -710,7 +711,7 @@ NetworkInterface::scheduleOutputPort(OutputPort *oPort)
 
                // Just removing the top flit
                flit *t_flit = niOutVcs[vc].getTopFlit();
-               t_flit->set_time(clockEdge(Cycles(1)));
+               t_flit->set_time(clockEdge(m_ni_out_latency));
 
                // Scheduling the flit
                scheduleFlit(t_flit);
@@ -781,10 +782,11 @@ NetworkInterface::scheduleFlit(flit *t_flit)
 
     if (oPort) {
         DPRINTF(RubyNetwork, "Scheduling at %s time:%ld flit:%s Message:%s\n",
-        oPort->outNetLink()->name(), clockEdge(Cycles(1)),
+        oPort->outNetLink()->name(), clockEdge(m_ni_out_latency),
         *t_flit, *(t_flit->get_msg_ptr()));
         oPort->outFlitQueue()->insert(t_flit);
-        oPort->outNetLink()->scheduleEventAbsolute(clockEdge(Cycles(1)));
+        oPort->outNetLink()->scheduleEventAbsolute(
+            clockEdge(m_ni_out_latency));
         return;
     }
 
