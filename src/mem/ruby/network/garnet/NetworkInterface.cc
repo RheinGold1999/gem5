@@ -557,6 +557,25 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
     }
     int num_flits = (int)divCeil((float)msg_bytes, (float)oPort->bitWidth());
 
+    // AIGCIC_NOC opt-in: in data_header_flit mode a data-class message
+    // pays one extra flit for the message header (stock-gem5 style),
+    // i.e. ceil(payload / flit_size) + 1. Payload accounting (msg_bytes,
+    // flit::msgSize) stays payload-only; control categories are never
+    // enlarged.
+    if (m_net_ptr->getDataHeaderFlit()) {
+        switch (net_msg_ptr->getMessageSize()) {
+          case MessageSizeType_Data:
+          case MessageSizeType_Response_Data:
+          case MessageSizeType_ResponseLocal_Data:
+          case MessageSizeType_ResponseL2hit_Data:
+          case MessageSizeType_Writeback_Data:
+            num_flits += 1;
+            break;
+          default:
+            break;
+        }
+    }
+
     DPRINTF(RubyNetwork, "Message Size:%d vnet:%d bitWidth:%d flits:%d\n",
         msg_bytes, vnet, oPort->bitWidth(), num_flits);
 

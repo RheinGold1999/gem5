@@ -38,7 +38,16 @@ Everything outside the network is intentionally ideal or minimal:
   `src/mem/ruby/network/Network.cc` was modified (`m_data_msg_size =
   payload`, header **not** counted) so burst flits =
   `ceil(data_length / 128 B)`. This is global — other protocols (e.g.
-  `X86_MI_example`) get the same semantics if rebuilt.
+  `X86_MI_example`) get the same semantics if rebuilt. Opt-in
+  `--data-header-flit` (`RubyNetwork.data_header_flit`, default off) adds
+  one header flit per data-class message (`ceil(payload/flit)+1`,
+  stock-gem5 style; control messages are never enlarged). Mode-aware on
+  the gem5 side (`NetworkInterface::flitisizeMessage`, trace replay via
+  `TraceReplay::flitsForBytes` — engine eligibility, the single-flit
+  `e.replicate` rule, reduce hints, `expectedFlits` admission) and in the
+  analysis tools (`perf_analysis/analyze_mesh_bw.py` auto flits/pkt,
+  `tools/trace_plan/check_link_flits.py` per-link EXACT). Plans stay
+  byte-based; incompatible with ser/des bridges (fatal at init).
 * **Burst transactions** (`--burst-size=<bytes>`, default 0 = off): a
   NoC-level burst stamped on every synthetic request. Verified flit
   counts at B=2048/128 B flits: write PUTX 16, WB_ACK 1, read GETX 1,
@@ -466,6 +475,18 @@ no code change). Probe discipline: a deadlocked run with a raised
 event tick + ARRIVE count, never by exit code. Nonzero
 `multicast_admission_failures` alone is normal backpressure (retries):
 `admitted == completed` and `tap_flits_dropped == 0` mean lossless.
+* Garnet routers are event driven: an idle router runs NO pipeline cycles
+  (no output arbitration, no in-network unit scans). Any code that makes
+  work emittable from a REMOTE call chain must `schedule_wakeup` on the
+  owning router. Found the hard way: `ReductionUnit::releaseResult` (the
+  reduce-engine gate opened by the continuation's last after-dep ARRIVING
+  at a different router) never woke the merge router — the result never
+  emitted and the window wedged at zero flits. Baseline windows only
+  survived by timing luck (ambient traffic kept waking the router for ~6k
+  ticks after each release); a flit-sizing change (+1 header flit) shifted
+  timings ~400k ticks and exposed it. The `stallCheck` watchdog fires at
+  100k CYCLES (100M ticks) — useless for small windows; rerun with
+  `--debug-flags=RubyNetwork` and grep `maybeFire rec <n>` instead.
 
 Fork storage modes (2025-11-20, branch `private-fifo-fork`):
 `--multicast-fork-mode=private` (spec §12.4) replaces the shared buffer's

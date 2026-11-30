@@ -6,6 +6,8 @@
 
 #include "mem/ruby/network/garnet/TraceReplay.hh"
 
+#include "mem/ruby/network/Network.hh"
+
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/protocol/MachineType.hh"
 
@@ -168,21 +170,18 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             const int dc = rec.next % m_fabric_cols
                            - rec.owner % m_fabric_cols;
             bool ok = ((dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc)) == 1;
-            const int cont_flits =
-                (rec.bytes + m_flit_bytes - 1) / m_flit_bytes;
+            const int cont_flits = flitsForBytes(rec.bytes);
             for (int a : rec.ups) {
                 ok = ok && m_recs[a].next == rec.owner &&
                      m_recs[a].owner != m_recs[a].next &&
                      !m_arrival[a].tap &&
-                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
-                         cont_flits;
+                     flitsForBytes(m_recs[a].bytes) == cont_flits;
             }
             for (int a : rec.abs) {
                 ok = ok && m_recs[a].next == rec.owner &&
                      m_recs[a].owner != m_recs[a].next &&
                      !m_arrival[a].tap &&
-                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
-                         cont_flits;
+                     flitsForBytes(m_recs[a].bytes) == cont_flits;
             }
             g.engine = ok;
         }
@@ -285,8 +284,7 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             // 14-record row-0 E/W cycle, each packet also holding an
             // already-dispatched col copy).  Single-flit cross-axis fan-outs
             // never wait across flits and were verified deadlock-free.
-            const int nflits = (m_recs[e.conts[0].rec].bytes + m_flit_bytes - 1)
-                               / m_flit_bytes;
+            const int nflits = flitsForBytes(m_recs[e.conts[0].rec].bytes);
             e.replicate = same_axis || (nflits == 1);
         }
     }
@@ -480,8 +478,7 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
             // this burst's arrival completion is the group's only arrival
             g.arrivals_remaining = 1;
         } else {
-            m_relayDrainFlits += (m_recs[rec].bytes + m_flit_bytes - 1) /
-                                 m_flit_bytes;
+            m_relayDrainFlits += flitsForBytes(m_recs[rec].bytes);
         }
         hr.action = HOOK_EJECT;
         hr.cls = -1;                  // segmented: no VC classes
@@ -577,11 +574,20 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
 }
 
 int
+TraceReplay::flitsForBytes(int bytes) const
+{
+    int flits = (bytes + m_flit_bytes - 1) / m_flit_bytes;
+    if (Network::getDataHeaderFlit())
+        flits += 1;
+    return flits;
+}
+
+int
 TraceReplay::expectedFlits(int trace_id) const
 {
     int rec = (int)(trace_id - m_rep_base);
     assert(rec >= 0 && rec < (int)m_recs.size());
-    return (m_recs[rec].bytes + m_flit_bytes - 1) / m_flit_bytes;
+    return flitsForBytes(m_recs[rec].bytes);
 }
 
 void
@@ -654,8 +660,8 @@ TraceReplay::reductionHint(int router_id, int trace_id) const
     if (!g.engine)
         return h;
     const TraceRec &cont = m_recs[g.cont];
-    const int flits = (r.bytes + m_flit_bytes - 1) / m_flit_bytes;
-    if (flits != (cont.bytes + m_flit_bytes - 1) / m_flit_bytes)
+    const int flits = flitsForBytes(r.bytes);
+    if (flits != flitsForBytes(cont.bytes))
         return h;
 
     h.eligible = true;

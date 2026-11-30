@@ -94,6 +94,14 @@ class Network : public ClockedObject
 
     static uint32_t MessageSizeType_to_int(MessageSizeType size_type);
 
+    // AIGCIC_NOC: data-class flit sizing mode. When true a data-class
+    // message occupies ceil(payload / flit_size) + 1 flits (the header
+    // gets its own flit, stock-gem5 style); when false the payload-only
+    // rule ceil(payload / flit_size) applies. Control messages are never
+    // enlarged. Used by NetworkInterface::flitisizeMessage and by the
+    // trace-replay plan accounting (TraceReplay::recFlits).
+    static bool getDataHeaderFlit() { return m_data_header_flit; }
+
     // returns the queue requested for the given component
     void setToNetQueue(NodeID global_id, bool ordered, int netNumber,
                                std::string vnet_type, MessageBuffer *b);
@@ -164,6 +172,7 @@ class Network : public ClockedObject
     Topology* m_topology_ptr;
     static uint32_t m_control_msg_size;
     static uint32_t m_data_msg_size;
+    static bool m_data_header_flit;
 
     // vector of queues from the components
     std::vector<std::vector<MessageBuffer*> > m_toNetQueues;

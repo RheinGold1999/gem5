@@ -387,14 +387,20 @@ parser.add_argument(
     "--data-msg-size",
     type=int,
     default=64,
-    help="Data-message payload size in bytes for the network (default 64).\
-                        Garnet sizes a packet's flit count as\
-                        ceil((data_msg_size + control_msg_size) / flit_size),\
-                        with control_msg_size=8 and flit_size=16 by default,\
-                        so the default gives (64+8)/16 = 5 flits for a data\
-                        (ST/response vnet) packet and 8/16 = 1 flit for\
-                        control packets. Lower it to make data packets 1 flit\
-                        (e.g. --data-msg-size 8 -> (8+8)/16 = 1 flit).",
+    help="Data-message payload size in bytes for the network (default 64).")
+
+parser.add_argument(
+    "--data-header-flit",
+    action="store_true",
+    default=False,
+    help="Count the message header as its own flit for data-class messages: \
+                        a data packet occupies ceil(data_msg_size/flit_size)+1 \
+                        flits (stock-gem5 style) instead of the default \
+                        payload-only ceil(data_msg_size/flit_size). Control \
+                        packets are always 1 flit. With the default \
+                        data_msg_size=128/flit_size=128 this makes a 128 B \
+                        data packet 2 flits instead of 1; a --burst-size \
+                        2048 write goes from 16 to 17 flits.",
 )
 
 parser.add_argument(
@@ -430,8 +436,8 @@ Ruby.define_options(parser)
 # so the fabric keeps 32 routers/dirs and traffic is masked to the
 # top-left 4x6. Override with --num-active-columns=0 --num-active-rows=0.
 # 1024-bit links -> 128B flits: control messages (8B) and default data
-# messages (64B + 8B) are a single flit. For burst traffic raise the
-# payload together with the line size, e.g.
+# messages (128B, payload only) are a single flit. For burst traffic
+# raise the payload together with the line size, e.g.
 #   --cacheline-size 1024 --data-msg-size 1024
 # (they must be passed together: data_msg_size <= cacheline_size is
 # enforced by the Ruby core). Burst flits = ceil(data_length / 128B);
@@ -851,11 +857,14 @@ system.ruby.clk_domain = SrcClockDomain(
     clock=args.ruby_clock, voltage_domain=system.voltage_domain
 )
 
-# Override the network data-message size. The Garnet NI sizes a packet as
-# ceil((data_msg_size + control_msg_size) / flit_size) flits, so with the
-# default 64 data packets are 5 flits; pass --data-msg-size 8 to make them
-# 1 flit (control packets are always 1 flit).
+# Override the network data-message size. The Garnet NI sizes a data
+# packet as ceil(data_msg_size / flit_size) flits (payload only; the
+# header rides inside the first flit), and a control packet as
+# ceil(control_msg_size / flit_size) = 1 flit. With the default 128 B
+# data / 128 B flit this is 1 flit; --data-header-flit adds one extra
+# header flit to every data-class message instead.
 system.ruby.network.data_msg_size = args.data_msg_size
+system.ruby.network.data_header_flit = args.data_header_flit
 
 # Trace replay: wire the plan into the network and create the global
 # scheduler (created after the network so its init() sees the loaded plan).

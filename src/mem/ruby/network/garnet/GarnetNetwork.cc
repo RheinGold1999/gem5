@@ -181,6 +181,15 @@ GarnetNetwork::init()
     assert(m_topology_ptr != NULL);
     m_topology_ptr->createLinks(this);
 
+    // AIGCIC_NOC: the optional data-header flit (data-class messages sized
+    // ceil(payload/flit)+1 by NetworkInterface::flitisizeMessage) is
+    // incompatible with serialize/deserialize bridges: their width
+    // conversion rebuilds each flit from the payload bytes (flit::msgSize)
+    // and would drop the extra header flit at the seam.
+    fatal_if(!m_networkbridges.empty() && getDataHeaderFlit(),
+             "%s: data_header_flit is not supported together with "
+             "serializing/deserializing network bridges", name());
+
     // Initialize topology specific parameters
     if (getNumRows() > 0) {
         // Only for Mesh topology

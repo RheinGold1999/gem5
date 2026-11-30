@@ -311,6 +311,12 @@ class TraceReplay
 
     void maybeFire(int cont);
     int outportForHop(int router_id, int next_router) const;
+
+    // On-wire flit count of a trace burst: ceil(bytes / m_flit_bytes),
+    // plus one header flit when the network runs in data_header_flit
+    // mode (every trace message is data-class).  Must stay in sync with
+    // NetworkInterface::flitisizeMessage.
+    int flitsForBytes(int bytes) const;
     // [A3] XY turn mode: in-network rewrite eligibility.  (dr,dc) =
     // arrival hop delta, (cr,cc2) = continuation hop delta.  Delta
     // convention (dir_of / fabric row,col): dc != 0 = ROW segment

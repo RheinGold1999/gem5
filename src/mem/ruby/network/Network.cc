@@ -54,6 +54,7 @@ namespace ruby
 uint32_t Network::m_virtual_networks;
 uint32_t Network::m_control_msg_size;
 uint32_t Network::m_data_msg_size;
+bool Network::m_data_header_flit;
 
 Network::Network(const Params &p)
     : ClockedObject(p)
@@ -68,6 +69,10 @@ Network::Network(const Params &p)
     // data_length bytes occupies ceil(data_length / flit_size) flits.
     // Control messages keep using m_control_msg_size.
     m_data_msg_size = p.data_msg_size;
+
+    // AIGCIC_NOC opt-in: count the header as an extra flit for data-class
+    // messages (ceil(payload / flit_size) + 1). Off by default.
+    m_data_header_flit = p.data_header_flit;
 
     m_ruby_system = p.ruby_system;
     m_ruby_system->registerNetwork(this);

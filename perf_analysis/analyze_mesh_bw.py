@@ -239,7 +239,7 @@ def read_config(path):
                    the DMA's OUT, responseFromDir is its IN). Only present when
                    gem5 serialised the ports (MI_example does, some configs do
                    not) -- the per-link view falls back to the name rule then.
-      data_msg_size / control_msg_size / ni_flit_size
+      data_msg_size / control_msg_size / ni_flit_size / data_header_flit
                    [system.ruby.network] sizing params. Together they fix the
                    flit count gem5 actually puts on the wire (this fork:
                    Network.cc sets m_data_msg_size = data_msg_size WITHOUT
@@ -248,6 +248,8 @@ def read_config(path):
                      data pkt flits = ceil(data_msg_size / ni_flit_size)
                      ctrl pkt flits = ceil(control_msg_size / ni_flit_size)
                    e.g. 64B or 128B data at 1024-bit links -> 1 flit.
+                   With data_header_flit=True every data-class message gets
+                   one extra header flit (ceil(payload/flit)+1).
                    None if not found.
       burst_size   burst_size= of the GarnetSyntheticTraffic testers
                    (--burst-size, 0 = off). When > 0 every data-class
@@ -263,7 +265,7 @@ def read_config(path):
            "ext_map": {}, "buf_dir": {},
            "data_msg_size": None, "control_msg_size": None,
            "ni_flit_size": None, "ext_order": [], "vcs_per_vnet": None,
-           "burst_size": None}
+           "burst_size": None, "data_header_flit": False}
     if not os.path.exists(path):
         return cfg
     in_network = False
@@ -348,6 +350,10 @@ def read_config(path):
                 m = re.match(r"^\s*data_msg_size=(\d+)", line)
                 if m and cfg["data_msg_size"] is None:
                     cfg["data_msg_size"] = int(m.group(1))
+                m = re.match(r"^\s*data_header_flit=([Tt]rue|[Ff]alse)",
+                            line)
+                if m:
+                    cfg["data_header_flit"] = (m.group(1).lower() == "true")
                 m = re.match(r"^\s*control_msg_size=(\d+)", line)
                 if m and cfg["control_msg_size"] is None:
                     cfg["control_msg_size"] = int(m.group(1))
@@ -670,6 +676,12 @@ def run_analysis(stats_path, args):
                              "ni_flit_size; pass --flits-per-data-pkt"
                              % cfg["burst_size"])
                 sizing_src.append("burst=%dB" % cfg["burst_size"])
+            # --data-header-flit runs: every data-class message pays one
+            # extra flit for the message header (ceil(payload/flit)+1);
+            # control messages are never enlarged.
+            if cfg["data_header_flit"]:
+                auto_data += 1
+                sizing_src.append("header flit +1")
             if fpp_data is None:
                 fpp_data = auto_data
                 if not cfg["burst_size"]:

@@ -15,9 +15,12 @@ run's ``config.ini`` (``src_node`` / ``dst_node``).  The window side is
 The static side is rebuilt from ``records.csv`` (one row per record, with
 ``bytes`` and its ``next`` hop): a record occupies ``ceil(bytes/flit_bytes)``
 flits on the link ``router -> next``, ``flit_bytes`` being the run's
-``ni_flit_size`` (128 B here).  links.csv is cross-checked against that
-rebuild first (records + bytes per link, exactly what the plan compiler
-wrote), so a stale/edited links.csv cannot pass silently.
+``ni_flit_size`` (128 B here); when the run set ``data_header_flit=True``
+every record additionally pays one header flit (``ceil(bytes/flit)+1``,
+matching NetworkInterface::flitisizeMessage in that mode).  links.csv is
+cross-checked against that rebuild first (records + bytes per link, exactly
+what the plan compiler wrote), so a stale/edited links.csv cannot pass
+silently.
 
 Usage:
   python3 tools/trace_plan/check_link_flits.py <stats.txt> <config.ini> \
@@ -37,6 +40,8 @@ def parse_config(path):
     """{link_name: (src_router_id, dst_router_id)} + grid geometry."""
     links = {}
     num_rows = 0
+    flit_bytes = 128           # fallback; overridden by ni_flit_size=
+    data_header_flit = False
     cur = None
     with open(path) as f:
         for line in f:
@@ -54,8 +59,12 @@ def parse_config(path):
                 num_rows = int(m.group(1))
                 continue
             m = re.match(r"^ni_flit_size=([0-9]+)$", line.strip())
-            if m:
+            if m and flit_bytes == 128:
                 flit_bytes = int(m.group(1))
+                continue
+            m = re.match(r"^data_header_flit=([Tt]rue|[Ff]alse)$", line.strip())
+            if m:
+                data_header_flit = (m.group(1).lower() == "true")
                 continue
             if cur is None:
                 continue
@@ -67,7 +76,6 @@ def parse_config(path):
             if rm:
                 links[cur][side] = int(rm.group(1))
     grid = {k: tuple(v) for k, v in links.items() if None not in v}
-    flit_bytes = 128
     n_routers = 0
     with open(path) as f:
         for line in f:
@@ -75,7 +83,7 @@ def parse_config(path):
                         line.strip()):
                 n_routers += 1
     cols = (n_routers // num_rows) if num_rows and n_routers else 0
-    return grid, cols, flit_bytes
+    return grid, cols, flit_bytes, data_header_flit
 
 
 def parse_flits(path):
@@ -102,7 +110,7 @@ def parse_links_csv(path):
     return out
 
 
-def parse_records_csv(path, flit_bytes):
+def parse_records_csv(path, flit_bytes, data_header_flit=False):
     """{('r0c0','r0c1'): (records, bytes, flits)} from records.csv."""
     out = {}
     with open(path) as f:
@@ -112,7 +120,10 @@ def parse_records_csv(path, flit_bytes):
             acc = out.setdefault(key, [0, 0, 0])
             acc[0] += 1
             acc[1] += b
-            acc[2] += math.ceil(b / flit_bytes) if b else 1
+            flits = math.ceil(b / flit_bytes) if b else 1
+            if data_header_flit:
+                flits += 1
+            acc[2] += flits
     return {k: tuple(v) for k, v in out.items()}
 
 
@@ -121,10 +132,11 @@ def node_name(router_id, cols):
 
 
 def main(stats, config, window):
-    grid, cols, flit_bytes = parse_config(config)
+    grid, cols, flit_bytes, data_header_flit = parse_config(config)
     flits = parse_flits(stats)
     links_csv = parse_links_csv("%s/links.csv" % window)
-    static = parse_records_csv("%s/records.csv" % window, flit_bytes)
+    static = parse_records_csv("%s/records.csv" % window, flit_bytes,
+                               data_header_flit)
 
     errs = []
     # 0. internal consistency: records.csv must rebuild links.csv exactly
@@ -177,9 +189,12 @@ def main(stats, config, window):
             errs.append("link %s>%s: runtime %d flits != window %d flits"
                         % (k[0], k[1], got[k], want[k]))
 
-    print("flit size %d B; links: %d active runtime (%d inactive links "
+    print("flit size %d B%s; links: %d active runtime (%d inactive links "
           "ignored), %d in window; total flits %d vs %d"
-          % (flit_bytes, len(got), inactive, len(want),
+          % (flit_bytes,
+             " + 1 header flit per data-class message" if data_header_flit
+             else "",
+             len(got), inactive, len(want),
              sum(got.values()), sum(want.values())))
     if errs:
         for e in errs:

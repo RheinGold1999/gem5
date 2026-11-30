@@ -67,3 +67,12 @@ class RubyNetwork(ClockedObject):
         "Size of data messages. Defaults to the parent "
         "RubySystem cache line size.",
     )
+
+    data_header_flit = Param.Bool(
+        False,
+        "Count the message header as its own flit for data-class "
+        "messages: flits = ceil(data_size / flit_size) + 1 (stock-gem5 "
+        "style). Default False keeps the payload-only sizing "
+        "ceil(data_size / flit_size); control messages are never enlarged "
+        "in either mode.",
+    )
