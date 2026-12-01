@@ -48,6 +48,71 @@ Everything outside the network is intentionally ideal or minimal:
   analysis tools (`perf_analysis/analyze_mesh_bw.py` auto flits/pkt,
   `tools/trace_plan/check_link_flits.py` per-link EXACT). Plans stay
   byte-based; incompatible with ser/des bridges (fatal at init).
+* **Flit-datagram arbitration** (`--flit-datagram`,
+  `RubyNetwork.flit_datagram`, **default ON for every mode since
+  2025-12-01**; requires `--vcs-per-vnet=1` — auto-resolved to 1 when
+  `--vcs-per-vnet` is not given explicitly, fatal on an explicit
+  conflicting value; `--no-flit-datagram` restores stock wormhole + the
+  vcs=2 default bit-for-bit; the default auto-disables with a printed
+  warning under the in-router engines — an explicit `--flit-datagram`
+  there stays fatal; composes with `--trace-write-ack`, see spec §12.7):
+  every flit is typed
+  `HEAD_TAIL_` and arbitrates for itself — per-flit route compute,
+  SA and channel ownership; the vnet's single VC per link becomes a
+  shared credit-gated channel whose buffer accepts any flit whenever a
+  slot is free (multiple messages' flits coexist; no one-packet-per-VC
+  allocation). Wormhole per-packet VC pinning is bypassed:
+  `SwitchAllocator` reads the per-flit `outport` (stamped at consume
+  for the top flit), uses `outvc = vnet`, gates sends on credit only,
+  and emits the free-signal credit per flit (so the source NI may
+  append further messages behind the current one on the same out-VC);
+  `OutputUnit::has_credit` drops its ACTIVE-state assert. Endpoints
+  still see the true message boundaries: `flit` carries
+  `m_msg_head/m_msg_tail` flags (mode-independent, mirrored from the
+  type in wormhole mode), the NI reassembles by a per-message count
+  (`m_dgram_pending`, keyed by `MsgPtr`) and counts each message once
+  in packet stats; the completing flit delivers the whole message.
+  Deadlock-free like stock single-flit control traffic (each flit holds
+  one buffer slot). Explicit `--flit-datagram` is fatal together with
+  the in-router engines under `--synthetic=trace` (`--enable-multicast` /
+  `--enable-reduction`: their fork/merge machinery assumes in-order
+  wormhole streams) and with ser/des
+  bridges. **Engine-off trace replay IS supported** (fanout-reinject +
+  copybuf tap): `TraceReplay::hook` caches its per-(router, record)
+  decision in `m_dgram_hook_cache` so every flit of a record replays the
+  head's decision without re-firing tap/RELAY/HoldGroup side effects
+  (the decision is ROUTER-dependent — PASS in transit, REWRITE/EJECT at
+  the fork — so the key must include the router id; a record-only key
+  wedges the window: the fork hook replays the source's cached PASS, the
+  straight continuation is never realized); the tail delivery count uses
+  the flit's own `get_id()+1` (VC counters reset per flit); SA skips the
+  VC-level tvc route stamping (flit route is authoritative). Validated
+  s1/s4 × {dg, dg+data-header-flit}: A-F PASS, per-link EXACT, tap counts
+  canonical — see `log/aigcic_noc/trace/dg_ab_vcs1/AB-SUMMARY.md`
+  (+1-header penalty +6.6..9.9%; dg matches wormhole vcs=2 at half the
+  VCs, beats wormhole vcs=1 by 18-23%). The NI **admission door is credit-gated**
+  (space-driven, 2025-11-30 fix): in datagram mode `flitisizeMessage`
+  no longer sets the out-VC ACTIVE, so `calculateVC` admits whenever
+  the (unbounded) door FIFO can accept and transmission alone waits
+  for credits — the same space-gated semantics as the router VCs;
+  `ni_src_{xfer,busy,idle}` are accounted at the FLIT level in this
+  mode (set bit = flit on the wire; `m_dgram_sent_mask`), and the
+  NI-side deadlock watchdog is disarmed (mode is deadlock-free by
+  construction). Measured (uniform_random inj=0.99, 2048 B bursts):
+  sustained +34% messages vs wormhole at the same vcs=1 and +9% vs
+  wormhole vcs=2 — per-flit statistical multiplexing removes wormhole
+  HOL blocking; queueing moves from the NI door into the network
+  (netAvg ~1209 cyc vs NIq ~1838 cyc for wormhole vcs=1). Neighbor
+  200k-cycle A/B post-fix (`log/aigcic_noc/datagram_ab/neighbor_200k/`,
+  supersedes the 1M pre-fix table in `neighbor_1m/`): dg 37.5 msgs/cyc
+  (1.56/node, NIq 20, busiest link 92%) vs wh2 10.6 (0.44/node, NIq
+  208, 25%) vs wh1 5.3 — the door fix lifts single-flit datagram 7×
+  and finally puts the fabric, not the door, on the critical path;
+  with the honest door dg beats dg+`--data-header-flit` 1.57× (both
+  carry ~36 flits/cyc; the +1 header flit is pure wire overhead once
+  the door pipelines). The pre-fix numbers ("dgh 4.45× dg", "+48% at
+  128 B") were door artifacts of the one-unacked-message-per-RTT
+  admission and are historical.
 * **Burst transactions** (`--burst-size=<bytes>`, default 0 = off): a
   NoC-level burst stamped on every synthetic request. Verified flit
   counts at B=2048/128 B flits: write PUTX 16, WB_ACK 1, read GETX 1,

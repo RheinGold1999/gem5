@@ -40,6 +40,7 @@
 #include "base/statistics.hh"
 #include "debug/RubyNetwork.hh"
 #include "mem/ruby/network/MessageBuffer.hh"
+#include "mem/ruby/network/Network.hh"
 #include "mem/ruby/network/garnet/Credit.hh"
 #include "mem/ruby/network/garnet/flitBuffer.hh"
 #include "mem/ruby/slicc_interface/Message.hh"
@@ -246,7 +247,7 @@ NetworkInterface::dequeueCallback()
 }
 
 void
-NetworkInterface::incrementStats(flit *t_flit)
+NetworkInterface::incrementStats(flit *t_flit, bool msg_complete)
 {
     int vnet = t_flit->get_vnet();
 
@@ -276,7 +277,7 @@ NetworkInterface::incrementStats(flit *t_flit)
     // the distribution is consistent with average_flit_network_latency.
     m_net_ptr->increment_flit_network_dist(network_delay, vnet);
 
-    if (t_flit->get_type() == TAIL_ || t_flit->get_type() == HEAD_TAIL_) {
+    if (msg_complete) {
         m_net_ptr->increment_received_packets(vnet);
         m_net_ptr->increment_packet_network_latency(network_delay, vnet);
         m_net_ptr->increment_packet_queueing_latency(queueing_delay, vnet);
@@ -344,21 +345,48 @@ NetworkInterface::wakeup()
             msg_ptr = b->peekMsgPtr();
             if (flitisizeMessage(msg_ptr, vnet)) {
                 b->dequeue(curTime);
-                m_src_xfer[vnet]++;
+                // flit-datagram accounts the door at the FLIT level (see
+                // the pass after scheduleOutputLink()); admission into
+                // the FIFO is unconditional there.
+                if (!Network::getFlitDatagram())
+                    m_src_xfer[vnet]++;
             } else {
                 // No free output VC: the network refused the head message
                 // (credit starvation = backpressure at the injection door).
-                m_src_busy[vnet]++;
+                if (!Network::getFlitDatagram())
+                    m_src_busy[vnet]++;
             }
             if (pending > 1) {
                 m_src_backlog[vnet] += pending - 1;
             }
         } else {
-            m_src_idle[vnet]++;
+            if (!Network::getFlitDatagram())
+                m_src_idle[vnet]++;
         }
     }
 
     scheduleOutputLink();
+
+    // flit-datagram door accounting (flit level): admission into the
+    // door FIFO is credit-unconstrained, so the message-level counters
+    // above would read 100% XFER and hide the real backpressure.
+    // XFER = a flit left the Local link this cycle; BUSY = flits queued
+    // but credit-blocked (the true door backpressure); IDLE = the door
+    // FIFO is empty.  m_dgram_sent_mask is set by scheduleOutputPort.
+    if (Network::getFlitDatagram()) {
+        for (int vnet = 0; vnet < inNode_ptr.size(); ++vnet) {
+            if (inNode_ptr[vnet] == nullptr)
+                continue;
+            const int vc = vnet * m_vc_per_vnet;
+            if (m_dgram_sent_mask & (1u << vnet))
+                m_src_xfer[vnet]++;
+            else if (niOutVcs[vc].getSize() > 0)
+                m_src_busy[vnet]++;
+            else
+                m_src_idle[vnet]++;
+        }
+        m_dgram_sent_mask = 0;
+    }
 
     // Check if there are flits stalling a virtual channel. Track if a
     // message is enqueued to restrict ejection to one message per cycle.
@@ -383,11 +411,34 @@ NetworkInterface::wakeup()
             int vnet = t_flit->get_vnet();
             t_flit->set_dequeue_time(curTick());
 
-            // If a tail flit is received, enqueue into the protocol buffers
-            // if space is available. Otherwise, exchange non-tail flits for
-            // credits.
-            if (t_flit->get_type() == TAIL_ ||
-                t_flit->get_type() == HEAD_TAIL_) {
+            // Decide whether this flit completes its message.  Stock
+            // wormhole: the TAIL/HEAD_TAIL typed flit does.  In
+            // flit-datagram mode every flit is typed HEAD_TAIL_ and the
+            // flits of one transfer may arrive out of order (each takes
+            // an independent out-VC); the NI never buffers the
+            // non-completing flits (every flit carries the whole message
+            // pointer), so count per message and deliver when the last
+            // flit lands.
+            bool msg_complete;
+            if (Network::getFlitDatagram() && t_flit->get_size() > 1) {
+                const void *key = t_flit->get_msg_ptr().get();
+                auto it = m_dgram_pending.find(key);
+                if (it == m_dgram_pending.end()) {
+                    it = m_dgram_pending.emplace(
+                            key, t_flit->get_size()).first;
+                }
+                msg_complete = (--it->second == 0);
+                if (msg_complete)
+                    m_dgram_pending.erase(it);
+            } else {
+                msg_complete = (t_flit->get_type() == TAIL_ ||
+                                t_flit->get_type() == HEAD_TAIL_);
+            }
+
+            // If the message's last flit is received, enqueue into the
+            // protocol buffers if space is available. Otherwise, exchange
+            // non-completing flits for credits.
+            if (msg_complete) {
                 if (!iPort->messageEnqueuedThisCycle &&
                     outNode_ptr[vnet]->areNSlotsAvailable(1, curTime)) {
                     // Space is available. Enqueue to protocol buffer.
@@ -402,7 +453,7 @@ NetworkInterface::wakeup()
                                                true, curTick());
                     iPort->sendCredit(cFlit);
                     // Update stats and delete flit pointer
-                    incrementStats(t_flit);
+                    incrementStats(t_flit, true);
                     delete t_flit;
                     iPort->messageEnqueuedThisCycle = true;
                 } else {
@@ -417,7 +468,8 @@ NetworkInterface::wakeup()
                         dequeueCallback(); });
                 }
             } else {
-                // Non-tail flit. Send back a credit but not VC free signal.
+                // Non-completing flit. Send back a credit but not VC free
+                // signal.
                 Credit *cFlit = new Credit(t_flit->get_vc(), false,
                                                curTick());
                 // Simply send a credit back since we are not buffering
@@ -425,7 +477,7 @@ NetworkInterface::wakeup()
                 iPort->sendCredit(cFlit);
 
                 // Update stats and delete flit pointer.
-                incrementStats(t_flit);
+                incrementStats(t_flit, false);
                 delete t_flit;
             }
 
@@ -496,7 +548,7 @@ NetworkInterface::checkStallQueue()
                     iPort->sendCredit(cFlit);
 
                     // Update Stats
-                    incrementStats(stallFlit);
+                    incrementStats(stallFlit, true);
 
                     // Flit can now safely be deleted and removed from stall
                     // queue
@@ -650,7 +702,16 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
         }
 
         m_ni_out_vcs_enqueue_time[vc] = curTick();
-        outVcState[vc].setState(ACTIVE_, curTick());
+        // flit-datagram: the door VC is a shared, credit-gated FIFO.
+        // Admission must depend on downstream buffer space only (the
+        // credit check in scheduleOutputPort), never on the
+        // one-unacked-message ACTIVE/IDLE handshake -- with it a
+        // single-flit message serializes the door to one message per
+        // free-signal round trip.  Keep the out-VC IDLE so calculateVC
+        // always admits; the per-flit free signals then only refresh
+        // credits (and the state, harmlessly).
+        if (!Network::getFlitDatagram())
+            outVcState[vc].setState(ACTIVE_, curTick());
     }
     return true ;
 }
@@ -735,8 +796,10 @@ NetworkInterface::scheduleOutputPort(OutputPort *oPort)
                // Scheduling the flit
                scheduleFlit(t_flit);
 
-               if (t_flit->get_type() == TAIL_ ||
-                  t_flit->get_type() == HEAD_TAIL_) {
+               if (Network::getFlitDatagram())
+                   m_dgram_sent_mask |= (1u << t_vnet);
+
+               if (t_flit->is_msg_tail()) {
                    m_ni_out_vcs_enqueue_time[vc] = Tick(INFINITE_);
                }
 

@@ -197,6 +197,23 @@ class TraceReplay
     HookResult hook(Router *router, int inport, int vc, int trace_id,
                     flit *t_flit);
 
+    // AIGCIC_NOC flit-datagram: every flit is HEAD_TAIL and therefore
+    // takes the head path, so hook() would fire per FLIT of a record
+    // while its side effects (tap delivery, RELAY events, HoldGroup
+    // state, hook stats) are per RECORD AND PER ROUTER: a stream PASSes
+    // through transit routers but is REWITTEN/EJECTed at its next-hop
+    // (fork) router.  The cache is therefore keyed by (router, record):
+    // the first flit of a record at a given router computes and caches
+    // the decision, every later flit of the same record at that router
+    // replays it without re-triggering side effects.  Cleared at
+    // windowStart (ids are per-repetition anyway).
+    std::unordered_map<uint64_t, HookResult> m_dgram_hook_cache;
+
+    // The uncached, side-effectful hook body (wormhole mode calls this
+    // directly: the head flit is the only hook consumer).
+    HookResult hookCompute(Router *router, int inport, int vc, int trace_id,
+                           flit *t_flit);
+
     // Realize one LOCAL tap copy of record 'rec' at 'router'.  Two
     // realizations (GarnetNetwork param trace_tap_copybuf):
     //   * copybuf: clone the copy into the input port's own FIFO; the local

@@ -32,6 +32,7 @@
 #include "mem/ruby/network/garnet/OutputUnit.hh"
 
 #include "debug/RubyNetwork.hh"
+#include "mem/ruby/network/Network.hh"
 #include "mem/ruby/network/garnet/Credit.hh"
 #include "mem/ruby/network/garnet/CreditLink.hh"
 #include "mem/ruby/network/garnet/Router.hh"
@@ -88,7 +89,12 @@ OutputUnit::increment_credit(int out_vc)
 bool
 OutputUnit::has_credit(int out_vc)
 {
-    assert(outVcState[out_vc].isInState(ACTIVE_, curTick()));
+    // AIGCIC_NOC flit-datagram: the vnet's single out-VC is a shared
+    // credit-gated channel — the per-packet ACTIVE/IDLE allocation
+    // state machine is bypassed, so the state (IDLE between the
+    // per-flit free signals) says nothing about credit availability.
+    if (!Network::getFlitDatagram())
+        assert(outVcState[out_vc].isInState(ACTIVE_, curTick()));
     return outVcState[out_vc].has_credit();
 }
 

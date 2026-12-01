@@ -55,6 +55,7 @@ uint32_t Network::m_virtual_networks;
 uint32_t Network::m_control_msg_size;
 uint32_t Network::m_data_msg_size;
 bool Network::m_data_header_flit;
+bool Network::m_flit_datagram;
 
 Network::Network(const Params &p)
     : ClockedObject(p)
@@ -73,6 +74,10 @@ Network::Network(const Params &p)
     // AIGCIC_NOC opt-in: count the header as an extra flit for data-class
     // messages (ceil(payload / flit_size) + 1). Off by default.
     m_data_header_flit = p.data_header_flit;
+
+    // AIGCIC_NOC opt-in: single-flit (datagram) arbitration granularity.
+    // Off by default (stock wormhole).
+    m_flit_datagram = p.flit_datagram;
 
     m_ruby_system = p.ruby_system;
     m_ruby_system->registerNetwork(this);

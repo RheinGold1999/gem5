@@ -110,8 +110,7 @@ InputUnit::inNetPreConsume()
     const int vc = peek->get_vc();
     if (vc < 0 || vc >= (int)m_mc_packet.size())
         return false;
-    const bool last = (peek->get_type() == TAIL_ ||
-                       peek->get_type() == HEAD_TAIL_);
+    const bool last = peek->is_msg_tail();
     auto *mu = m_router->getMulticastUnit();
     auto *ru = m_router->getReductionUnit();
 
@@ -123,8 +122,7 @@ InputUnit::inNetPreConsume()
     // be a member of a later merge: its head enters here again and is
     // re-stamped with the new operation's metadata.
     const ReductionPacketMeta &rmeta = peek->get_red_meta();
-    const bool red_head = (peek->get_type() == HEAD_ ||
-                           peek->get_type() == HEAD_TAIL_);
+    const bool red_head = peek->is_msg_head();
     if (ru->enabled() && m_router->traceEnabled() &&
         ru->handlesInport(m_id) &&
         (peek->get_in_net_kind() == InNetKind::None ||
@@ -262,8 +260,7 @@ InputUnit::inNetPreConsume()
 
     // (3) head flit of a trace stream with a fan-out plan: full-packet
     // admission into the fork buffer.
-    const bool is_head = (peek->get_type() == HEAD_ ||
-                          peek->get_type() == HEAD_TAIL_);
+    const bool is_head = peek->is_msg_head();
     if (!mu->enabled() || !is_head || !m_router->traceEnabled() ||
         peek->get_in_net_kind() != InNetKind::None)
         return false;
@@ -419,8 +416,20 @@ InputUnit::wakeup()
                              (t_flit->get_type() == HEAD_TAIL_);
 
         if (is_head) {
-            assert(virtualChannels[vc].get_state() == IDLE_);
-            set_vc_active(vc, curTick());
+            if (virtualChannels[vc].get_state() == IDLE_) {
+                set_vc_active(vc, curTick());
+            } else {
+                // flit-datagram mode: the source NI credit-streams the
+                // back-to-back flits of one transfer into this VC, so a
+                // "head" can land while the previous datagram flit is
+                // still in the buffer.  Each flit is its own packet here,
+                // so refresh the VC's arrival time and let it carry its
+                // own route.
+                panic_if(!Network::getFlitDatagram(),
+                         "Router[%d]: head flit arrived on active VC %d",
+                         m_router->get_id(), vc);
+                set_vc_active(vc, curTick());
+            }
 
             if (trace && tid >= 0) {
                 McPlan &plan = m_mc_plan[vc];
@@ -450,6 +459,11 @@ InputUnit::wakeup()
                     // buffer before this head was consumed); this VC keeps
                     // carrying only the primary stream toward hr.outport.
                     grant_outport(vc, hr.outport);
+                    // flit-datagram: every flit of the record replays this
+                    // cached decision here -- each must also carry its own
+                    // outport for the per-flit SA (InputUnit-level grant
+                    // is a single-packet cache).
+                    t_flit->set_outport(hr.outport);
                 } else if (hr.action == TraceReplay::HOOK_EJECT) {
                     // hold point: eject the stream into the local dir (the
                     // dir pops it silently); the continuation's stream is
@@ -465,6 +479,8 @@ InputUnit::wakeup()
                     int outport = m_router->route_compute(
                         t_flit->get_route(), m_id, m_direction);
                     grant_outport(vc, outport);
+                    // flit-datagram: per-flit outport (see HOOK_REWRITE)
+                    t_flit->set_outport(outport);
                 } else {
                     // terminal (eject here): unconstrained class -- or
                     // source pass-through: pinned to class 0 (F10) so the
@@ -479,6 +495,8 @@ InputUnit::wakeup()
                     // The output port field in the flit is updated after it
                     // wins SA
                     grant_outport(vc, outport);
+                    // flit-datagram: per-flit outport (see HOOK_REWRITE)
+                    t_flit->set_outport(outport);
                 }
             } else {
                 resetTraceVc(vc, -1, -1, 0);
@@ -491,6 +509,11 @@ InputUnit::wakeup()
                 // The output port field in the flit is updated after it
                 // wins SA
                 grant_outport(vc, outport);
+                // AIGCIC_NOC flit-datagram: every flit takes the head
+                // path, so each flit must also remember its own outport:
+                // the VC-level field is a single-packet cache that the
+                // next buffered flit's consume overwrites.
+                t_flit->set_outport(outport);
             }
         } else {
             assert(virtualChannels[vc].get_state() == ACTIVE_);
@@ -535,15 +558,19 @@ InputUnit::wakeup()
         // Burst completion: the tail flit of the arriving record just
         // landed. Fires the arrival event with the identity the stream
         // carried on this hop (the record whose delivery this is).
-        if (trace && tid >= 0 &&
-            (t_flit->get_type() == TAIL_ ||
-             t_flit->get_type() == HEAD_TAIL_)) {
+        if (trace && tid >= 0 && t_flit->is_msg_tail()) {
             // spec 6: the delivered burst's flit count must equal the
-            // plan's ceil(bytes/flit) for the record it delivered
-            panic_if(m_trace_vc[vc].flits !=
+            // plan's ceil(bytes/flit) for the record it delivered.
+            // flit-datagram: every flit resets the VC's counter, so count
+            // from the flit's own index instead (datagram flits of one
+            // record stay in order end-to-end: FIFO VCs + deterministic
+            // per-leg routes).
+            const int delivered = Network::getFlitDatagram() ?
+                (int)t_flit->get_id() + 1 : m_trace_vc[vc].flits;
+            panic_if(delivered !=
                          m_router->traceExpectedFlits(tid),
                      "Router[%d]: burst of rec %d delivered %d flits, "
-                     "plan expects %d", m_id, tid, m_trace_vc[vc].flits,
+                     "plan expects %d", m_id, tid, delivered,
                      m_router->traceExpectedFlits(tid));
             m_router->traceArrival(m_id, vc, tid);
         }

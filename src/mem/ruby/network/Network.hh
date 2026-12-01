@@ -102,6 +102,14 @@ class Network : public ClockedObject
     // trace-replay plan accounting (TraceReplay::recFlits).
     static bool getDataHeaderFlit() { return m_data_header_flit; }
 
+    // AIGCIC_NOC: flit-datagram mode. When true every flit is typed
+    // HEAD_TAIL and the network arbitrates each flit as its own packet
+    // (single-flit route compute / out-VC allocation / channel release);
+    // the endpoints recover the transfer framing via
+    // flit::is_msg_head/is_msg_tail. When false (default) stock wormhole
+    // behavior applies.
+    static bool getFlitDatagram() { return m_flit_datagram; }
+
     // returns the queue requested for the given component
     void setToNetQueue(NodeID global_id, bool ordered, int netNumber,
                                std::string vnet_type, MessageBuffer *b);
@@ -173,6 +181,7 @@ class Network : public ClockedObject
     static uint32_t m_control_msg_size;
     static uint32_t m_data_msg_size;
     static bool m_data_header_flit;
+    static bool m_flit_datagram;
 
     // vector of queues from the components
     std::vector<std::vector<MessageBuffer*> > m_toNetQueues;

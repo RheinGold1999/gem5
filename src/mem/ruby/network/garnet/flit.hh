@@ -70,6 +70,13 @@ class flit
     RouteInfo get_route() { return m_route; }
     const MsgPtr& get_msg_ptr() const { return m_msg_ptr; }
     flit_type get_type() { return m_type; }
+    // True head/tail of the TRANSFER (independent of the wire-level type):
+    // in flit-datagram mode every flit is typed HEAD_TAIL_ for per-flit
+    // arbitration, so the endpoints read the transfer framing from these
+    // flags instead of the type.  Outside datagram mode they mirror the
+    // type (identical semantics to stock Garnet).
+    bool is_msg_head() const { return m_msg_head; }
+    bool is_msg_tail() const { return m_msg_tail; }
     std::pair<flit_stage, Tick> get_stage() { return m_stage; }
     Tick get_src_delay() { return src_delay; }
 
@@ -162,6 +169,8 @@ class flit
     Tick m_time;
     uint64_t m_enter_cycle;   // cycle the flit entered its current router
     flit_type m_type;
+    bool m_msg_head = false;
+    bool m_msg_tail = false;
     MsgPtr m_msg_ptr;
     int m_outport;
     InNetKind m_in_net_kind = InNetKind::None;

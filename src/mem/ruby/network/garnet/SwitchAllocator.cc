@@ -32,6 +32,7 @@
 #include "mem/ruby/network/garnet/SwitchAllocator.hh"
 
 #include "debug/RubyNetwork.hh"
+#include "mem/ruby/network/Network.hh"
 #include "mem/ruby/network/garnet/GarnetNetwork.hh"
 #include "mem/ruby/network/garnet/InputUnit.hh"
 #include "mem/ruby/network/garnet/OutputUnit.hh"
@@ -139,8 +140,16 @@ SwitchAllocator::arbitrate_inports()
             if (!input_unit->need_stage(invc, SA_, curTick()))
                 continue;
 
-            int outport = input_unit->get_outport(invc);
-            int outvc = input_unit->get_outvc(invc);
+            // AIGCIC_NOC flit-datagram: per-flit arbitration — read
+            // the top flit's own outport (stamped at consume), not the
+            // VC-level single-packet cache.  vcs_per_vnet == 1 (enforced
+            // at init): the vnet's single out-VC is a shared credit-
+            // gated channel, no per-packet allocation state to consult.
+            int outport = Network::getFlitDatagram() ?
+                input_unit->peekTopFlit(invc)->get_outport() :
+                input_unit->get_outport(invc);
+            int outvc = Network::getFlitDatagram() ?
+                get_vnet(invc) : input_unit->get_outvc(invc);
 
             // check if the flit in this InputVC is allowed to be sent
             // send_allowed conditions described in that function.
@@ -171,7 +180,9 @@ SwitchAllocator::arbitrate_inports()
 
         m_input_arbiter_activity++;
         m_requests[inport].push_back(
-            {input_unit->get_outport(winner), winner});
+            {Network::getFlitDatagram() ?
+                input_unit->peekTopFlit(winner)->get_outport() :
+                input_unit->get_outport(winner), winner});
     }
 }
 
@@ -209,7 +220,12 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     // input VC carries it from then on).  If none is free this cycle the
     // request is simply retried (SA re-evaluates every cycle).
     int outvc = input_unit->get_outvc(invc);
-    if (outvc == -1) {
+    if (Network::getFlitDatagram()) {
+        // AIGCIC_NOC flit-datagram: the vnet's single out-VC is a
+        // shared credit-gated channel (see send_allowed); the
+        // per-packet allocation state machine is bypassed.
+        outvc = get_vnet(invc);
+    } else if (outvc == -1) {
         outvc = vc_allocate(outport, inport, invc);
         if (outvc == -1)
             return false;
@@ -218,10 +234,18 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     flit *t_flit = input_unit->getTopFlit(invc);
 
     // this stream's identity / destination travels with the flit
-    RouteInfo route = t_flit->get_route();
-    route.trace_id = tvc.rec;
-    route.dest_router = tvc.dest;
-    t_flit->set_route(route);
+    if (!Network::getFlitDatagram()) {
+        // wormhole: the VC-level identity is authoritative (it was set by
+        // this packet's head at consume time and no other packet shares
+        // the VC yet).
+        RouteInfo route = t_flit->get_route();
+        route.trace_id = tvc.rec;
+        route.dest_router = tvc.dest;
+        t_flit->set_route(route);
+    }
+    // flit-datagram: the VC's bookkeeping may already belong to a LATER
+    // flit of another record sharing the VC -- the flit's own route
+    // (stamped at NI injection / hook rewrite) is authoritative.
 
     DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
                          "granted outvc %d at outport %d "
@@ -252,11 +276,23 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     if ((t_flit->get_type() == TAIL_) ||
         (t_flit->get_type() == HEAD_TAIL_)) {
 
-        // This Input VC should now be empty
-        assert(!(input_unit->isReady(invc, curTick())));
-
-        // Free this VC
-        input_unit->set_vc_idle(invc, curTick());
+        if (!(input_unit->isReady(invc, curTick()))) {
+            // This Input VC is now empty: free it.
+            input_unit->set_vc_idle(invc, curTick());
+        } else {
+            // flit-datagram mode: the upstream streams back-to-back
+            // datagram flits into this VC on credits (possibly of
+            // several packets), so the next flit can already be
+            // buffered when this one is granted.  Keep the VC active
+            // (VirtualChannel::need_stage asserts ACTIVE while the
+            // buffer holds a flit) — the free signal below tells the
+            // upstream the channel carries datagram flits, which is
+            // what lets the source NI append further messages to its
+            // single out-VC queue behind the current one.
+            panic_if(!Network::getFlitDatagram(),
+                     "Router[%d]: input VC %d not empty at tail grant",
+                     m_router->get_id(), invc);
+        }
 
         // Send a credit back
         // along with the information that this VC is now idle
@@ -411,6 +447,18 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
     // Check if ordering violated (in ordered vnet)
 
     int vnet = get_vnet(invc);
+
+    if (Network::getFlitDatagram()) {
+        // AIGCIC_NOC flit-datagram: vcs_per_vnet == 1 (enforced at
+        // init), so `outvc` is the vnet's single out-VC, used as a
+        // shared credit-gated channel.  A flit may enter whenever the
+        // downstream VC buffer has a free slot — no per-packet out-VC
+        // allocation / idle-state gate, so one VC buffer can hold
+        // flits of several packets at once.
+        auto output_unit = m_router->getOutputUnit(outport);
+        return output_unit->has_credit(outvc);
+    }
+
     bool has_outvc = (outvc != -1);
     bool has_credit = false;
 

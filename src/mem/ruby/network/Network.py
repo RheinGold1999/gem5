@@ -76,3 +76,17 @@ class RubyNetwork(ClockedObject):
         "ceil(data_size / flit_size); control messages are never enlarged "
         "in either mode.",
     )
+
+    flit_datagram = Param.Bool(
+        False,
+        "Arbitrate the network at single-flit granularity: every flit is "
+        "typed HEAD_TAIL and does its own route compute and switch "
+        "arbitration, so multi-flit transfers stream as independent "
+        "datagram flits. Requires vcs_per_vnet == 1: the vnet's single VC "
+        "is then a shared credit-gated channel — a flit is accepted "
+        "whenever the downstream VC buffer has a free slot, so one VC "
+        "buffer can hold flits of several packets at once (no per-packet "
+        "out-VC allocation). The endpoints still see the true transfer "
+        "framing (the NI reassembles message completion from the flit "
+        "count). Default False keeps stock wormhole behavior.",
+    )

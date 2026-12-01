@@ -190,6 +190,21 @@ GarnetNetwork::init()
              "%s: data_header_flit is not supported together with "
              "serializing/deserializing network bridges", name());
 
+    // AIGCIC_NOC: flit-datagram mode retypes every flit as a single-flit
+    // packet; a bridge's width conversion re-frames the stream from the
+    // payload bytes and cannot preserve that semantics.
+    fatal_if(!m_networkbridges.empty() && getFlitDatagram(),
+             "%s: flit_datagram is not supported together with "
+             "serializing/deserializing network bridges", name());
+
+    // AIGCIC_NOC flit-datagram: the mode is defined on a single shared
+    // (credit-gated) out-VC per vnet — the per-flit out-VC allocation
+    // machinery is bypassed entirely, so more than one VC per vnet has
+    // no meaning here.
+    fatal_if(getFlitDatagram() && m_max_vcs_per_vnet != 1,
+             "%s: flit_datagram requires vcs_per_vnet == 1 (got %u)",
+             name(), m_max_vcs_per_vnet);
+
     // Initialize topology specific parameters
     if (getNumRows() > 0) {
         // Only for Mesh topology

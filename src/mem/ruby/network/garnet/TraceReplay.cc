@@ -372,6 +372,7 @@ void
 TraceReplay::windowStart(long rep_base)
 {
     m_rep_base = rep_base;
+    m_dgram_hook_cache.clear();
     for (auto &g : m_groups) {
         g.arrivals_remaining = g.group_size;
         g.afters_ok = m_recs[g.cont].afters.empty();
@@ -379,8 +380,47 @@ TraceReplay::windowStart(long rep_base)
     }
 }
 
+bool
+TraceReplay::ackEligible(long tid)
+{
+    // Write-ack eligibility (spec 12.4): only UNICAST records answer a
+    // popped relay write with a RELAY_ACK.  Multicast / reduce / allreduce
+    // records are fire-and-forget: no B response rides the WR_RSP channel.
+    // tid decodes as rep * n_recs + rec (reconcile_event_log.py agrees);
+    // the modulo is window-independent, so the answer is stable even if
+    // the pop happens during the drain tail of the previous window.
+    if (tid < 0 || m_recs.empty())
+        return true;
+    const TraceRec &rec = m_recs[(int)(tid % (long)m_recs.size())];
+    if (rec.skind != "unicast") {
+        m_ackSuppressed++;
+        return false;
+    }
+    return true;
+}
+
 TraceReplay::HookResult
 TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
+     flit *t_flit)
+{
+    // AIGCIC_NOC flit-datagram: see the header.  Keyed by (router, rec):
+    // a cache hit means a later flit of a record whose head was already
+    // hooked AT THIS ROUTER -- replay the decision, fire no side effects.
+    if (Network::getFlitDatagram()) {
+        const uint64_t key =
+            ((uint64_t)(unsigned)router->get_id() << 32) | (uint32_t)trace_id;
+        auto it = m_dgram_hook_cache.find(key);
+        if (it != m_dgram_hook_cache.end())
+            return it->second;
+        HookResult hr = hookCompute(router, inport, vc, trace_id, t_flit);
+        m_dgram_hook_cache[key] = hr;
+        return hr;
+    }
+    return hookCompute(router, inport, vc, trace_id, t_flit);
+}
+
+TraceReplay::HookResult
+TraceReplay::hookCompute(Router *router, int inport, int vc, int trace_id,
      flit *t_flit)
 {
     HookResult hr;
