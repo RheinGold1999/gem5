@@ -1225,7 +1225,27 @@ reconcile A–F + G1–G5 PASS、per-link EXACT(正向 flits 与无-ack 基线
 `trace_ack_issued` = `trace_ack_arrived` = G1 计数;ack 延迟(issue→
 arrive)s1 窗均值 20.5 cyc、max 66 cyc,s4 窗均值 ~24 cyc、max 205 cyc
 (拥塞尾部)。`--trace-repeat=2`(s1-a):2 次 WINDOW_DONE,drain 仅在
-最后一次后触发(outstanding=9 → 3270 ack 全部返回,G PASS)。负向门
+最后一次后触发(outstanding=9 → 3270 ack 全部返回,G PASS)。
+
+**性能影响(ack on vs off,同配置同机)**:
+
+| 窗口 | flits 总量 | makespan(完成) | 退出(drain 后) | vnet0 flit 网络延迟 | flit 排队延迟 |
+|---|---|---|---|---|---|
+| s1-layer-a | 13633→17894 (+31%) | 2498k→2515k (+0.7%) | 2498k→2549k (+2.0%) | 22424→22599 (+0.8%) | 2585→2457 (−5%) |
+| s1-layer-b | 11920→15402 (+29%) | 2086k→2101k (+0.7%) | 2086k→2135k (+2.3%) | 22351→22508 (+0.7%) | 2399→2349 (−2%) |
+| s4-layer-a | 47636→57832 (+21%) | 6910k→6960k (+0.7%) | 6910k→6994k (+1.2%) | 41824→42120 (+0.7%) | 3221→3794 (+18%) |
+| s4-layer-b | 42904→52321 (+22%) | 6376k→6392k (+0.3%) | 6376k→6426k (+0.8%) | 41832→42065 (+0.6%) | 2740→3457 (+26%) |
+
+解读:ack 是 1-flit 控制类消息、独占 vnet2 的 VC(与 vnet0 无 VC 级
+HOL 干扰),只共享物理链路带宽与 SA 时隙;四个窗口链路利用率均有
+余量,所以 +21~31% 的 flit 量只换来 <1% 的 makespan 与 ~0.7% 的正向
+flit 延迟。可见的竞争代价在 flit 排队延迟(s4 窗 +18~26%)与 drain 尾
+(退出比窗口完成晚 ~0.5–0.8%)。ack 自身以近零负载速度移动(均值
+~16.5k ticks ≈ 跳数×pipeline + NI)。注:flit 延迟中位数下降
+(19k→18k、22k→20k)是短 ack 混入统计的假象,非真实改善;另 s4-a
+在 ack-on 下有 2 条记录从 REWRITE 翻转为 EJECT+腿重注入(hook 时
+延续的外部 after 尚未清零,spec 5.1 的时序依赖分支),逐链路 flits
+仍 EXACT(差异只在本地口穿越),注入消息数 +2。负向门
 实测:`--enable-multicast` / 非 trace 模式 / `--flit-datagram` 三种组合
 均 fatal。正向 makespan 在 ack on 时会变(共享 fabric 上 vnet2 与
 vnet0 竞争链路带宽,s1-a 窗口完成 2498000 → 2515000)—— 预期内
