@@ -203,12 +203,15 @@ synthetic 流量,出饱和曲线。
 2. **router pipeline 内部结构。** Garnet 的内部 stage 划分(routing/VCA/SA/ST)
    不必对应 RTL 的组合 switch;被强制约束的只有 4-cycle 零负载 hop 与 wormhole
    数据通路。结论只许谈每 hop 时序,不许谈 router 内部 stage。
-3. **local port 的注入/弹出带宽。** 单 ExtLink 意味着 NI↔router 方向 1
-   flit/cycle,**三条 channel 共享**;RTL 的 local port 是每 channel 独立的
-   wire,AW+W 与 AR 可同拍并发。突发重的 source 可能被这个共享卡住,并可能
-   拖累 AC-6。两条路:(a) 先接受,在 E1 里量化;(b) 若 AC-6 因此不达标,升级
-   为每 channel 一条 ExtLink + 一个 NI(driver 向对应 NI 发对应 vnet 的消息)。
-   P2 结束时决定。
+3. **local port 的注入/弹出带宽。**~~单 ExtLink 意味着 NI↔router 方向 1
+   flit/cycle,三条 channel 共享。~~ **已修(option b,2025-12-01)**:
+   `Mesh_XY_3ch` 现在为每控制器建 3 条 ExtLink(每通道一条,disjoint
+   `supported_vnets`,同 router),NI 由此获得每通道一个 out port(各自独立
+   1 flit/cycle 仲裁),router 获得每通道一个 Local 口。NI 仍是一控制器一个
+   (`Network.py` 按 ext_node 去重,NI-id 与 ext-node id 对齐;`Network.cc`
+   的 m_nodes 推导按控制器去重)。实测(§11.5):dg 下对 UR 仅 +1.0%、
+   NB +5.5% —— 共享本地口在饱和合成负载里是二阶因素;真正的差距来自
+   vnet0 深度(见 §11.5 的 bcv8 发现)。
 4. **宽度在 message 粒度建模。** 全网单一 `ni_flit_size = 1024`;AR/B 记
    1 flit 的约定(§4)使 cycle 结果与三分支宽度等价,但 bits 类统计(如每
    link 的 bit 吞吐)会失真,不要引用。wire 级结论以
@@ -296,6 +299,7 @@ synthetic 流量,出饱和曲线。
 | 组件 | 文件 | 说明 |
 |---|---|---|
 | 3ch 拓扑 | `configs/topologies/Mesh_XY_3ch.py` | 每方向 3 条平行 IntLink(同名 port,靠 `supported_vnets` 区分);通道→vnet 映射按 `number_of_virtual_networks` 自动选:4(AIGCIC_NOC)→ WIDE=[0]/RD_REQ=[1,3]/WR_RSP=[2],3(AIGCIC_3CH)→ WIDE=[1]/RD_REQ=[0]/WR_RSP=[2]。WIDE 先建(legacy 首匹配 fallback 落在数据通道)。无需自定义 routing:Topology.cc 的 per-vnet 权重表天然保持每通道内确定性 XY。 |
+| 本地口分通道(option b) | `configs/topologies/Mesh_XY_3ch.py`(ext_links 循环)、`configs/network/Network.py`(netifs 按 ext_node 去重)、`src/mem/ruby/network/Network.cc`(m_nodes 推导按控制器去重,1:1 拓扑 no-op) | 每控制器 3 条 ExtLink(每通道一条),NI 每通道一个 out port(独立 1 flit/cycle),router 每通道一个 Local 口。实测见 §11.5。 |
 | 通道感知 port 选择 | `Router::traceOutportForNext(next, vnet)`(Router.hh/cc)+ TraceReplay.cc 两处调用 | 引擎关的 REWRITE/EJECT 热路径按 flit 的 vnet 选平行 link;新增 per-outport vnet mask(`m_outport_vnet_mask`,从 routing table 空条目推导,常规 fabric 恒真不受影响)。 |
 | driver | `configs/example/aigcic_noc_synth_traffic.py` | `--topology=Mesh_XY_3ch` 透传(Network.py 原生 `--topology` 选项,set_defaults 覆盖默认);3ch 门:cross-die fatal、in-router 引擎 fatal(fan-out 分支的 port 选择非通道感知)。 |
 | 3ch 协议 | `src/mem/ruby/protocol/AIGCIC_3CH{,-msg.sm,-cache.sm,-dir.sm}.slicc*`、`configs/ruby/AIGCIC_3CH.py`、`build_opts/NULL_AIGCIC_3CH` | AIGCIC_NOC 的 3-vnet 分叉:GETX→vnet0(RD_REQ)、PUTX/RELAY_PUTX→vnet1(WIDE)、DATA→vnet1(WIDE,doc NOC_REQ_006:AW+W 与 R 共享 WIDE,拆自 vnet2 的 responseData 缓冲对)、WB_ACK/RELAY_ACK→vnet2(WR_RSP);无 XD 路径(协议级 cross-die fatal)。死锁序:0<1(读:GETX 等 DATA)、1<2(写:PUTX 等 WB_ACK)满足"只依赖更高 vnet"。dir 侧 TBE 分配按到达队列拆分(vg/vp)。【2025-12-01 修正:此前实现把 DATA 放 vnet2/WR_RSP(与 B 同组),与 §2 角色分配不符——type-split 权宜;已改为文档一致,R 走 WIDE。此改动只影响含读流量的合成模式;trace(纯写)四窗口逐位不变。80/20
@@ -303,7 +307,14 @@ synthetic 流量,出饱和曲线。
 wormhole 列 NB 大幅变化——wh2 55642→70100、wh1 27996→35344(+26%),
 3ch-vs-NOC 从 +2.2% 变 **+28~29%**:响应流拆到 vnet1+vnet2 两组 VC 池,
 dir 出口门不再与 NOC 同陷 vnet2 的 2-VC wormhole 钉死。UR wh 列 +5~6%。
-run 目录 log/aigcic_noc/3ch_wide/(新)对照 3ch_eval/(旧映射)。】 |
+run 目录 log/aigcic_noc/3ch_wide/(新)对照 3ch_eval/(旧映射)。】【2025-12-01
+再修正:vnet0(RD_REQ/GETX)的 vnet_type 从 "request"(CTRL 类,1-slot VC)
+改为 "response"(DATA 类,8-slot)——与 AIGCIC_NOC 全 vnets response 的注解
+对齐(深度等平)。ctrl 类在 flit-datagram 下把 GETX 流 credit 卡死
+(NB dg 读完成 0.123/cyc vs 需求 0.198),再经 sequencer 256-outstanding
+闭环把写也拖慢 —— 测得 NB dg −21% 的"3ch 劣势"全部来自这个注解,与 fabric
+无关(§11.5)。trace 不含 GETX,四窗口 events 逐位不变;wh 深度不敏感,
+逐位复现旧数。】 |
 | 共享脚本 | `configs/ruby/Ruby.py` | mpu52 布局、理想 DRAM(SimpleMemory 覆盖)、dir 平凡表三处 AIGCIC 门扩展为 `in ("AIGCIC_NOC","AIGCIC_3CH")`。 |
 | per-link 校验 | `tools/trace_plan/check_link_flits.py` | 3ch 感知:per-pair 聚合(不再 last-link-wins)+ 按通道拆分校验(forward/ack/空闲通道各自 EXACT),协议从 config.ini 的 controller type 推导。 |
 | 批量跑 | `tools/run_3ch_matrix.sh` | 四窗口 3ch 矩阵默认参数跑批。 |
@@ -363,5 +374,46 @@ s4-layer-a,s4-layer-b}`(协议+3ch)、`3chps_*`(协议+共享)、`3ch_*`
 
 ### 11.4 待做(P2+ 按计划)
 
-C2/C3/C4 对照矩阵 → E4 HOL 实验(WIDE 通道混 W+R vs 纯 R)→ reads 模式
-(P3,GETX 占 RD_REQ 通道)→ 报告。
+C3(8-flit buffer 敏感性)/C4(2-stage edge)→ E4 HOL 实验(WIDE 通道混
+W+R vs 纯 R)→ reads 模式(P3,GETX 占 RD_REQ 通道)→ 报告。
+(C2 的 dg/wh × UR/NB × 3ch-vs-NOC 列已在 §11.5 取齐。)
+
+### 11.5 Option b(本地口分通道)+ 深度等平后的 C2 矩阵(2025-12-01)
+
+**实现**:见 §11.1 表(option b 行)。结构验证:192 条 ext_links
+(64 控制器 × 3,L1_0 三条依次 WIDE/RD_REQ/WR_RSP)、64 netifs(去重)、
+312 int_links 不变;UR 冒烟 vnet 注入比与 80/20 读写精确吻合。
+
+**验证**:trace 四窗口 events 与 option a(共享本地口)逐位一致
+(makespan 2364000/2028000/6447000/5912000),reconcile A–F+G1–G5 PASS,
+per-channel per-link EXACT —— trace 注入是调度器驱动,本地口本就不是
+瓶颈,行为不变即正确。合成矩阵(10k 周期窗,完成事务数,24 active 节点,
+0.99 注入,读写 20/80):
+
+| mode | pattern | NOC(共享) | 3ch opt-a | 3ch opt-b | opt-b+深度等平 | 3ch vs NOC |
+|---|---|---|---|---|---|---|
+| dg | UR | 64144 | 91553 | 92416 | **126113** | **+96.6%** |
+| dg | NB | 189071 | 147759 | 150119 | **215330** | **+13.9%** |
+| wh2 | UR | 39424 | 41876 | 42186 | 42186* | +7.0% |
+| wh2 | NB | 54423 | 70100 | 70798 | 70798* | **+30.1%** |
+| wh1 | UR | 17270 | 18277 | 18185 | 18185* | +5.3% |
+| wh1 | NB | 27383 | 35344 | 35581 | 35581* | **+29.9%** |
+
+\* wh 模式对 vnet0 深度不敏感(bcv8 旗标运行逐位同数),深度等平由
+协议注解(vnet0="response")默认达成,无需旗标。
+
+**分解(dg 列)**:把 +96.6%/+13.9% 拆开 ——
+- **深度等平**(vnet0 GETX 1-slot → 8-slot)贡献大头:opt-a+bcv8 对
+  opt-a 为 UR +36%/NB +38%。机制:dg 的 credit 门下 1-slot CTRL vnet0 把
+  GETX 流限到 0.123/cyc(需求 0.198),读排队塞满 sequencer
+  256-outstanding,闭环反压把写完成也压到 0.494(NOC 0.59)——fabric
+  各段利用率 <50%,纯延迟效应。NOC 的 GETX 走 DATA 类 vnet0(8 slot),
+  无此约束(`--buffers-per-ctrl-vc=8` 对 NOC 逐位 no-op)。
+- **本地口拆分**贡献小头:opt-b+bcv8 对 opt-a+bcv8 为 UR +1.0% / NB
+  +5.5%。共享本地口(每控制器 1 flit/cycle)在饱和合成负载下是二阶因素。
+- 修正前(opt-a,深度不等)的 NB dg "−21%" 是注解伪影,已在
+  协议层修正(§11.1),不是 3ch fabric 的属性。
+
+**运行目录**:`log/aigcic_noc/3ch_optb/`(option b 矩阵 + bcv8/分解列)、
+`log/aigcic_noc/3ch_vnet0resp/`(协议级深度等平复现列,dg 逐位 = bcv8、
+wh 逐位 = 旧行为、trace s1-a 逐位一致)。

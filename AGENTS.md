@@ -467,6 +467,28 @@ WIDE+WR_RSP only); reads mode (P3) is where the third channel earns its
 keep. check_link_flits.py is 3ch-aware (per-pair aggregation + per-channel
 breakdown, protocol auto-detect). Run dirs `log/aigcic_noc/trace/3ch_*`
 (C1), `3chp_*` (protocol+3ch), `3chps_*` (protocol+shared).
+**Option b (2025-12-01, design doc §11.5)**: the local hop is split per
+channel too — one ExtLink per channel per controller (192 total; 64
+netifs, deduped by ext_node in Network.py; Network.cc m_nodes derivation
+deduped by controller, no-op for 1:1 topologies). Each NI gets one out
+port per channel (independent 1 flit/cycle), each router one Local port
+per channel. Trace events stay bit-identical (injection is
+scheduler-driven; local ports were never the trace bottleneck). Fair
+synthetic matrix (10k-cycle window, inj=0.99, R/W 20/80, completed tx):
+3ch-vs-NOC dg UR **+96.6%** (126113 vs 64144), dg NB **+13.9%**
+(215330 vs 189071), wh2 NB +30.1%, wh1 NB +29.9%, UR wh +5-7%.
+Decomposition: the dg gain is mostly vnet0 DEPTH equalization — the
+AIGCIC_3CH vnet0 (RD_REQ/GETX) was originally annotated "request" (CTRL
+class, 1-slot VCs) while AIGCIC_NOC annotates ALL vnets "response"
+(8-slot); under flit-datagram the 1-slot credit loop capped GETX at
+0.123/cyc and the sequencer 256-outstanding closed loop dragged writes
+down too (the earlier "NB dg −21%" was this annotation artifact, not a
+fabric property). Fixed at the protocol level (vnet0="response",
+rebuild required): dg reproduces the --buffers-per-ctrl-vc=8 numbers
+exactly, wh reproduces the old numbers exactly (depth-insensitive),
+trace bit-identical. The local-link split itself adds only +1.0% (UR)
+/+5.5% (NB) on top. Run dirs `log/aigcic_noc/3ch_optb/`,
+`3ch_vnet0resp/`.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
