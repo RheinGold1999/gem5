@@ -451,7 +451,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         bool bend = !turn_allowed(dr, dc, cr, cc);
         if (g.group_size == 1 && g.afters_ok && !bend) {
             hr.action = HOOK_REWRITE;
-            hr.outport = router->traceOutportForNext(cont.next);
+            hr.outport = router->traceOutportForNext(cont.next,
+                                                    t_flit->get_vnet());
             hr.next = cont.next;
             hr.cont = m_rep_base + g.cont;
             hr.cls = -1;                  // segmented: no VC classes
@@ -519,7 +520,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         const TraceRec &cont = m_recs[primary];
         const int pdr = cont.next / m_fabric_cols - cont.owner / m_fabric_cols;
         hr.action = HOOK_REWRITE;
-        hr.outport = router->traceOutportForNext(cont.next);
+        hr.outport = router->traceOutportForNext(cont.next,
+                                                t_flit->get_vnet());
         hr.next = cont.next;
         hr.cont = m_rep_base + primary;
         hr.cls = -1;

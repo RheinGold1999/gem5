@@ -260,6 +260,15 @@ Router::addOutPort(PortDirection outport_dirn,
 
     m_output_unit.push_back(std::shared_ptr<OutputUnit>(output_unit));
 
+    // Record which vnets this port's link serves (an empty routing-table
+    // entry means the link does not carry that vnet -- see Topology.cc's
+    // per-link linkRoute).  With one link per direction (stock fabrics)
+    // every vnet bit is set and the mask is never consulted.
+    m_outport_vnet_mask.emplace_back();
+    for (int v = 0; v < routing_table_entry.size(); v++)
+        m_outport_vnet_mask.back().push_back(
+            !routing_table_entry[v].isEmpty());
+
     routingUnit.addRoute(routing_table_entry);
     routingUnit.addWeight(link_weight);
     routingUnit.addOutDirection(outport_dirn, port_num);
@@ -312,7 +321,7 @@ Router::traceArrival(int inport, int vc, int trace_id)
 }
 
 int
-Router::traceOutportForNext(int next_router) const
+Router::traceOutportForNext(int next_router, int vnet) const
 {
     const int cols = m_network_ptr->getNumCols();
     const int my_row = m_id / cols;
@@ -330,11 +339,22 @@ Router::traceOutportForNext(int next_router) const
     } else {
         dirn = (n_row > my_row) ? "North" : "South";
     }
+    // Multi-channel fabrics put several parallel ports on one direction
+    // (one per channel); pick the one that serves the flit's vnet.  Pass 1
+    // with vnet < 0 (or when no port claims the vnet) falls back to the
+    // legacy first-match, which is exact on single-link fabrics.
+    int fallback = -1;
     for (size_t p = 0; p < m_output_unit.size(); p++) {
-        if (m_output_unit[p]->get_direction() == dirn) {
+        if (m_output_unit[p]->get_direction() != dirn)
+            continue;
+        if (fallback < 0)
+            fallback = (int)p;
+        if (vnet < 0 || (vnet < (int)m_outport_vnet_mask[p].size() &&
+                         m_outport_vnet_mask[p][vnet]))
             return (int)p;
-        }
     }
+    if (fallback >= 0)
+        return fallback;
     panic("Router %d: no output port %s toward router %d",
           m_id, dirn, next_router);
 }

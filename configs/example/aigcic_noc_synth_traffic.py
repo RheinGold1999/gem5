@@ -71,17 +71,20 @@ def reduction_trees_from_plan(plan_path):
         for r in sorted(owners)
     )
 
-# This script is tuned for the NULL_AIGCIC_NOC build (NULL/ISA-free, Ruby,
-# PROTOCOL="AIGCIC_NOC"). Its defaults (4x6 active mesh on a 4x8 fabric,
-# xor_low_bit, ...) assume that binary; refuse to run otherwise.
-if buildEnv["PROTOCOL"] != "AIGCIC_NOC" or not buildEnv["RUBY"] or any(
+# This script is tuned for the NULL_AIGCIC_NOC / NULL_AIGCIC_3CH builds
+# (NULL/ISA-free, Ruby, PROTOCOL="AIGCIC_NOC" or "AIGCIC_3CH"). Its
+# defaults (4x6 active mesh on a 4x8 fabric, xor_low_bit, ...) assume
+# those binaries; refuse to run otherwise.
+if buildEnv["PROTOCOL"] not in ("AIGCIC_NOC", "AIGCIC_3CH") \
+        or not buildEnv["RUBY"] or any(
     buildEnv[k] for k in buildEnv if k.startswith("USE_") and k.endswith("_ISA")
 ):
     fatal(
-        "aigcic_noc_synth_traffic.py requires a NULL_AIGCIC_NOC build "
-        "(PROTOCOL=AIGCIC_NOC, Ruby enabled, no ISA). "
+        "aigcic_noc_synth_traffic.py requires a NULL_AIGCIC_NOC or "
+        "NULL_AIGCIC_3CH build (Ruby enabled, no ISA). "
         "This binary has PROTOCOL=%s, RUBY=%s. "
-        "Build with: scons build/NULL_AIGCIC_NOC/gem5.opt"
+        "Build with: scons build/NULL_AIGCIC_NOC/gem5.opt "
+        "(or scons build/NULL_AIGCIC_3CH/gem5.opt)"
         % (buildEnv["PROTOCOL"], buildEnv["RUBY"])
     )
 
@@ -474,6 +477,12 @@ parser.add_argument(
     help="Only nodes in the first N rows send/receive. 0 disables. Default is 4.",
 )
 
+# NOTE: --topology comes from configs/network/Network.py define_options
+# (free string, default Crossbar); the AIGCIC default Mesh_XY is installed
+# by set_defaults below. Mesh_XY_3ch (three parallel links per direction,
+# one per channel WIDE/RD_REQ/WR_RSP) is the 3ch study fabric,
+# docs/gem5-garnet3-3ch-sim-design.md.
+
 # NOTE: the fork-buffer/deadlock knobs already exist in
 # configs/network/Network.py and are wired there:
 #   --garnet-deadlock-threshold (raise it to let the TraceScheduler stall
@@ -549,6 +558,27 @@ if args.synthetic == "table":
           "govern injection.")
 elif args.traffic_table:
     fatal("--traffic-table is only valid with --synthetic=table.")
+
+# 3ch fabric (Mesh_XY_3ch, docs/gem5-garnet3-3ch-sim-design.md): three
+# parallel links per direction, one per channel (WIDE / RD_REQ / WR_RSP).
+# Scope gates for the study: engine-off (the fork engines' fan-out branch
+# port pick is first-match, not channel-aware) and no cross-die (the XD
+# vnets ride the RD_REQ links; the 4-vnet XD isolation is gone).
+# The AIGCIC_3CH protocol has no XD vnets at all: cross-die is fatal
+# regardless of topology.
+if buildEnv["PROTOCOL"] == "AIGCIC_3CH" and args.cross_die_ratio > 0:
+    fatal("the AIGCIC_3CH protocol has no cross-die vnets: "
+          "--cross-die-ratio > 0 needs the 4-vnet AIGCIC_NOC build.")
+if args.topology == "Mesh_XY_3ch":
+    if args.cross_die_ratio > 0:
+        fatal("--topology=Mesh_XY_3ch does not model cross-die traffic: "
+              "the XD vnets ride the RD_REQ links, so the 4-vnet XD "
+              "isolation of the shared fabric is gone.")
+    if args.enable_multicast or args.enable_reduction:
+        fatal("--topology=Mesh_XY_3ch requires the engine-off "
+              "configuration: the fork/reduction engines' fan-out branch "
+              "port pick (Router::traceOutportForNext) is not "
+              "channel-aware.")
 
 # Flit-datagram default (2025-12-01): ON for every mode. Explicit user
 # flags always win; the default steps aside only for the in-router

@@ -50,11 +50,16 @@ import sys
 
 
 def parse_config(path):
-    """{link_name: (src_router_id, dst_router_id)} + grid geometry."""
+    """{link_name: (src_router_id, dst_router_id)} + grid geometry.
+
+    3ch fabrics (Mesh_XY_3ch) carry several parallel links per
+    (src, dst) pair, one per channel, told apart by supported_vnets:
+    {link_name: (src, dst, frozenset(vnets))}."""
     links = {}
     num_rows = 0
     flit_bytes = 128           # fallback; overridden by ni_flit_size=
     data_header_flit = False
+    protocol = ""
     cur = None
     with open(path) as f:
         for line in f:
@@ -62,7 +67,7 @@ def parse_config(path):
                          line.strip())
             if m:
                 cur = m.group(1)
-                links[cur] = [None, None]
+                links[cur] = [None, None, frozenset()]
                 continue
             if line.startswith("["):
                 cur = None
@@ -79,16 +84,24 @@ def parse_config(path):
             if m:
                 data_header_flit = (m.group(1).lower() == "true")
                 continue
+            m = re.match(r"^type=(\w+?)_L1Cache_Controller$", line.strip())
+            if m:
+                protocol = m.group(1)
+                continue
             if cur is None:
                 continue
             m = re.match(r"^(src_node|dst_node)=(.*)$", line.strip())
-            if not m:
+            if m:
+                side = 0 if m.group(1) == "src_node" else 1
+                rm = re.search(r"routers([0-9]+)$", m.group(2))
+                if rm:
+                    links[cur][side] = int(rm.group(1))
                 continue
-            side = 0 if m.group(1) == "src_node" else 1
-            rm = re.search(r"routers([0-9]+)$", m.group(2))
-            if rm:
-                links[cur][side] = int(rm.group(1))
-    grid = {k: tuple(v) for k, v in links.items() if None not in v}
+            m = re.match(r"^supported_vnets=(.*)$", line.strip())
+            if m:
+                links[cur][2] = frozenset(
+                    int(v) for v in m.group(1).split())
+    grid = {k: tuple(v) for k, v in links.items() if None not in v[:2]}
     n_routers = 0
     with open(path) as f:
         for line in f:
@@ -96,7 +109,7 @@ def parse_config(path):
                         line.strip()):
                 n_routers += 1
     cols = (n_routers // num_rows) if num_rows and n_routers else 0
-    return grid, cols, flit_bytes, data_header_flit
+    return grid, cols, flit_bytes, data_header_flit, protocol
 
 
 def parse_flits(path):
@@ -195,7 +208,7 @@ def parse_ack_flows(events_path):
 
 
 def main(stats, config, window, events=None):
-    grid, cols, flit_bytes, data_header_flit = parse_config(config)
+    grid, cols, flit_bytes, data_header_flit, protocol = parse_config(config)
     flits = parse_flits(stats)
     links_csv = parse_links_csv("%s/links.csv" % window)
     static = parse_records_csv("%s/records.csv" % window, flit_bytes,
@@ -225,9 +238,11 @@ def main(stats, config, window, events=None):
         return 1
 
     got = {}
+    chan_got = {}          # (src_name, dst_name, frozenset(vnets)) -> flits
+    pairs = collections.Counter()
     inactive = 0
     missing_stats = []
-    for name, (src, dst) in grid.items():
+    for name, (src, dst, vnets) in grid.items():
         sn, dn = node_name(src, cols), node_name(dst, cols)
         if sn not in active_names or dn not in active_names:
             inactive += 1
@@ -235,7 +250,9 @@ def main(stats, config, window, events=None):
         if name not in flits:
             missing_stats.append(name)
             continue
-        got[(sn, dn)] = flits[name]
+        got[(sn, dn)] = got.get((sn, dn), 0) + flits[name]
+        chan_got[(sn, dn, vnets)] = flits[name]
+        pairs[(sn, dn)] += 1
 
     want = {k: v[2] for k, v in static.items()}
 
@@ -250,8 +267,8 @@ def main(stats, config, window, events=None):
             ack_want[(node_name(a, cols), node_name(b, cols))] += n
             ack_hops += n
     if ack_flows:
-        # acks ride the SAME links as the forward traffic (shared fabric,
-        # vnet2); the expected runtime count per link is the sum
+        # acks ride the WR_RSP channel (vnet2) links; the expected runtime
+        # count per link-pair is the sum over its channels
         for k, v in ack_want.items():
             want[k] = want.get(k, 0) + v
         print("write-ack: %d ack(s) over %d inter-router hop(s) "
@@ -277,8 +294,34 @@ def main(stats, config, window, events=None):
           % (flit_bytes,
              " + 1 header flit per data-class message" if data_header_flit
              else "",
-             len(got), inactive, len(want),
+             len(chan_got), inactive, len(want),
              sum(got.values()), sum(want.values())))
+
+    # ---- per-channel breakdown (3ch fabric: >1 parallel link/pair) ----
+    # Channel roles by protocol for W-only trace replay:
+    #   AIGCIC_NOC : forward (RELAY_PUTX) on vnet0, acks on vnet2,
+    #                the XD set {1,3} carries nothing
+    #   AIGCIC_3CH : forward on vnet1 (WIDE), acks on vnet2 (WR_RSP),
+    #                vnet0 (RD_REQ) carries nothing
+    multi = [p for p, n in pairs.items() if n > 1]
+    if multi:
+        fwd_vnet = 1 if protocol == "AIGCIC_3CH" else 0
+        ack_vnet = 2
+        for (sn, dn, vnets), n in sorted(chan_got.items()):
+            if pairs.get((sn, dn), 0) < 2:
+                continue   # shared-fabric link, already covered above
+            exp = 0
+            if fwd_vnet in vnets:
+                exp += static.get((sn, dn), (0, 0, 0))[2]
+            if ack_vnet in vnets:
+                exp += ack_want.get((sn, dn), 0)
+            if n != exp:
+                errs.append("channel %s>%s vnets=%s: runtime %d flits != "
+                            "channel-expectation %d"
+                            % (sn, dn, sorted(vnets), n, exp))
+        print("3ch fabric: per-channel breakdown checked on %d pair(s) "
+              "(forward vnet%d, ack vnet%d, protocol %s)"
+              % (len(multi), fwd_vnet, ack_vnet, protocol or "?"))
     if errs:
         for e in errs:
             print("  [FAIL] " + e)
