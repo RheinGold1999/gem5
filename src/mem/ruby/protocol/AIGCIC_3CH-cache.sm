@@ -58,8 +58,13 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
       MessageBuffer * requestPutxFromCache, network="To", virtual_network="1",
             vnet_type="response";
 
-      // vnet2: WR_RSP channel -- data-typed so DATA replies can burst.
+      // vnet2: WR_RSP channel -- B-class only (WB_ACK / RELAY_ACK).
       MessageBuffer * responseToCache, network="From", virtual_network="2",
+            vnet_type="response";
+
+      // vnet1: WIDE channel -- DATA read replies ride WIDE with the
+      // writes (doc NOC_REQ_006: AW+W and R share WIDE_DATA, HOL 006.1).
+      MessageBuffer * responseDataToCache, network="From", virtual_network="1",
             vnet_type="response";
 
       MessageBuffer * mandatoryQueue;
@@ -232,9 +237,9 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
   out_port(getxNetwork_out, RequestMsg, requestGetxFromCache);
   out_port(putxNetwork_out, RequestMsg, requestPutxFromCache);
 
-  in_port(responseNetwork_in, ResponseMsg, responseToCache) {
-    if (responseNetwork_in.isReady(clockEdge())) {
-      peek(responseNetwork_in, ResponseMsg, block_on="addr") {
+  in_port(responseDataNetwork_in, ResponseMsg, responseDataToCache) {
+    if (responseDataNetwork_in.isReady(clockEdge())) {
+      peek(responseDataNetwork_in, ResponseMsg, block_on="addr") {
 
         Entry cache_entry := getCacheEntry(in_msg.addr);
         TBE tbe := TBEs[in_msg.addr];
@@ -242,7 +247,21 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
         if (in_msg.Type == CoherenceResponseType:DATA) {
           trigger(Event:Data, in_msg.addr, cache_entry, tbe);
         }
-        else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
+        else {
+          error("Unexpected message on the WIDE data channel");
+        }
+      }
+    }
+  }
+
+  in_port(responseNetwork_in, ResponseMsg, responseToCache) {
+    if (responseNetwork_in.isReady(clockEdge())) {
+      peek(responseNetwork_in, ResponseMsg, block_on="addr") {
+
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceResponseType:WB_ACK) {
           trigger(Event:Writeback_Ack, in_msg.addr, cache_entry, tbe);
         }
         else if (in_msg.Type == CoherenceResponseType:RELAY_ACK) {
@@ -383,9 +402,14 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
     completeRelayWriteback(address);
   }
 
-  action(n_popResponseQueue, "n", desc="Pop the response queue") {
+  action(n_popResponseQueue, "n", desc="Pop the response queue (WR_RSP channel)") {
     Tick delay := responseNetwork_in.dequeue(clockEdge());
     profileMsgDelay(2, ticksToCycles(delay));
+  }
+
+  action(nd_popDataResponseQueue, "nd", desc="Pop the data response queue (WIDE channel)") {
+    Tick delay := responseDataNetwork_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
   }
 
   action(rr_relayAckArrive, "rr", desc="Trace write ack arrived: notify the scheduler (spec 12)") {
@@ -410,7 +434,7 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
   }
 
   action(rx_load_hit, "rx", desc="External load completed.") {
-    peek(responseNetwork_in, ResponseMsg) {
+    peek(responseDataNetwork_in, ResponseMsg) {
       assert(is_valid(cache_entry));
       DPRINTF(RubySlicc,"%s\n", cache_entry.DataBlk);
       sequencer.readCallback(address, cache_entry.DataBlk, true,
@@ -443,7 +467,7 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
   }
 
   action(u_writeDataToCache, "u", desc="Write data to the cache") {
-    peek(responseNetwork_in, ResponseMsg) {
+    peek(responseDataNetwork_in, ResponseMsg) {
       assert(is_valid(cache_entry));
       cache_entry.DataBlk := in_msg.DataBlk;
     }
@@ -547,7 +571,7 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
     u_writeDataToCache;
     rx_load_hit;
     w_deallocateTBE;
-    n_popResponseQueue;
+    nd_popDataResponseQueue;
   }
 
   transition(I, Replacement) {

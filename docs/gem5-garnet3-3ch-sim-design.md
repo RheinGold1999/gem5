@@ -298,7 +298,12 @@ synthetic 流量,出饱和曲线。
 | 3ch 拓扑 | `configs/topologies/Mesh_XY_3ch.py` | 每方向 3 条平行 IntLink(同名 port,靠 `supported_vnets` 区分);通道→vnet 映射按 `number_of_virtual_networks` 自动选:4(AIGCIC_NOC)→ WIDE=[0]/RD_REQ=[1,3]/WR_RSP=[2],3(AIGCIC_3CH)→ WIDE=[1]/RD_REQ=[0]/WR_RSP=[2]。WIDE 先建(legacy 首匹配 fallback 落在数据通道)。无需自定义 routing:Topology.cc 的 per-vnet 权重表天然保持每通道内确定性 XY。 |
 | 通道感知 port 选择 | `Router::traceOutportForNext(next, vnet)`(Router.hh/cc)+ TraceReplay.cc 两处调用 | 引擎关的 REWRITE/EJECT 热路径按 flit 的 vnet 选平行 link;新增 per-outport vnet mask(`m_outport_vnet_mask`,从 routing table 空条目推导,常规 fabric 恒真不受影响)。 |
 | driver | `configs/example/aigcic_noc_synth_traffic.py` | `--topology=Mesh_XY_3ch` 透传(Network.py 原生 `--topology` 选项,set_defaults 覆盖默认);3ch 门:cross-die fatal、in-router 引擎 fatal(fan-out 分支的 port 选择非通道感知)。 |
-| 3ch 协议 | `src/mem/ruby/protocol/AIGCIC_3CH{,-msg.sm,-cache.sm,-dir.sm}.slicc*`、`configs/ruby/AIGCIC_3CH.py`、`build_opts/NULL_AIGCIC_3CH` | AIGCIC_NOC 的 3-vnet 分叉:GETX→vnet0(CTRL buffer)、PUTX/RELAY_PUTX→vnet1(WIDE)、DATA/WB_ACK/RELAY_ACK→vnet2(WR_RSP);无 XD 路径(协议级 cross-die fatal)。死锁序:0<2(读)、1<2(写)满足"只依赖更高 vnet"。dir 侧 TBE 分配按到达队列拆分(vg/vp)。 |
+| 3ch 协议 | `src/mem/ruby/protocol/AIGCIC_3CH{,-msg.sm,-cache.sm,-dir.sm}.slicc*`、`configs/ruby/AIGCIC_3CH.py`、`build_opts/NULL_AIGCIC_3CH` | AIGCIC_NOC 的 3-vnet 分叉:GETX→vnet0(RD_REQ)、PUTX/RELAY_PUTX→vnet1(WIDE)、DATA→vnet1(WIDE,doc NOC_REQ_006:AW+W 与 R 共享 WIDE,拆自 vnet2 的 responseData 缓冲对)、WB_ACK/RELAY_ACK→vnet2(WR_RSP);无 XD 路径(协议级 cross-die fatal)。死锁序:0<1(读:GETX 等 DATA)、1<2(写:PUTX 等 WB_ACK)满足"只依赖更高 vnet"。dir 侧 TBE 分配按到达队列拆分(vg/vp)。【2025-12-01 修正:此前实现把 DATA 放 vnet2/WR_RSP(与 B 同组),与 §2 角色分配不符——type-split 权宜;已改为文档一致,R 走 WIDE。此改动只影响含读流量的合成模式;trace(纯写)四窗口逐位不变。80/20
+重测(10k 周期窗,完成事务数):dg 列不变(UR +42% / NB −21%,门受限);
+wormhole 列 NB 大幅变化——wh2 55642→70100、wh1 27996→35344(+26%),
+3ch-vs-NOC 从 +2.2% 变 **+28~29%**:响应流拆到 vnet1+vnet2 两组 VC 池,
+dir 出口门不再与 NOC 同陷 vnet2 的 2-VC wormhole 钉死。UR wh 列 +5~6%。
+run 目录 log/aigcic_noc/3ch_wide/(新)对照 3ch_eval/(旧映射)。】 |
 | 共享脚本 | `configs/ruby/Ruby.py` | mpu52 布局、理想 DRAM(SimpleMemory 覆盖)、dir 平凡表三处 AIGCIC 门扩展为 `in ("AIGCIC_NOC","AIGCIC_3CH")`。 |
 | per-link 校验 | `tools/trace_plan/check_link_flits.py` | 3ch 感知:per-pair 聚合(不再 last-link-wins)+ 按通道拆分校验(forward/ack/空闲通道各自 EXACT),协议从 config.ini 的 controller type 推导。 |
 | 批量跑 | `tools/run_3ch_matrix.sh` | 四窗口 3ch 矩阵默认参数跑批。 |
@@ -310,6 +315,10 @@ HeteroGarnet 多链路机制)。计划 §5.3 的 `--hdr` 对齐问题已被
 per-vnet stats 早已存在(`GarnetNetwork.cc` per-vnet packets/latency 子统计)。
 **注意**:W-only trace replay 下 RD_REQ 通道(vnet0/GETX)空闲——E1 语义
 (W+B)本来就只占 WIDE+WR_RSP 两通道;AR/R 读写需要 reads 模式(P3)。
+另外:C1(AIGCIC_NOC 协议跑 3ch fabric)的 DATA 仍在 vnet2(NOC 协议的
+response 缓冲未拆)——doc-faithful 的 R→WIDE 只在 AIGCIC_3CH(方案B)
+实现;reads 模式的 C1 若需一致,要么同样拆 NOC 的 response 缓冲,要么
+reads 模式只跑方案B对方案A(共享 fabric,同样未拆,公平)。
 
 ### 11.2 C1 四窗口矩阵(默认参数:flit-datagram + vcs=1 + write-ack ON)
 

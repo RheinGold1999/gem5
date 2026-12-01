@@ -132,6 +132,8 @@ def create_system(
         l1_cntrl.requestPutxFromCache.out_port = ruby_system.network.in_port
         l1_cntrl.responseToCache = MessageBuffer(ordered=True)
         l1_cntrl.responseToCache.in_port = ruby_system.network.out_port
+        l1_cntrl.responseDataToCache = MessageBuffer(ordered=True)
+        l1_cntrl.responseDataToCache.in_port = ruby_system.network.out_port
 
     phys_mem_size = sum([r.size() for r in system.mem_ranges])
     assert phys_mem_size % options.num_dirs == 0
@@ -168,6 +170,8 @@ def create_system(
 
         dir_cntrl.responseFromDir = MessageBuffer()
         dir_cntrl.responseFromDir.out_port = ruby_system.network.in_port
+        dir_cntrl.responseDataFromDir = MessageBuffer()
+        dir_cntrl.responseDataFromDir.out_port = ruby_system.network.in_port
 
         dir_cntrl.requestToMemory = MessageBuffer()
         dir_cntrl.responseFromMemory = MessageBuffer()

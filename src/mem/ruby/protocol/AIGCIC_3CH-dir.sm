@@ -65,8 +65,13 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
       // (configs/ruby/AIGCIC_3CH.py) always sets it explicitly.
       bool trace_write_ack;
 
-      // vnet2 WR_RSP channel (data-typed: DATA replies burst).
+      // vnet2 WR_RSP channel: B-class only (WB_ACK / RELAY_ACK, 1 flit).
       MessageBuffer * responseFromDir, network="To", virtual_network="2",
+            vnet_type="response";
+
+      // vnet1 WIDE channel: DATA read replies ride WIDE with the writes
+      // (doc NOC_REQ_006: AW+W and R share WIDE_DATA; accepted HOL, 006.1).
+      MessageBuffer * responseDataFromDir, network="To", virtual_network="1",
             vnet_type="response";
 
       // vnet0 RD_REQ channel (control-typed: GETX never bursts).
@@ -220,6 +225,7 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
 
   // ** OUT_PORTS **
   out_port(responseNetwork_out, ResponseMsg, responseFromDir);
+  out_port(responseDataNetwork_out, ResponseMsg, responseDataFromDir);
   out_port(memQueue_out, MemoryMsg, requestToMemory);
 
   // ** IN_PORTS **
@@ -272,9 +278,9 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
 
   // Actions
 
-  action(d_sendData, "d", desc="Send DRAM data to requestor (WR_RSP channel)") {
+  action(d_sendData, "d", desc="Send DRAM data to requestor (WIDE channel: R rides WIDE with W, doc NOC_REQ_006)") {
     peek(memQueue_in, MemoryMsg) {
-      enqueue(responseNetwork_out, ResponseMsg, 1) {
+      enqueue(responseDataNetwork_out, ResponseMsg, 1) {
         out_msg.addr := address;
         out_msg.Type := CoherenceResponseType:DATA;
         out_msg.Sender := machineID;
