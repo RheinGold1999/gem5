@@ -1,0 +1,596 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 660" width="920" height="660" preserveAspectRatio="xMidYMid meet" font-family="Helvetica, Arial, sans-serif">
+  <desc>All-reduce(op6) animation: 6 column groups, reduce then broadcast, 4x6 array</desc>
+  <rect width="920" height="660" fill="#ffffff"/>
+  <text x="60" y="30" font-size="18" font-weight="bold" fill="#0f172a">All-reduce(op 6) 流量动图 — 列组 4 节点,16 B,延迟主导</text>
+  <text x="60" y="52" font-size="12" fill="#64748b">蓝 #1–#18 上行归约(逐跳合并,落顶行列根)| 青 #19–#36 下行广播(网内组播,根注入 1 份)| 周期 11s 循环</text>
+  <g>
+    <rect x="116" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <rect x="246" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <rect x="376" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <rect x="506" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <rect x="636" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+    <rect x="766" y="86" width="68" height="404" rx="14" fill="#f1f5f9" stroke="#e2e8f0" stroke-width="1"/>
+  </g>
+  <g stroke="#cbd5e1" stroke-width="2">
+    <line x1="150" y1="120" x2="280" y2="120"/>
+    <line x1="280" y1="120" x2="410" y2="120"/>
+    <line x1="410" y1="120" x2="540" y2="120"/>
+    <line x1="540" y1="120" x2="670" y2="120"/>
+    <line x1="670" y1="120" x2="800" y2="120"/>
+    <line x1="150" y1="232" x2="280" y2="232"/>
+    <line x1="280" y1="232" x2="410" y2="232"/>
+    <line x1="410" y1="232" x2="540" y2="232"/>
+    <line x1="540" y1="232" x2="670" y2="232"/>
+    <line x1="670" y1="232" x2="800" y2="232"/>
+    <line x1="150" y1="344" x2="280" y2="344"/>
+    <line x1="280" y1="344" x2="410" y2="344"/>
+    <line x1="410" y1="344" x2="540" y2="344"/>
+    <line x1="540" y1="344" x2="670" y2="344"/>
+    <line x1="670" y1="344" x2="800" y2="344"/>
+    <line x1="150" y1="456" x2="280" y2="456"/>
+    <line x1="280" y1="456" x2="410" y2="456"/>
+    <line x1="410" y1="456" x2="540" y2="456"/>
+    <line x1="540" y1="456" x2="670" y2="456"/>
+    <line x1="670" y1="456" x2="800" y2="456"/>
+    <line x1="150" y1="120" x2="150" y2="232"/>
+    <line x1="150" y1="232" x2="150" y2="344"/>
+    <line x1="150" y1="344" x2="150" y2="456"/>
+    <line x1="280" y1="120" x2="280" y2="232"/>
+    <line x1="280" y1="232" x2="280" y2="344"/>
+    <line x1="280" y1="344" x2="280" y2="456"/>
+    <line x1="410" y1="120" x2="410" y2="232"/>
+    <line x1="410" y1="232" x2="410" y2="344"/>
+    <line x1="410" y1="344" x2="410" y2="456"/>
+    <line x1="540" y1="120" x2="540" y2="232"/>
+    <line x1="540" y1="232" x2="540" y2="344"/>
+    <line x1="540" y1="344" x2="540" y2="456"/>
+    <line x1="670" y1="120" x2="670" y2="232"/>
+    <line x1="670" y1="232" x2="670" y2="344"/>
+    <line x1="670" y1="344" x2="670" y2="456"/>
+    <line x1="800" y1="120" x2="800" y2="232"/>
+    <line x1="800" y1="232" x2="800" y2="344"/>
+    <line x1="800" y1="344" x2="800" y2="456"/>
+  </g>
+  <text x="150" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 0</text>
+  <text x="280" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 1</text>
+  <text x="410" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 2</text>
+  <text x="540" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 3</text>
+  <text x="670" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 4</text>
+  <text x="800" y="74" font-size="11" fill="#94a3b8" text-anchor="middle">组 5</text>
+  <text x="98" y="124" font-size="11" fill="#64748b" text-anchor="end">row 0 · 根</text>
+  <text x="98" y="236" font-size="11" fill="#64748b" text-anchor="end">row 1</text>
+  <text x="98" y="348" font-size="11" fill="#64748b" text-anchor="end">row 2</text>
+  <text x="98" y="460" font-size="11" fill="#64748b" text-anchor="end">row 3</text>
+  <circle cx="150" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="280" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="410" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="540" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="670" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="800" cy="120" r="24" fill="#eff6ff" stroke="#2563eb" stroke-width="2.5"/>
+  <circle cx="150" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="280" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="410" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="540" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="670" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="800" cy="232" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="150" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="280" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="410" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="540" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="670" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="800" cy="344" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="150" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="280" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="410" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="540" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="670" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <circle cx="800" cy="456" r="24" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="150" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,0</text>
+  <text x="280" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,1</text>
+  <text x="410" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,2</text>
+  <text x="540" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,3</text>
+  <text x="670" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,4</text>
+  <text x="800" y="124" font-size="11" fill="#2563eb" text-anchor="middle" font-weight="bold">0,5</text>
+  <text x="150" y="236" font-size="11" fill="#475569" text-anchor="middle">1,0</text>
+  <text x="280" y="236" font-size="11" fill="#475569" text-anchor="middle">1,1</text>
+  <text x="410" y="236" font-size="11" fill="#475569" text-anchor="middle">1,2</text>
+  <text x="540" y="236" font-size="11" fill="#475569" text-anchor="middle">1,3</text>
+  <text x="670" y="236" font-size="11" fill="#475569" text-anchor="middle">1,4</text>
+  <text x="800" y="236" font-size="11" fill="#475569" text-anchor="middle">1,5</text>
+  <text x="150" y="348" font-size="11" fill="#475569" text-anchor="middle">2,0</text>
+  <text x="280" y="348" font-size="11" fill="#475569" text-anchor="middle">2,1</text>
+  <text x="410" y="348" font-size="11" fill="#475569" text-anchor="middle">2,2</text>
+  <text x="540" y="348" font-size="11" fill="#475569" text-anchor="middle">2,3</text>
+  <text x="670" y="348" font-size="11" fill="#475569" text-anchor="middle">2,4</text>
+  <text x="800" y="348" font-size="11" fill="#475569" text-anchor="middle">2,5</text>
+  <text x="150" y="460" font-size="11" fill="#475569" text-anchor="middle">3,0</text>
+  <text x="280" y="460" font-size="11" fill="#475569" text-anchor="middle">3,1</text>
+  <text x="410" y="460" font-size="11" fill="#475569" text-anchor="middle">3,2</text>
+  <text x="540" y="460" font-size="11" fill="#475569" text-anchor="middle">3,3</text>
+  <text x="670" y="460" font-size="11" fill="#475569" text-anchor="middle">3,4</text>
+  <text x="800" y="460" font-size="11" fill="#475569" text-anchor="middle">3,5</text>
+  <text x="179" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#1</text>
+  <text x="179" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#2</text>
+  <text x="179" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#3</text>
+  <text x="121" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#4</text>
+  <text x="121" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#5</text>
+  <text x="121" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#6</text>
+  <text x="309" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#7</text>
+  <text x="309" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#8</text>
+  <text x="309" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#9</text>
+  <text x="251" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#10</text>
+  <text x="251" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#11</text>
+  <text x="251" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#12</text>
+  <text x="439" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#13</text>
+  <text x="439" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#14</text>
+  <text x="439" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#15</text>
+  <text x="381" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#16</text>
+  <text x="381" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#17</text>
+  <text x="381" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#18</text>
+  <text x="569" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#19</text>
+  <text x="569" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#20</text>
+  <text x="569" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#21</text>
+  <text x="511" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#22</text>
+  <text x="511" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#23</text>
+  <text x="511" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#24</text>
+  <text x="699" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#25</text>
+  <text x="699" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#26</text>
+  <text x="699" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#27</text>
+  <text x="641" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#28</text>
+  <text x="641" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#29</text>
+  <text x="641" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#30</text>
+  <text x="829" y="459" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#31</text>
+  <text x="829" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#32</text>
+  <text x="829" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="start">#33</text>
+  <text x="771" y="123" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#34</text>
+  <text x="771" y="235" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#35</text>
+  <text x="771" y="347" font-size="9" font-weight="bold" fill="#64748b" text-anchor="end">#36</text>
+  <circle cx="150" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="150" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="150" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="150" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="150" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="150" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <circle cx="280" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="280" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="280" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="280" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="280" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="280" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <circle cx="410" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="410" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="410" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="410" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="410" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="410" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <circle cx="540" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="540" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="540" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="540" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="540" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="540" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <circle cx="670" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="670" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="670" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="670" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="670" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="670" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <circle cx="800" cy="344" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.13636;0.15864;0.2;1"/>
+  </circle>
+  <circle cx="800" cy="232" r="17" fill="none" stroke="#16a34a" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.29091;0.31318;0.35455;1"/>
+  </circle>
+  <circle cx="800" cy="120" r="24" fill="#f59e0b" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.44545;0.47091;0.50909;1"/>
+  </circle>
+  <circle cx="800" cy="232" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.56364;0.59545;0.65455;1"/>
+  </circle>
+  <circle cx="800" cy="344" r="17" fill="none" stroke="#0d9488" stroke-width="3" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;0;0" keyTimes="0;0.65455;0.68636;0.74545;1"/>
+  </circle>
+  <circle cx="800" cy="456" r="24" fill="#0d9488" opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;0.75;0;0" keyTimes="0;0.83636;0.85818;0.89091;1"/>
+  </circle>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,456 L 150,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">1</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,344 L 150,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">2</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,232 L 150,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">3</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,456 L 280,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">7</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,344 L 280,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">8</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,232 L 280,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">9</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,456 L 410,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">13</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,344 L 410,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">14</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,232 L 410,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">15</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,456 L 540,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">19</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,344 L 540,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">20</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,232 L 540,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">21</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,456 L 670,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">25</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,344 L 670,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">26</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,232 L 670,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">27</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.04545;0.04727;0.13455;0.13636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,456 L 800,344" keyPoints="0;0;1;1" keyTimes="0;0.04545;0.13636;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">31</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.2;0.20182;0.28909;0.29091;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,344 L 800,232" keyPoints="0;0;1;1" keyTimes="0;0.2;0.29091;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">32</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.35455;0.35636;0.44364;0.44545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,232 L 800,120" keyPoints="0;0;1;1" keyTimes="0;0.35455;0.44545;1"/>
+    <circle r="10" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">33</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,120 L 150,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">4</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,232 L 150,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">5</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 150,344 L 150,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">6</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,120 L 280,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">10</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,232 L 280,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">11</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 280,344 L 280,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">12</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,120 L 410,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">16</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,232 L 410,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">17</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 410,344 L 410,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">18</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,120 L 540,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">22</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,232 L 540,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">23</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 540,344 L 540,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">24</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,120 L 670,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">28</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,232 L 670,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">29</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 670,344 L 670,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">30</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.56364;0.56545;0.65273;0.65455;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,120 L 800,232" keyPoints="0;0;1;1" keyTimes="0;0.56364;0.65455;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">34</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.65455;0.65636;0.74364;0.74545;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,232 L 800,344" keyPoints="0;0;1;1" keyTimes="0;0.65455;0.74545;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">35</text>
+  </g>
+  <g opacity="0">
+    <animate attributeName="opacity" dur="11.0s" repeatCount="indefinite"
+      values="0;0;1;1;0;0" keyTimes="0;0.74545;0.74727;0.83455;0.83636;1"/>
+    <animateMotion dur="11.0s" repeatCount="indefinite" calcMode="linear"
+      path="M 800,344 L 800,456" keyPoints="0;0;1;1" keyTimes="0;0.74545;0.83636;1"/>
+    <circle r="10" fill="#0d9488" stroke="#ffffff" stroke-width="1.5"/>
+    <text y="3.5" text-anchor="middle" font-size="9" font-weight="bold" fill="#ffffff">36</text>
+  </g>
+  <g font-size="12" fill="#334155">
+    <circle cx="70" cy="520" r="9" fill="#2563eb"/><text x="86" y="524">上行归约(逐跳合并)</text>
+    <circle cx="270" cy="520" r="9" fill="#0d9488"/><text x="286" y="524">下行广播(组播,每条链路 1 份)</text>
+    <circle cx="530" cy="520" r="9" fill="none" stroke="#16a34a" stroke-width="3"/><text x="546" y="524">合并</text>
+    <circle cx="610" cy="520" r="9" fill="#f59e0b"/><text x="626" y="524">根结果就绪</text>
+    <circle cx="720" cy="520" r="9" fill="#0d9488"/><text x="736" y="524">全员持有</text>
+  </g>
+  <rect x="60" y="546" width="800" height="8" rx="4" fill="#eef1f5"/>
+  <rect x="96.4" y="546" width="370.9" height="8" rx="4" fill="#2563eb" opacity="0.35"/>
+  <rect x="510.9" y="546" width="261.8" height="8" rx="4" fill="#0d9488" opacity="0.35"/>
+  <text x="60" y="572" font-size="11" fill="#2563eb">相位1 reduce 0.5–5.6s(6 组并行)</text>
+  <text x="420" y="572" font-size="11" fill="#0d9488">相位2 broadcast 6.2–9.8s</text>
+  <text x="700" y="572" font-size="11" fill="#94a3b8">周期 11s 循环</text>
+  <text x="60" y="604" font-size="13" fill="#334155" opacity="1"><animate attributeName="opacity" dur="11.0s" repeatCount="indefinite" values="1;1;0;0" keyTimes="0;0.54545;0.56364;1"/><tspan font-weight="bold">相位 1 · reduce #1–#18:</tspan> 列内 4 个平方和逐跳相加(#1 到 (2,c) 并入本地 → #2 上行…),结果 16 B 落顶行根</text>
+  <text x="60" y="604" font-size="13" fill="#334155" opacity="0"><animate attributeName="opacity" dur="11.0s" repeatCount="indefinite" values="0;0;1;1" keyTimes="0;0.56364;0.58182;1"/><tspan font-weight="bold">相位 2 · broadcast #19–#36:</tspan> 根注入 1 份(非 4 份单播),沿列下行,每节点收到即转发 → 4 节点同时持有结果</text>
+  <text x="60" y="630" font-size="11" fill="#94a3b8">注:Q1 中 all-reduce 占 12% 通信时间(全部在层入口)、字节 &lt;0.1%(16 B)、13 次/步/participant;组 = 列(4 节点),时延目标 0.06 µs;每链路仅 1 份 → 无漏斗,热点全在根的注入/接收端口</text>
+</svg>

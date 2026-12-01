@@ -190,7 +190,7 @@ Everything outside the network is intentionally ideal or minimal:
 | `tools/trace_plan/compile_trace_plan.py` | plan compiler: EXACT reconciliation vs `links.csv`/`summary.json`, F16 edge classification, **F17 XY gate (default on)**, dateline/single-class CDG checks |
 | `tools/trace_plan/scale_trace_window.py` | dense-window generator (`s4` → `s8/s16/s32`, replicate/byte-scale rules, fan-out chunking at `--mcast-max-bytes`, default 2048 B) |
 | `tools/run_dense_trace.sh` | canonical dense-window runner (`TAP=branch` default / `copybuf`; copybuf writes to `dense_<win>-copybuf`) |
-| `traffic_tables/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
+| `traffic/table/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
 | `extras/aigcic_sc/` | SystemC/TLM demo master IP (`sc_master.hh/cc`, `AigcicScMaster.py`); build with `EXTRAS=extras/aigcic_sc` |
 | `configs/example/aigcic_sc_demo.py` | Pattern-A SystemC demo: SC master → `TlmToGem5Bridge` → RubySequencer → NoC |
 | `configs/example/aigcic_noc_synth_traffic.py --addr-layout` | **`mpu52` (default)**: MPU-Die 52-bit layout, per-node 4GiB windows, `SimpleMemory(null=True)` = zero backing, `--lines-per-dest=2^25`. `legacy` = old XOR-interleaved 512MiB space (needed to reproduce `log/aigcic_noc/mesh_4x6/vc*_ideal`); mpu52 reference sweep in `log/aigcic_noc/mpu52_mesh_4x6/` |
