@@ -493,9 +493,14 @@ doc 11.5): the standing 3ch config is ONE shared ExtLink per controller
 schemes differ only in the fabric parallel links + channel split); the
 option-b ext_links loop is preserved in commit 67d3fdad8c (the two
 shared-code dedups stay — no-ops at 1:1, latent-segfault defense), and
-re-enabling needs no C++ change. Standing 3ch-vs-NOC numbers: dg UR
-+94.8% (124870 vs 64144), dg NB +8.0% (204183 vs 189071), wh2 NB +30.1%,
-wh1 NB +29.9%, UR wh +5-7%, trace −0.13~0% (bit-identical events). Run
+re-enabling needs no C++ change. 1-vs-3 ext_link delta (both sides at
+protocol depth parity, first-party): only NB dg is material (+5.5%,
+215330 vs 204183 -- the shared request port runs ~90% utilized at
+0.897 tx/cyc/node); UR dg +1.0%, wh within ±1%, trace bit-identical.
+Standing (1 ext_link) 3ch-vs-NOC numbers: dg UR +94.8% (124870 vs
+64144), dg NB +8.0% (204183 vs 189071), wh2 UR +6.2% (41876 vs 39424),
+wh2 NB +28.8% (70100 vs 54423), wh1 UR +5.8% (18277 vs 17270), wh1 NB
++29.1% (35344 vs 27383), trace −0.13~0% (bit-identical events). Run
 dirs `log/aigcic_noc/3ch_optb/`, `3ch_vnet0resp/`, `3ch_sharedlocal/`.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes

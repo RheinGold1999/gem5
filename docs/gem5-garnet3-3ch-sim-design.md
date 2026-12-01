@@ -426,8 +426,23 @@ per-channel per-link EXACT —— trace 注入是调度器驱动,本地口本就
 wh 逐位 = 旧行为、trace s1-a 逐位一致)。
 
 **回退后(现行默认)**:本地口回到每控制器一条共享 ExtLink(64/64/312,
-`log/aigcic_noc/3ch_sharedlocal/` 验证):dg UR **124870** / NB **204183**
-(= opt-a+深度等平,逐位)、trace s1-a events 逐位一致。现行 3ch-vs-NOC
-对比数字:**dg UR +94.8% / dg NB +8.0% / wh2 NB +30.1% / wh1 NB +29.9% /
-UR wh +5~7% / trace −0.13~0%**。需要 option b 列时,恢复提交 `67d3fdad8c`
-里的 ext_links 循环即可(共享代码去重仍在,无需改 C++)。
+`log/aigcic_noc/3ch_sharedlocal/` 全套验证:dg/wh 六用例 + trace s1-a
+events 逐位一致)。1 条 vs 3 条 ExtLink 全对比(两侧均带协议级深度等平):
+
+| case | 1 extlink(现行) | 3 extlink(option b) | Δ |
+|---|---|---|---|
+| UR dg | 124870 | 126113 | +1.0% |
+| NB dg | 204183 | 215330 | **+5.5%** |
+| UR wh2 | 41876 | 42186 | +0.7% |
+| NB wh2 | 70100 | 70798 | +1.0% |
+| UR wh1 | 18277 | 18185 | −0.5% |
+| NB wh1 | 35344 | 35581 | +0.7% |
+| trace 四窗 | 逐位一致 | 逐位一致 | 0 |
+
+唯一有感的差距在 NB dg(+5.5%):回退配置的共享请求口已跑到 ~90%
+利用率(0.897 tx/cyc/node × 1 req flit),拆口兑现剩余 headroom;其余
+场景 ≤1%(wh1 UR 甚至 −0.5%,时序噪声级)。现行(1 extlink)3ch-vs-NOC
+对比数字:**dg UR +94.8% / dg NB +8.0% / wh2 UR +6.2% / wh2 NB +28.8% /
+wh1 UR +5.8% / wh1 NB +29.1% / trace −0.13~0%**。需要 option b 列时,
+恢复提交 `67d3fdad8c` 里的 ext_links 循环即可(共享代码去重仍在,
+无需改 C++)。
