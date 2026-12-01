@@ -208,12 +208,12 @@ parser.add_argument(
          "Not-wait semantics: the replay is never gated on acks; the "
          "final exit is held until every ack arrived (ACK_DRAIN). "
          "DEFAULT ON for --synthetic=trace (write-back traffic is part of "
-         "the replayed workload); auto-disabled with a warning when "
-         "datagram arbitration is active (the default, unvalidated combo) "
-         "or under --enable-multicast / --enable-reduction (fatal if "
-         "asked there). An explicit --trace-write-ack turns datagram "
-         "arbitration off (wormhole) instead of erroring. Disable with "
-         "--no-trace-write-ack (the frozen zero-response semantics, F9).",
+         "the replayed workload), under both wormhole and datagram "
+         "arbitration (the datagram combination is validated on all four "
+         "windows, spec 12.7). Auto-disabled with a warning under "
+         "--enable-multicast / --enable-reduction (fatal if asked there). "
+         "Disable with --no-trace-write-ack (the frozen zero-response "
+         "semantics, F9).",
 )
 parser.add_argument(
     "--no-trace-write-ack",
@@ -448,9 +448,7 @@ parser.add_argument(
                         "explicitly (an explicit conflicting value is fatal). "
                         "Auto-disabled with a warning under "
                         "--enable-multicast / --enable-reduction (the engines "
-                        "assume in-order wormhole streams) and when "
-                        "--trace-write-ack is requested explicitly (the "
-                        "combination is unvalidated, spec 12).",
+                        "assume in-order wormhole streams).",
 )
 parser.add_argument(
     "--no-flit-datagram",
@@ -553,18 +551,12 @@ elif args.traffic_table:
     fatal("--traffic-table is only valid with --synthetic=table.")
 
 # Flit-datagram default (2025-12-01): ON for every mode. Explicit user
-# flags always win; the default steps aside for (a) the in-router
+# flags always win; the default steps aside only for the in-router
 # engines (--enable-multicast / --enable-reduction assume in-order
-# wormhole streams on one VC per record) and (b) an explicit
-# --trace-write-ack (unvalidated combination, spec 12) -- auto-off
-# with a printed warning, never silently.
+# wormhole streams on one VC per record) -- auto-off with a printed
+# warning, never silently.
 if args.flit_datagram is None:
-    if args.trace_write_ack:
-        args.flit_datagram = False
-        print("Flit-datagram auto-disabled: --trace-write-ack requested "
-              "and the combination is unvalidated (spec 12); wormhole "
-              "arbitration in effect.")
-    elif args.enable_multicast or args.enable_reduction:
+    if args.enable_multicast or args.enable_reduction:
         args.flit_datagram = False
         print("Flit-datagram auto-disabled: the in-router engines "
               "(--enable-multicast / --enable-reduction) assume in-order "
@@ -619,17 +611,17 @@ if args.synthetic == "trace":
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
                   "buffer); use copybuf for a tap without the engine.")
-    # Write-ack default (spec 12): ON for the default engine-off, wormhole
-    # replay.  The in-router engines and datagram arbitration are
-    # unvalidated combinations -- auto-disable with a warning unless the
-    # user explicitly asked for acks there (then fatal, loudly).
+    # Write-ack default (spec 12): ON for every engine-off replay -- under
+    # both wormhole and datagram arbitration (the datagram combination is
+    # validated on all four windows, spec 12.7).  Only the in-router engines
+    # are incompatible (auto-off with a warning unless explicitly asked,
+    # then fatal, loudly).
     if args.trace_write_ack is None:
-        if (args.enable_multicast or args.enable_reduction
-                or args.flit_datagram):
+        if args.enable_multicast or args.enable_reduction:
             args.trace_write_ack = False
-            print("Trace write-ack auto-disabled (unvalidated with the "
-                  "in-router engines / --flit-datagram, spec 12.4): "
-                  "zero-response semantics in effect.")
+            print("Trace write-ack auto-disabled (the in-router engines own "
+                  "the stream realization; spec 12.4): zero-response "
+                  "semantics in effect.")
         else:
             args.trace_write_ack = True
     if args.trace_write_ack:
@@ -638,9 +630,6 @@ if args.synthetic == "trace":
                   "(trace-replay-spec.md 12): with the in-router engines "
                   "the fork/merge machinery owns the stream realization "
                   "and the ack semantics would differ (spec 12.6).")
-        if args.flit_datagram:
-            fatal("--trace-write-ack with --flit-datagram is unvalidated "
-                  "(spec 12); use the wormhole engine-off default.")
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
