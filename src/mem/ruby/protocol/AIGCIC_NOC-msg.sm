@@ -46,6 +46,7 @@ enumeration(CoherenceRequestType, desc="...") {
 enumeration(CoherenceResponseType, desc="...") {
   DATA,              desc="Data";
   WB_ACK,            desc="Writeback ack (writeback completed in DRAM)";
+  RELAY_ACK,         desc="Trace-replay relay write ack (the dir popped a RELAY_PUTX; --trace-write-ack, spec 12)";
 }
 
 // RequestMsg
@@ -93,6 +94,12 @@ structure(ResponseMsg, desc="...", interface="Message") {
   // network's default data size. DATA replies copy the request's
   // DataLength; WB_ACK (control) leaves it 0.
   int DataLength,              desc="network payload bytes (0 = default)";
+  // Global trace-replay tid of the acked RELAY_PUTX (--trace-write-ack).
+  // Deliberately NOT named TraceId: that exact field name generates the
+  // getTraceId() override the NI consults for router-hook routing
+  // (route.trace_id) and VC selection -- an ack carrying it would trip
+  // the trace hook at every router. RelayTid rides along inertly.
+  int RelayTid, default="-1",  desc="trace-replay tid of the acked relay write";
 
   bool functionalRead(Packet *pkt) {
     // A check on message type should appear here so that only those

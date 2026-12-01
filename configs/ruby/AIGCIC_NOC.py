@@ -154,6 +154,15 @@ def create_system(
     dir_cntrl_nodes = mem_dir_cntrl_nodes[:]
     if rom_dir_cntrl_node is not None:
         dir_cntrl_nodes.append(rom_dir_cntrl_node)
+    # Trace-replay write ack (trace-replay-spec.md 12): off by default =
+    # the frozen zero-response semantics; --trace-write-ack turns every
+    # directory RELAY_PUTX pop into a 1-flit RELAY_ACK to the injector.
+    # (trace-mode only; getattr guards non-trace drivers reusing this
+    # protocol setup.)
+    for dir_cntrl in dir_cntrl_nodes:
+        dir_cntrl.trace_write_ack = getattr(
+            options, "trace_write_ack", False
+        )
     for dir_cntrl in dir_cntrl_nodes:
         # Connect the directory controllers and the network
         dir_cntrl.requestToDir = MessageBuffer(ordered=True)

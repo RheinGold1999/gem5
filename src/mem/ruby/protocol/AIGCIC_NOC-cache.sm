@@ -104,6 +104,7 @@ machine(MachineType:L1Cache, "AIGCIC NoC L1 Cache")
     // From network (response vnet)
     Data,       desc="Data from network (internal-die vnet2)";
     Writeback_Ack,   desc="Ack from the DRAM controller for a writeback (vnet2)";
+    Relay_Ack,       desc="Trace write ack: RELAY_ACK for a popped relay write (--trace-write-ack, vnet2)";
     Data_XD,    desc="Data from network (cross-die vnet3)";
     Writeback_Ack_XD, desc="Writeback ack (cross-die vnet3)";
 
@@ -147,6 +148,10 @@ machine(MachineType:L1Cache, "AIGCIC NoC L1 Cache")
   void unset_tbe();
   void profileMsgDelay(int virtualNetworkType, Cycles b);
   MachineID mapAddressToMachine(Addr addr, MachineType mtype);
+  // Trace-replay write ack (spec 12): report a RELAY_ACK arrival at this
+  // L1 to the global TraceScheduler (AbstractController impl; no-op
+  // unless a garnet trace replay is running).
+  void traceAckArrive(int tid);
 
   Entry getCacheEntry(Addr address), return_by_pointer="yes" {
     return static_cast(Entry, "pointer", cacheMemory.lookup(address));
@@ -316,6 +321,13 @@ machine(MachineType:L1Cache, "AIGCIC NoC L1 Cache")
         }
         else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
           trigger(Event:Writeback_Ack, in_msg.addr, cache_entry, tbe);
+        }
+        else if (in_msg.Type == CoherenceResponseType:RELAY_ACK) {
+          // trace write ack (spec 12): the dir popped this L1's relay
+          // write. No cache state, no TBE, no sequencer completion --
+          // the write already completed locally at issue time; this is
+          // the network-level write-done signal for the scheduler only.
+          trigger(Event:Relay_Ack, in_msg.addr, cache_entry, tbe);
         }
         else {
           error("Unexpected message");
@@ -511,6 +523,12 @@ machine(MachineType:L1Cache, "AIGCIC NoC L1 Cache")
     profileMsgDelay(2, ticksToCycles(delay));
   }
 
+  action(rr_relayAckArrive, "rr", desc="Trace write ack arrived: notify the scheduler (spec 12)") {
+    peek(responseNetwork_in, ResponseMsg) {
+      traceAckArrive(in_msg.RelayTid);
+    }
+  }
+
   action(n_popResponseXDQueue, "nx", desc="Pop the cross-die response queue") {
     Tick delay := responseXDNetwork_in.dequeue(clockEdge());
     profileMsgDelay(3, ticksToCycles(delay));
@@ -680,6 +698,14 @@ machine(MachineType:L1Cache, "AIGCIC NoC L1 Cache")
     br_issueRelay;
     lr_completeRelayLocally;
     m_popMandatoryQueue;
+  }
+
+  // Trace write ack: the relay address is never allocated in the cache
+  // (trace-only traffic), so this only ever fires from I. The pop is the
+  // ack's terminal point -- nothing is sent on.
+  transition(I, Relay_Ack) {
+    rr_relayAckArrive;
+    n_popResponseQueue;
   }
 
   transition(I, Store_XD, IM) {

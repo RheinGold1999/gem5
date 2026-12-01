@@ -24,12 +24,25 @@ silently.
 
 Usage:
   python3 tools/trace_plan/check_link_flits.py <stats.txt> <config.ini> \
-      <window-dir>
+      <window-dir> [events.txt]
+
+The optional ``events.txt`` (--trace-event-log) enables the write-ack
+expectation: when the run set ``--trace-write-ack`` every popped relay
+write returns one 1-flit RELAY_ACK on vnet2 from the pop router to the
+injecting (master) router.  Because ``network_link.flits`` counts all
+vnets, the expected runtime count becomes forward flits (records.csv)
+PLUS one flit per link of every ack's XY path (E/W before N/S -- the
+deterministic min-weight route of the shared routing table).  Acks whose
+pop router equals the master router never cross an inter-router link.
+Without ACK_ISSUE events in the log the check is unchanged (and if the
+runtime then exceeds the window counts, a hint suggests the missing
+events argument for an ack-mode run).
 
 Exit status 0 iif every link matches exactly (and no link is present on
 just one side).
 """
 
+import collections
 import csv
 import math
 import re
@@ -131,7 +144,57 @@ def node_name(router_id, cols):
     return "r%dc%d" % (router_id // cols, router_id % cols)
 
 
-def main(stats, config, window):
+def xy_links(src, dst, cols):
+    """Directed fabric links (src_id, dst_id) on the deterministic XY
+    path src -> dst: row-align first (E/W), then column-align (N/S).
+    Matches the min-weight tie-break of RoutingUnit::lookupRoutingTable
+    over the E/W=1, N/S=2 weight table (the only candidate at a hop that
+    needs both axes is the horizontal one)."""
+    links = []
+    r1, c1 = divmod(src, cols)
+    r2, c2 = divmod(dst, cols)
+    cur = src
+    while c1 != c2:
+        c1 += 1 if c2 > c1 else -1
+        nxt = r1 * cols + c1
+        links.append((cur, nxt))
+        cur = nxt
+    while r1 != r2:
+        r1 += 1 if r2 > r1 else -1
+        nxt = r1 * cols + c1
+        links.append((cur, nxt))
+        cur = nxt
+    return links
+
+
+def parse_ack_flows(events_path):
+    """{(pop_router, master_router): n_acks} from the event log.
+
+    ACK_ISSUE lines carry the tid of the acked injected stream and the
+    pop site's router; the stream's first ISSUE line names the master
+    (injecting tester's router).  Returns {} when the log has no acks
+    (zero-response mode)."""
+    issue_router = {}
+    acks = collections.Counter()
+    with open(events_path) as f:
+        for line in f:
+            if line.startswith("#"):
+                continue
+            t = line.split()
+            if len(t) < 8:
+                continue
+            ev, tid, router = t[1], int(t[2]), int(t[7])
+            if ev == "ISSUE":
+                issue_router.setdefault(tid, router)
+            elif ev == "ACK_ISSUE":
+                acks[(router, issue_router.get(tid, -1))] += 1
+    if (-1, -1) in acks or any(m < 0 for (_, m) in acks):
+        print("WARN: some ACK_ISSUE tids had no ISSUE line; their ack "
+              "paths are not counted")
+    return {k: v for k, v in acks.items() if k[0] >= 0 and k[1] >= 0}
+
+
+def main(stats, config, window, events=None):
     grid, cols, flit_bytes, data_header_flit = parse_config(config)
     flits = parse_flits(stats)
     links_csv = parse_links_csv("%s/links.csv" % window)
@@ -175,6 +238,26 @@ def main(stats, config, window):
         got[(sn, dn)] = flits[name]
 
     want = {k: v[2] for k, v in static.items()}
+
+    # ---- write-ack expectation (--trace-write-ack; spec 12) ----
+    ack_flows = parse_ack_flows(events) if events else {}
+    ack_want = collections.Counter()
+    n_acks = 0
+    ack_hops = 0
+    for (pop, master), n in ack_flows.items():
+        n_acks += n
+        for a, b in xy_links(pop, master, cols):
+            ack_want[(node_name(a, cols), node_name(b, cols))] += n
+            ack_hops += n
+    if ack_flows:
+        # acks ride the SAME links as the forward traffic (shared fabric,
+        # vnet2); the expected runtime count per link is the sum
+        for k, v in ack_want.items():
+            want[k] = want.get(k, 0) + v
+        print("write-ack: %d ack(s) over %d inter-router hop(s) "
+              "(pop->master XY, 1 flit each)"
+              % (n_acks, ack_hops))
+
     if missing_stats:
         errs.append("no flit stat for %d links (e.g. %s)"
                     % (len(missing_stats), missing_stats[0]))
@@ -199,6 +282,11 @@ def main(stats, config, window):
     if errs:
         for e in errs:
             print("  [FAIL] " + e)
+        if not ack_flows and all(
+                got.get(k, 0) > v for k, v in want.items() if k in got):
+            print("HINT: runtime exceeds the window on every common link "
+                  "-- was this an --trace-write-ack run? Re-check with "
+                  "the events.txt argument to add the ack expectation.")
         print("VERDICT: FAIL (%d differences)" % len(errs))
         return 1
     print("  [PASS] every link matches exactly")
@@ -207,7 +295,7 @@ def main(stats, config, window):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         print(__doc__)
         sys.exit(2)
     sys.exit(main(*sys.argv[1:]))

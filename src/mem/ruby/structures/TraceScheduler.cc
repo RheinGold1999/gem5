@@ -196,9 +196,47 @@ TraceScheduler::arrivalDone(long tid)
             if (!m_startEvent.scheduled()) {
                 schedule(m_startEvent, clockEdge(m_inter_layer + Cycles(1)));
             }
+        } else if (m_ack_outstanding > 0) {
+            // --trace-write-ack (spec 12): the forward replay is complete,
+            // but acks are still on the wire. Hold the exit until every
+            // issued RELAY_ACK was popped by its master L1
+            // (ACK_DRAIN_DONE); only the ack traffic can still move.
+            m_ack_drain_pending = true;
+            event("ACK_DRAIN_WAIT", -1, -1,
+                  "outstanding=" + std::to_string(m_ack_outstanding));
         } else {
             exitSimLoop("trace replay complete");
         }
+    }
+}
+
+// ---- write-ack events (--trace-write-ack; trace-replay-spec.md 12) ----
+
+void
+TraceScheduler::ackIssued(long tid, int router)
+{
+    m_ack_outstanding++;
+    m_ackIssued++;
+    m_ack_tick[tid] = curTick();
+    event("ACK_ISSUE", tid, router);
+}
+
+void
+TraceScheduler::ackArrive(long tid, int router)
+{
+    m_ack_outstanding--;
+    m_ackArrived++;
+    auto it = m_ack_tick.find(tid);
+    if (it != m_ack_tick.end()) {
+        m_ackLatency.sample((curTick() - it->second) / clockPeriod());
+        m_ack_tick.erase(it);
+    }
+    event("ACK_ARRIVE", tid, router);
+
+    if (m_ack_drain_pending && m_ack_outstanding == 0) {
+        m_ack_drain_pending = false;
+        event("ACK_DRAIN_DONE", -1, -1);
+        exitSimLoop("trace replay complete (ack drain)");
     }
 }
 
@@ -288,6 +326,16 @@ void
 TraceScheduler::stallCheck()
 {
     if (m_done_count >= m_n_recs) {
+        // Forward replay done. Under --trace-write-ack the exit may still
+        // be held by the ACK drain; keep warning (and keep the watchdog
+        // alive) until the last RELAY_ACK arrives.
+        if (m_ack_drain_pending) {
+            warn("%s: window done, ACK drain pending: %ld ack(s) outstanding",
+                 name(), m_ack_outstanding);
+            if (!m_stallEvent->scheduled()) {
+                schedule(m_stallEvent, clockEdge(Cycles(100000)));
+            }
+        }
         return;
     }
     warn("%s: trace replay stalled: %ld/%ld records done (rep %d)",
@@ -340,6 +388,19 @@ TraceScheduler::regStats()
     m_legInjections
         .name(name() + ".trace_leg_injections")
         .desc("trace replay: branch legs requested from testers")
+        ;
+    m_ackIssued
+        .name(name() + ".trace_ack_issued")
+        .desc("trace write-ack: RELAY_ACKs enqueued by directories")
+        ;
+    m_ackArrived
+        .name(name() + ".trace_ack_arrived")
+        .desc("trace write-ack: RELAY_ACKs popped by their master L1s")
+        ;
+    m_ackLatency
+        .init(10)
+        .name(name() + ".trace_ack_latency_cycles")
+        .desc("trace write-ack: issue-to-arrival latency (cycles)")
         ;
 }
 

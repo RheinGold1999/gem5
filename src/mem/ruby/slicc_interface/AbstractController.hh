@@ -250,6 +250,15 @@ class AbstractController : public ClockedObject, public Consumer
     //! Profiles the delay associated with messages.
     void profileMsgDelay(uint32_t virtualNetwork, Cycles delay);
 
+    // AIGCIC_NOC trace-replay write ack (trace-replay-spec.md 12,
+    // --trace-write-ack): report a RELAY_ACK enqueue (this dir popped a
+    // relay write) / arrival (this L1 popped the ack) to the global
+    // TraceScheduler. Declared as SLICC PROTOTYPES in the AIGCIC_NOC
+    // machines; no-ops unless the network is a garnet trace replay (all
+    // other protocols never call them).
+    void traceAckIssue(int tid);
+    void traceAckArrive(int tid);
+
     // Tracks outstanding transactions for latency profiling
     struct TransMapPair { unsigned transaction; unsigned state; Tick time; };
     std::unordered_map<Addr, TransMapPair> m_inTransAddressed;

@@ -28,6 +28,13 @@
 #   E. per msg: the record set is complete and matches records.csv
 #   F. per msg summary (records/bytes/hops) vs messages.csv, plus the
 #      measured makespan (last ARRIVE - first start)
+#   G. write-ack mode (--trace-write-ack, spec 12): every injected
+#      stream (head or re-injected leg) is acked exactly once (G1), every
+#      ack arrives exactly once (G2), issue <= ACK_ISSUE <= ARRIVE of the
+#      stream <= ACK_ARRIVE (G3), the ack returns to the injector's
+#      router (G4), and a drained window closes with ACK_DRAIN_DONE (G5).
+#      G is skipped entirely when the log carries no ACK_ events (the
+#      default zero-response mode).
 #
 # Output: per-check PASS/FAIL with the first violations, a per-msg table,
 # and an overall verdict.
@@ -128,6 +135,13 @@ def main():
     reps = sorted({e["tid"] // n_recs for e in evs if e["tid"] >= 0})
     print(f"event log: {len(evs)} events, reps={reps}, recs/window={n_recs}")
 
+    # write-ack mode (--trace-write-ack): ACK_ISSUE/ACK_ARRIVE carry the
+    # tid of the acked INJECTED stream (head or leg); ACK_DRAIN_WAIT /
+    # ACK_DRAIN_DONE carry tid -1 (window-level).
+    has_acks = any(e["event"].startswith("ACK_") for e in evs)
+    drain_wait = [e for e in evs if e["event"] == "ACK_DRAIN_WAIT"]
+    drain_done = [e for e in evs if e["event"] == "ACK_DRAIN_DONE"]
+
     # ---- collect per (rep, rec) events ----
     arrive = {}      # (rep, rec) -> tick
     arrive_cnt = collections.Counter()
@@ -135,6 +149,12 @@ def main():
     realized = collections.Counter()   # (rep, rec) for F recs
     issued = collections.Counter()     # (rep, rec) for T/R recs
     issue_ev = {}    # (rep, rec) -> tick of first ISSUE
+    issue_all = collections.Counter()   # global tid -> ISSUE count (heads AND legs)
+    issue_first = {}                    # global tid -> (tick, router) of first ISSUE
+    ack_issue = collections.Counter()   # global tid -> ACK_ISSUE count
+    ack_issue_ev = {}                   # global tid -> (tick, router)
+    ack_arrive = collections.Counter()  # global tid -> ACK_ARRIVE count
+    ack_arrive_ev = {}                  # global tid -> (tick, router)
     violations = collections.defaultdict(list)
 
     def key(e):
@@ -152,6 +172,14 @@ def main():
             issued[k] += 1
             issue_ev.setdefault(k, e["tick"])
             start.setdefault(k, e["tick"])
+            issue_all[e["tid"]] += 1
+            issue_first.setdefault(e["tid"], (e["tick"], e["router"]))
+        elif e["event"] == "ACK_ISSUE":
+            ack_issue[e["tid"]] += 1
+            ack_issue_ev.setdefault(e["tid"], (e["tick"], e["router"]))
+        elif e["event"] == "ACK_ARRIVE":
+            ack_arrive[e["tid"]] += 1
+            ack_arrive_ev.setdefault(e["tid"], (e["tick"], e["router"]))
         elif e["event"] == "RELAY":
             # the RELAY decision starts the CONTINUATION's transmission
             # (cut-through at the member's head arrival); the arriving
@@ -257,6 +285,71 @@ def main():
                         f"{recs[rec]['msg']}) issued t={t} < previous "
                         f"diff-msg rec{prec} arrival t={pa}")
             prev = (t, arrive.get(k, t), recs[rec]["msg"], rec)
+    # ---- G: write-ack mode (--trace-write-ack, spec 12) ----
+    if has_acks:
+        # G1: every injected stream (head or leg) acked exactly once
+        for tid, c in sorted(issue_all.items()):
+            a = ack_issue.get(tid, 0)
+            if a != c:
+                violations["G1_issue_acked_once"].append(
+                    f"tid {tid} issued {c}x but acked {a}x")
+        for tid, a in sorted(ack_issue.items()):
+            if tid not in issue_all:
+                violations["G1_issue_acked_once"].append(
+                    f"tid {tid} ACK_ISSUE without an ISSUE")
+        # G2: every ack arrives exactly once
+        for tid, a in sorted(ack_issue.items()):
+            b = ack_arrive.get(tid, 0)
+            if b != a:
+                violations["G2_ack_arrives_once"].append(
+                    f"tid {tid} acked {a}x, arrived {b}x")
+        for tid in ack_arrive:
+            if tid not in ack_issue:
+                violations["G2_ack_arrives_once"].append(
+                    f"tid {tid} ACK_ARRIVE without an ACK_ISSUE")
+        # G3: ISSUE <= stream ARRIVE <= ACK_ISSUE <= ACK_ARRIVE (ticks)
+        for tid, (ai_t, ai_r) in sorted(ack_issue_ev.items()):
+            rep, rec = tid // n_recs, tid % n_recs
+            st = issue_first.get(tid, (None, None))[0]
+            ar = arrive.get((rep, rec))
+            aa = ack_arrive_ev.get(tid, (None, None))[0]
+            if st is not None and ai_t < st:
+                violations["G3_ack_causality"].append(
+                    f"tid {tid} ACK_ISSUE t={ai_t} < ISSUE t={st}")
+            if ar is not None and ai_t < ar:
+                violations["G3_ack_causality"].append(
+                    f"tid {tid} ACK_ISSUE t={ai_t} < stream ARRIVE t={ar}")
+            if aa is not None and aa < ai_t:
+                violations["G3_ack_causality"].append(
+                    f"tid {tid} ACK_ARRIVE t={aa} < ACK_ISSUE t={ai_t}")
+        # G4: the ack returns to the injecting router
+        for tid, (aa_t, aa_r) in sorted(ack_arrive_ev.items()):
+            ir = issue_first.get(tid, (None, None))[1]
+            if ir is not None and aa_r != ir:
+                violations["G4_ack_returns_to_master"].append(
+                    f"tid {tid} acked at router {aa_r}, injected from {ir}")
+        # G5: drain discipline (only when the window closed with acks
+        # outstanding -- otherwise the exit is the plain WINDOW_DONE)
+        if len(drain_wait) > 1:
+            violations["G5_ack_drain"].append(
+                f"{len(drain_wait)} ACK_DRAIN_WAIT events (expected <= 1)")
+        if drain_wait and not drain_done:
+            violations["G5_ack_drain"].append(
+                "ACK_DRAIN_WAIT without ACK_DRAIN_DONE (run truncated?)")
+        if drain_done and (not drain_wait or
+                           drain_done[-1]["tick"] < drain_wait[-1]["tick"]):
+            violations["G5_ack_drain"].append(
+                "ACK_DRAIN_DONE without a preceding ACK_DRAIN_WAIT")
+        if sum(ack_arrive.values()) > 0:
+            lats = [ack_arrive_ev[t][0] - ack_issue_ev[t][0]
+                    for t in ack_arrive_ev if t in ack_issue_ev]
+            print(f"  write-ack: {sum(ack_issue.values())} ack(s) issued, "
+                  f"{sum(ack_arrive.values())} arrived; "
+                  f"issue->arrive ticks min/mean/max = "
+                  f"{min(lats)}/{sum(lats)//len(lats)}/{max(lats)}")
+    else:
+        print("  write-ack: no ACK_ events (zero-response mode); G skipped")
+
     # ---- E/F: per-msg completeness + summary ----
     msg_rows = []
     for m in msgs:
@@ -286,7 +379,9 @@ def main():
 
     # ---- report ----
     order = ["A_arrive_once", "B_realize_once", "B_issue_once", "C_causality",
-             "D_seq", "D_ruleb", "E_msg_complete", "F_msg_bytes"]
+             "D_seq", "D_ruleb", "E_msg_complete", "F_msg_bytes",
+             "G1_issue_acked_once", "G2_ack_arrives_once", "G3_ack_causality",
+             "G4_ack_returns_to_master", "G5_ack_drain"]
     all_ok = True
     for name in order:
         v = violations.get(name, [])

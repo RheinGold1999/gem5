@@ -66,6 +66,16 @@ class TraceScheduler : public ClockedObject
     // leg's owning tester.
     void relayLeg(long tid);
 
+    // ---- write-ack events (--trace-write-ack; trace-replay-spec.md 12) ----
+    // Called by the controllers (via AbstractController::traceAckIssue /
+    // traceAckArrive) inside the dir / L1 pop transitions.
+    // ackIssued: this dir popped a relay write and enqueued its RELAY_ACK.
+    // ackArrive: the ack reached its master L1 and was popped (terminal).
+    // The forward replay is NOT gated on acks (not-wait); the final window
+    // exit is deferred until every issued ack arrived (ACK_DRAIN).
+    void ackIssued(long tid, int router);
+    void ackArrive(long tid, int router);
+
     // ---- optional per-record event log (--trace-event-log) ----
     // One line per replay event: tick event tid rec msg op stage router
     // [detail].  Powers the msg-granularity reconciliation against the
@@ -120,6 +130,11 @@ class TraceScheduler : public ClockedObject
     EventFunctionWrapper m_startEvent;
     EventFunctionWrapper *m_stallEvent = nullptr;
 
+    // write-ack bookkeeping (spec 12)
+    long m_ack_outstanding = 0;          // issued - arrived
+    bool m_ack_drain_pending = false;    // window done, waiting for acks
+    std::unordered_map<long, Tick> m_ack_tick;  // tid -> issue tick
+
     // stall watchdog: dump the unsatisfied dependency frontier periodically
     void stallCheck();
 
@@ -128,6 +143,9 @@ class TraceScheduler : public ClockedObject
     statistics::Scalar m_windowsCompleted;
     statistics::Scalar m_tapBytes;
     statistics::Scalar m_legInjections;
+    statistics::Scalar m_ackIssued;
+    statistics::Scalar m_ackArrived;
+    statistics::Histogram m_ackLatency;
 };
 
 } // namespace ruby

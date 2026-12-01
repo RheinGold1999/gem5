@@ -199,6 +199,19 @@ parser.add_argument(
     help=argparse.SUPPRESS,
 )
 parser.add_argument(
+    "--trace-write-ack",
+    action="store_true",
+    default=False,
+    help="Trace-replay write responses (trace-replay-spec.md 12): every "
+         "relay write popped by a directory returns one RELAY_ACK "
+         "(control class, 1 flit, vnet2) to the stream's injecting L1. "
+         "Not-wait semantics: the replay is never gated on acks; the "
+         "final exit is held until every ack arrived (ACK_DRAIN). "
+         "Default OFF = the frozen zero-response semantics (F9) bit for "
+         "bit. Engine-off only (conflicts with --enable-multicast / "
+         "--enable-reduction / --flit-datagram).",
+)
+parser.add_argument(
     "--trace-repeat",
     type=int,
     default=1,
@@ -404,6 +417,26 @@ parser.add_argument(
 )
 
 parser.add_argument(
+    "--flit-datagram",
+    action="store_true",
+    default=False,
+    help="Arbitrate the network at single-flit granularity: every flit is "
+                        "typed HEAD_TAIL and does its own route compute and "
+                        "switch arbitration (multi-flit transfers stream as "
+                        "independent datagram flits). Requires --vcs-per-vnet=1: "
+                        "the vnet's single VC is a shared credit-gated channel "
+                        "-- a flit is accepted whenever the downstream VC buffer "
+                        "has a free slot, so one VC buffer can hold flits of "
+                        "several packets at once (no per-packet out-VC "
+                        "allocation). The endpoints still deliver whole "
+                        "messages: the receiving NI counts the flits per "
+                        "message and ejects the transfer when the last flit "
+                        "lands. Default (off) keeps stock wormhole behavior. "
+                        "Trace replay (engine-off, no --enable-multicast / "
+                        "--enable-reduction) is supported.",
+)
+
+parser.add_argument(
     "--num-active-columns",
     type=int,
     default=0,
@@ -492,6 +525,14 @@ if args.synthetic == "table":
 elif args.traffic_table:
     fatal("--traffic-table is only valid with --synthetic=table.")
 
+# flit-datagram mode is defined on a single shared (credit-gated) VC per
+# vnet; the gem5 side fatals too (GarnetNetwork::init), this is the
+# friendly early message.
+if args.flit_datagram and args.vcs_per_vnet != 1:
+    fatal("--flit-datagram requires --vcs-per-vnet=1 (got %d): the mode "
+          "arbitrates every flit independently on the vnet's single, "
+          "shared credit-gated VC.", args.vcs_per_vnet)
+
 if args.synthetic == "trace":
     if not args.trace_plan:
         fatal("--synthetic=trace requires --trace-plan=<plan.txt>.")
@@ -502,6 +543,13 @@ if args.synthetic == "trace":
               "addresses target the per-node dir windows).")
     if args.cross_die_ratio > 0:
         fatal("--synthetic=trace does not model cross-die traffic.")
+    if args.flit_datagram and (args.enable_multicast or
+                               args.enable_reduction):
+        fatal("--flit-datagram with --synthetic=trace requires the default "
+              "engine-off replay: the in-router fork (--enable-multicast) "
+              "and reduction (--enable-reduction) engines assume in-order "
+              "wormhole streams on one VC per record, while datagram flits "
+              "arbitrate independently on the shared VC.")
     # Default fan-out realization: eject + owning-tester re-inject with the
     # multicast engine OFF and copybuf tap.  --enable-multicast switches the
     # fan-out to the in-router fork engine and takes precedence over (the
@@ -519,11 +567,29 @@ if args.synthetic == "trace":
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
                   "buffer); use copybuf for a tap without the engine.")
+    if args.trace_write_ack:
+        if args.enable_multicast or args.enable_reduction:
+            fatal("--trace-write-ack is an engine-off feature "
+                  "(trace-replay-spec.md 12): with the in-router engines "
+                  "the fork/merge machinery owns the stream realization "
+                  "and the ack semantics would differ (spec 12.6).")
+        if args.flit_datagram:
+            fatal("--trace-write-ack with --flit-datagram is unvalidated "
+                  "(spec 12); use the wormhole engine-off default.")
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
+    if args.trace_write_ack:
+        print("Trace write-ack mode ON (spec 12): every popped relay write "
+              "returns a 1-flit RELAY_ACK on vnet2 (not-wait; ACK_DRAIN "
+              "holds the exit). Budget --sim-cycles for the drain.")
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
+
+if args.trace_write_ack and args.synthetic != "trace":
+    fatal("--trace-write-ack is only valid with --synthetic=trace "
+          "(the acks ride RELAY_PUTX pops, which only trace replay "
+          "generates; elsewhere the switch would be a silent no-op).")
 
 if not 0.0 <= args.traffic_read_ratio <= 1.0:
     fatal("--traffic-read-ratio %g outside [0, 1]."
@@ -865,6 +931,7 @@ system.ruby.clk_domain = SrcClockDomain(
 # header flit to every data-class message instead.
 system.ruby.network.data_msg_size = args.data_msg_size
 system.ruby.network.data_header_flit = args.data_header_flit
+system.ruby.network.flit_datagram = args.flit_datagram
 
 # Trace replay: wire the plan into the network and create the global
 # scheduler (created after the network so its init() sees the loaded plan).

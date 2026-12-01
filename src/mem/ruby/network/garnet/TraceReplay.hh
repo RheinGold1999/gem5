@@ -111,6 +111,9 @@ class TraceReplay
     TraceReplay();
 
     void setScheduler(TraceScheduler *sched) { m_scheduler = sched; }
+    // Write-ack event sink (--trace-write-ack, spec 12); null when no
+    // trace replay is armed (controllers treat it as a no-op).
+    TraceScheduler *scheduler() const { return m_scheduler; }
 
     // Who realizes a plan fan-out: with the in-router multicast engine
     // enabled (--enable-multicast) the router replicates, so the hook emits

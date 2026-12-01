@@ -40,9 +40,13 @@
 
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 
+#include "base/logging.hh"
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
+#include "mem/ruby/network/garnet/GarnetNetwork.hh"
+#include "mem/ruby/network/garnet/TraceReplay.hh"
 #include "mem/ruby/protocol/MemoryMsg.hh"
+#include "mem/ruby/structures/TraceScheduler.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "mem/ruby/system/Sequencer.hh"
 #include "sim/system.hh"
@@ -534,6 +538,31 @@ AbstractController::MemoryPort::recvReqRetry()
 {
     controller->m_waiting_mem_retry = false;
     controller->serviceMemoryQueue();
+}
+
+void
+AbstractController::traceAckIssue(int tid)
+{
+    // AIGCIC_NOC trace write-ack (trace-replay-spec.md 12): the directory
+    // just popped a relay write and enqueued a RELAY_ACK. Forward to the
+    // TraceScheduler; no-op for every non-trace-replay network.
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    TraceScheduler *sched = trace_replay ? trace_replay->scheduler() : nullptr;
+    if (sched)
+        sched->ackIssued(tid, (int)getVersion());
+}
+
+void
+AbstractController::traceAckArrive(int tid)
+{
+    // The RELAY_ACK reached its master L1 and was popped: the ack's
+    // terminal point. Nothing is sent on.
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    TraceScheduler *sched = trace_replay ? trace_replay->scheduler() : nullptr;
+    if (sched)
+        sched->ackArrive(tid, (int)getVersion());
 }
 
 AbstractController::MemoryPort::MemoryPort(const std::string &_name,
