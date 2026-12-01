@@ -85,17 +85,19 @@ def parse_plan(window):
 
 
 def parse_trace_csv(window):
-    """records.csv: rec idx -> (msg, router, next, bytes); messages.csv rows."""
+    """records.csv: rec idx -> (msg, router, next, bytes, kind); rows."""
     rec2msg = {}
     rid = {}
+    rec_kind = {}
     msg_recs = collections.defaultdict(list)
     for r in csv.DictReader(open(os.path.join(window, "records.csv"))):
         idx = int(r["rec"][1:]) - 1
         rec2msg[idx] = r["msg"]
         rid[idx] = r["rec"]
+        rec_kind[idx] = r["kind"]
         msg_recs[r["msg"]].append(idx)
     msgs = list(csv.DictReader(open(os.path.join(window, "messages.csv"))))
-    return rec2msg, msg_recs, msgs, rid
+    return rec2msg, msg_recs, msgs, rid, rec_kind
 
 
 def parse_events(path):
@@ -127,7 +129,7 @@ def main():
 
     recs = parse_plan(args.window)
     n_recs = len(recs)
-    rec2msg, msg_recs, msgs, rid = parse_trace_csv(args.window)
+    rec2msg, msg_recs, msgs, rid, rec_kind = parse_trace_csv(args.window)
     evs = parse_events(args.event_log)
     if not evs:
         fatal("empty event log")
@@ -287,12 +289,20 @@ def main():
             prev = (t, arrive.get(k, t), recs[rec]["msg"], rec)
     # ---- G: write-ack mode (--trace-write-ack, spec 12) ----
     if has_acks:
-        # G1: every injected stream (head or leg) acked exactly once
+        # G1: every injected UNICAST stream (head or leg) acked exactly
+        # once (unicast-only ack semantics, spec 12.4); multicast /
+        # reduce / allreduce streams must NOT be acked at all
         for tid, c in sorted(issue_all.items()):
-            a = ack_issue.get(tid, 0)
-            if a != c:
+            rep, rec = tid // n_recs, tid % n_recs
+            if rec_kind.get(rec) == "unicast":
+                a = ack_issue.get(tid, 0)
+                if a != c:
+                    violations["G1_issue_acked_once"].append(
+                        f"tid {tid} (unicast) issued {c}x but acked {a}x")
+            elif tid in ack_issue:
                 violations["G1_issue_acked_once"].append(
-                    f"tid {tid} issued {c}x but acked {a}x")
+                    f"tid {tid} (kind={rec_kind.get(rec)}) ACK_ISSUE "
+                    f"but only unicast records are acked (spec 12.4)")
         for tid, a in sorted(ack_issue.items()):
             if tid not in issue_all:
                 violations["G1_issue_acked_once"].append(

@@ -20,9 +20,11 @@
 **冻结决策(F):** F1、F2、F4b、F5、F6、F7、F8、F9、F15、F16、F17(见 §4),
 以及本节专属的 **X1–X3**。**F18(写响应 B,§12)已实现并冻结:`--trace-write-ack`
 为 trace 模式默认开(2025-12-01 起;`--no-trace-write-ack` 关闭;仅引擎
-组合自动关闭,见 §12.4)。注:同日 flit-datagram 仲裁亦改为全模式默认开
-(AGENTS.md §2),write-ack × datagram 组合已在四窗口全绿验证(§12.7),
-**两个默认叠加 —— 默认 trace 运行 = datagram + vcs=1 + write-ack**。**
+组合自动关闭,见 §12.4)。**ack 域 = unicast-only(2025-12-01 晚起,
+multicast/reduce/allreduce 不回 B,§12.4)**。注:同日 flit-datagram 仲裁亦
+改为全模式默认开(AGENTS.md §2),write-ack × datagram 组合已在四窗口全绿
+验证(§12.7),**两个默认叠加 —— 默认 trace 运行 = datagram + vcs=1 +
+write-ack(unicast-only)**。**
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
 **在评估、未批准:** router 内 reduce 合并缓冲(§11.1-④)与 wire 级
@@ -129,8 +131,10 @@ tester 24–31(闲置 router)不加载记录。
   (`child.pkind=="R" && child.role=="fwd" && child.mkind=="allreduce"`)。
   报告行:`XY ordering: ENFORCED -- <row->col 转弯数>, <衔接边数>, <违规数>`。
 - **F18 写响应 B(trace 模式默认开,2025-12-01 起;规格 §12,已实现)**:
-  `--trace-write-ack` 打开时,每个**真实 dir pop** 的 trace W 在 pop 后向该消息
-  `Requestor` 回一条 `RELAY_ACK`(control 类,恒 1 flit,vnet2);REWRITE 中继不
+  `--trace-write-ack` 打开时,每个**真实 dir pop 的 unicast** trace W 在 pop 后
+  向该消息 `Requestor` 回一条 `RELAY_ACK`(control 类,恒 1 flit,vnet2);
+  **multicast / reduce / allreduce 记录不回 B**(fire-and-forget,运行时计入
+  `trace_ack_suppressed`,分类来自 plan 末列 `skind`,§12.4);REWRITE 中继不
   pop、不产生 B。`--no-trace-write-ack` 显式关闭(恢复 F9 零响应,与旧基线
   逐位一致);仅 `--enable-multicast` / `--enable-reduction` 下自动关闭
   (显式要求则 fatal)—— datagram 组合已验证(§12.7),两个默认叠加生效。
@@ -1082,11 +1086,14 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 ## 12. 写响应 B(engine-off;`--trace-write-ack`,trace 模式默认开)
 
 > 状态:**已实现并验证**(2025-12-01;默认开关状态见下)。本节是 F9
-> "零响应"的修订:打开后每个被 dir pop 的 trace 写载荷回一条 B;
+> "零响应"的修订:打开后被 dir pop 的 **unicast** trace 写载荷回一条 B;
 > `--no-trace-write-ack` 关闭(与 F9 逐位一致)。**2025-12-01 起 trace
 > 模式默认开**(engine-off 虫孔;`--enable-multicast` / `--enable-reduction`
-> / `--flit-datagram` 组合自动关闭,显式要求 fatal —— 保持引擎路径与
-> 既有基线逐位不变)。
+> 组合自动关闭,显式要求 fatal —— 保持引擎路径与既有基线逐位不变)。
+> **2025-12-01 晚(§12.4 修订):ack 域收窄为 unicast-only** ——
+> multicast / reduce / allreduce 记录一律 fire-and-forget(不回 B,
+> 计入 `trace_ack_suppressed`);此前"每个 pop 一条 B"的四窗口数据
+> 移入 §12.7 历史列。
 > 目标:为 3ch 通道化方案(`docs/gem5-garnet3-3ch-sim-design.md`,E1/E4)提供
 > WR_RSP 通道的**真实网内流量**,同时保持本规范的逐跳 / EXACT / 无死锁性质。
 > 范围:**multicast engine off + reduction engine off**(driver 默认);
@@ -1095,13 +1102,19 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 
 ### 12.1 语义规则(v1 = not-wait)
 
-- **F18a 触发点 = 真实 dir pop,统一规则**。每个被 dir pop 的 trace W
-  (`RELAY_PUTX`)产生**恰一条** B,不区分记录类型 / 角色:
+- **F18a 触发点 = 真实 dir pop + unicast-only(2025-12-01 晚修订)**。
+  每个被 dir pop 的 **unicast** trace W(`RELAY_PUTX`)产生**恰一条** B;
+  **multicast / reduce / allreduce 记录的 pop 不回 B**(fire-and-forget,
+  运行时计入 `trace_ack_suppressed`;语义分类取自 records.csv `kind`
+  列,由 plan 末列 `skind` 随计划下发)。pop 的来源不变:
   * 终点投递(含 tap 终点 —— 流物理终止于该 dst router,本来就 pop);
   * EJECT pop:X3 的等待者(merge 成员、after-hold、bend 兜底)+
     F8 sibling 腿、drain 腿各自的终端;
   * **REWRITE 中继不 pop、不产生 B** —— 该腿事务延续在延续流上,
     由最终 pop 点 ack。
+  动机:与真实总线语义对齐(B 只属于单点写事务);collective
+  (multicast/reduce/allreduce) 的响应在真实协议里走完成信号/聚集
+  通道,不在本阶段建模。
 - **F18b 身份**:B = 新 `CoherenceResponseType:RELAY_ACK`,control 类、
   恒 1 flit、无 payload、无 DRAM 往返、无 TBE。宿 = 该 W 的 `Requestor`
   (msg.sm 已有;REWRITE 不换消息对象,身份随流存活;relayLeg 注入的新消息
@@ -1126,33 +1139,54 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 | F9 零响应 | 原样 | 唯一豁免:pop 后 `RELAY_ACK`(§8 禁令的显式例外) |
 | X3 等待期不持有信道 | 原样 | 不变:pop 完成即释放,响应在 dir 响应缓冲排队 |
 | links.csv / per-link EXACT | 原样 | 正向 flits 仍 EXACT;B 的逆向 flits 走新增对账(12.4) |
-| makespan / 基准数 | 原样 | **不比较**:B 占 vnet2,现行共享 fabric 下正向时序会变(3ch 下 WIDE 不受影响)——这正是 C1/C2 对比的测量对象(实测影响:s1/s4 四窗 makespan +0.3~0.7%,flits +21~31%,见 12.7) |
+| makespan / 基准数 | 原样 | **不比较**:B 占 vnet2,现行共享 fabric 下正向时序会变(3ch 下 WIDE 不受影响)——这正是 C1/C2 对比的测量对象(v1 全 pop 域实测影响:s1/s4 四窗 makespan +0.3~0.7%,flits +21~31%;unicast-only 后更低,见 12.7) |
 
-### 12.3 已知偏差(v1,engine-off 固有;写明供对比解读)
+### 12.3 已知偏差(engine-off 固有;写明供对比解读)
 
-1. **中间 tap 无 B**:copybuf tap 副本(`Router::pushTapCopy` /
-   `drainTapCopy`)是 router 内记账,读出即删除,**从不 pop dir** →
-   multicast 的中间投递在 v1 不产生 B。每条 multicast wire 流只有其终点
-   (及 sibling 腿终端)回 B,per-dst ack 少计中间 tap 份额
-   (s1-a `trace_tap_delivered` = 1067,含终点)。Phase 1b(12.5)关闭此偏差。
-2. **sibling 腿的 B 回 fork 节点**(reinject 语义),不是原始源;与
-   engine-on(ack 域 = 原始 master)不同 —— 对比实验必须标注实现口径。
-3. **拆分事务多计**:after-hold / merge 成员的延续在上游 pop 点已回 1 条 B,
-   下游延续流的 pop 再回 1 条 —— 真系统(1 次总线事务)只有 1 条。
-4. **B 时刻 = pop 时刻**(吸收即回),不 gate 在 merge / reduction 完成上
-   —— reduce 的"真响应"已由 continuation / 结果流承担,B 只是写完成信号。
-5. 下行 fwd 链(allreduce 第二阶段)按统一规则在链尾回 B 给 root
-   (数量极小:每窗口 2/2/4/4 条)。
+> 注:**2025-12-01 晚起 ack 域收窄为 unicast-only**(§12.1 F18a):
+> 下表第 1–5 条描述的 multicast/reduce/allreduce B 语义**整体作废**
+> —— 这些记录现在一律不回 B(v1 时代它们是实测对象,v2 起只是
+> 历史记录)。unicast 记录的偏差 2(sibling 腿 B 回 fork 节点)同样
+> 随 v2 消失:unicast 无 sibling 腿。unicast-only 域下仍存在的偏差:
+> B 时刻 = pop 时刻(吸收即回,非写深完成);tap 中间节点对 unicast
+> 不适用(unicast 流无 tap 分叉)。
+
+1. **(v1 历史)中间 tap 无 B**:copybuf tap 副本从不 pop dir →
+   multicast 中间投递无 B;每条 multicast wire 流只有其终点(及
+   sibling 腿终端)回 B(v2:multicast 整体无 B)。
+2. **(v1 历史)sibling 腿的 B 回 fork 节点**(reinject 语义)。
+3. **(v1 历史)拆分事务多计**:after-hold / merge 成员的延续在上游
+   pop 点回 B,下游延续流的 pop 再回 B(v2:这些记录无 B)。
+4. B 时刻 = pop 时刻(吸收即回),不 gate 在 merge / reduction 完成
+   上 —— reduce 的"真响应"由 continuation / 结果流承担。
+5. **(v1 历史)下行 fwd 链在链尾回 B 给 root**(每窗口 2/2/4/4 条)。
 
 ### 12.4 实现落点与对账(已实现 2025-12-01)
 
+- **loadPlan 解析修正(2025-12-01 晚,随 skind 引入)**:旧解析把
+  `m00001` 形式的 msg 字段直接读进 `int`,流静默失败,`msg/op/stage/
+  rid` 自始为空(无消费方,无行为影响);现在读临时字符串再取数字
+  部分,五个字段真实解析。旧行为无影响,新旧行为对等(除 skind 外)。
+- **plan 格式(2025-12-01 晚起)**:plan.txt 每条记录末列追加 `skind`
+  (窗口语义分类,来自 records.csv `kind` 列:unicast / multicast /
+  reduce / allreduce;由 `compile_trace_plan.py` 生成,`TraceReplay::
+  loadPlan` 强校验,缺失/未知值 fatal —— 旧 plan 必须重新编译)。该列
+  只服务 ack 资格判定,不参与路由/对账。
+- **ack 资格(`TraceReplay::ackEligible(tid)`,经
+  `AbstractController::traceAckEligible` PROTOTYPE 暴露给两个 dir .sm)**:
+  `tid % n_recs` → 记录 → `skind == "unicast"` 才回 B;否则计数
+  `trace_ack_suppressed`(stats:`trace_replay.trace_ack_suppressed`)
+  并跳过。`ra_sendRelayAck` 在 enqueue 前 if-gate。两协议
+  (AIGCIC_NOC / AIGCIC_3CH)同规则。
 - `.sm`:`AIGCIC_NOC-msg.sm` 增 `RELAY_ACK` 类型;`ResponseMsg` 增
   `RelayTid` 字段(刻意不叫 `TraceId` —— 该名字会生成 `getTraceId()`
   覆盖,NI 会让 response 携带 `route.trace_id` 而误触 router 钩子);
   `AIGCIC_NOC-dir.sm` 机器参数 `trace_write_ack` 门控,`RelayPut` 规则
   (I/IM/MI 三态)pop 前 `ra_sendRelayAck`:peek → `enqueue
   RELAY_ACK(in_msg.Requestor, addr echo, RelayTid := in_msg.TraceId)`
-  (延迟 1,模式镜像 synthetic `WB_ACK` 路径)+ `traceAckIssue(tid)`;
+  (延迟 1,模式镜像 synthetic `WB_ACK` 路径)+ `traceAckIssue(tid)`
+  —— 二者整体包在 `if (traceAckEligible(in_msg.TraceId))` 内
+  (unicast-only 门,AIGCIC_3CH-dir.sm 同);
   `AIGCIC_NOC-cache.sm` 增 `Relay_Ack` 事件 + `I` 态规则:`rr_`
   `relayAckArrive`(peek → `traceAckArrive(in_msg.RelayTid)`)+ pop。
   **ack 在 L1 pop 处终止** —— 不到 sequencer/tester(写完成在注入时
@@ -1175,8 +1209,9 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
   bit-identical 于现状**(见 12.7)。
 - 事件:`ACK_ISSUE`(dir pop:tid、router)、`ACK_ARRIVE`(master L1
   pop:tid、router)。reconcile_event_log.py 增 **G 检查**(无 ACK 事件
-  时自动跳过,旧日志兼容):G1 每 ISSUE(含腿)恰一条 `ACK_ISSUE`
-  (多重集相等);G2 每 `ACK_ISSUE` 恰一条 `ACK_ARRIVE`;G3 因果
+  时自动跳过,旧日志兼容):G1 每 **unicast** ISSUE(含腿)恰一条
+  `ACK_ISSUE`,且**非 unicast 记录出现 ACK_ISSUE 即违规**(分类取自
+  records.csv `kind` 列);G2 每 `ACK_ISSUE` 恰一条 `ACK_ARRIVE`;G3 因果
   `ISSUE.tick ≤ ACK_ISSUE.tick ≤ ACK_ARRIVE.tick` 且 `ACK_ISSUE` 晚于该
   流最后 `ARRIVE`(pop 在交付之后);G4 `ACK_ARRIVE.router == ISSUE.router`
   (ack 回到注入 master);G5 ≤1 次 `ACK_DRAIN_WAIT`、其后必
@@ -1313,3 +1348,50 @@ E1(not-wait)= 本节 v1 + 1b;E4(vnet0 HOL:W+R 混流)依赖 reads 模式
 §6。engine-off 下 B 的语义模型 = **"腿主设备的写完成信号"**,不是总线级
 事务响应 —— 与 12.3 偏差清单一起构成 C1 与真实 tssv-noc B 流量的
 解读边界。
+
+### 12.8 unicast-only 修订验证(2025-12-01 晚,v2 = 当前语义)
+
+实现:`skind` 随 plan 下发 → `TraceReplay::ackEligible`(经
+`AbstractController::traceAckEligible` PROTOTYPE)→ 两个 dir .sm 的
+`ra_sendRelayAck` if-gate;非 unicast pop 计入 `trace_ack_suppressed`。
+AIGCIC_NOC(共享 fabric,`uack_noc_*`)与 Mesh_XY_3ch(`uack_3ch_*`)
+各四窗口 + AIGCIC_3CH 协议孪生(`uack_3chp_s1-layer-a`,events 与
+`uack_3ch_s1-layer-a` **逐位一致**)全部:reconcile A–F + G1–G5
+13/13 PASS、per-link EXACT(含 ack 逆向)、`trace_ack_issued ==
+trace_ack_arrived == ACK_ISSUE 事件数`。
+
+ack 语义几何:一条 unicast **消息**只有终端记录 pop(中间跳 REWRITE
+不 pop),故 v2 ack 数 = unicast 消息数,v1 ack 数 = 全部 pop 数:
+
+| 窗口 | v1 acks(全 pop) | v2 acks(unicast) | v2 suppressed | 总 pop 校验 |
+|---|---|---|---|---|
+| s1-layer-a | 1629 | 391(−76%) | 1238 | 391+1238=1629 ✓ |
+| s1-layer-b | 1403 | 255(−82%) | 1148 | 1403 ✓ |
+| s4-layer-a | 4144 | 604(−85%) | 3536 | 4140(±4 = REWRITE/EJECT 时序翻转) |
+| s4-b | 3916 | 468(−88%) | 3446 | 3914(同上,3ch 侧 3448) |
+
+性能(datagram + vcs1,WINDOW_DONE = 窗口完成;exit = drain 后退出;
+两种 fabric 的 v2 窗口完成与零响应基线(dg-only,共享 fabric
+2364000/2028000/6447000/5912000)对照):
+
+| 窗口 | v2 done(共享) | v2 done(3ch) | 零响应基线 | v2 exit(共享/3ch) | v1 exit(共享) | ack 延迟均值 |
+|---|---|---|---|---|---|---|
+| s1-layer-a | 2367000 | 2364000 | 2364000 | 2401000 / 2398000 | 2406000 | 19.8 cyc |
+| s1-layer-b | 2029000 | 2028000 | 2028000 | 2063000 / 2062000 | 2070000 | 19.2 cyc |
+| s4-layer-a | 6447000 | 6447000 | 6447000 | 6481000 / 6481000 | 6638000 | 19.7 cyc |
+| s4-layer-b | 5915000 | 5912000 | 5912000 | 5949000 / 5946000 | 6065000 | 19.3 cyc |
+
+结论:
+1. **3ch fabric 上 ack 干扰 = 0**:v2 窗口完成 tick 与零响应基线**逐
+   tick 相等**(2364000/2028000/6447000/5912000)—— unicast ack 全部
+   走 WR_RSP(vnet2)并行链路组,与正向 WIDE/RD_REQ 无共享物理链
+   路,信道隔离完整实现(设计目标 AC-3 的实测量)。
+2. 共享 fabric 上残余干扰极小:窗口完成 +300~0 ticks(≤0.013%),
+   v1(全 pop)时为 +0.3~0.7% 的量级 —— unicast-only 把共享 fabric 的
+   ack 代价压到噪声级。
+3. drain 尾恒为 34000 ticks(四窗口、两种 fabric 全部相等):最后一
+   条 unicast ack 的往返 + 退出事件对齐,与负载无关。
+4. C1-vs-C2(3ch vs 共享)makespan 差在 v2 下缩小到 −0.13%~0%
+   (v1 全 pop 域下为 −0.33%~−2.4%):ack 越少,共享 fabric 的 vnet2
+   干扰越小,3ch 的隔离收益相应变小 —— 对比实验必须同时报告 ack 域
+   口径(v1/v2)与 fabric。

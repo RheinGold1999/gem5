@@ -115,6 +115,14 @@ class TraceReplay
     // trace replay is armed (controllers treat it as a no-op).
     TraceScheduler *scheduler() const { return m_scheduler; }
 
+    // Write-ack eligibility (spec 12.4): a popped relay write is answered
+    // with a RELAY_ACK only when its record is UNICAST.  Multicast,
+    // reduce and allreduce records are fire-and-forget (no B response).
+    // Counts non-unicast pops in m_ackSuppressed.  Returns true for any
+    // tid without a record (non-trace traffic never calls here: the
+    // callers gate on trace_write_ack).
+    bool ackEligible(long tid);
+
     // Who realizes a plan fan-out: with the in-router multicast engine
     // enabled (--enable-multicast) the router replicates, so the hook emits
     // the fan-out as `HookResult::copies`; otherwise the owning tester
@@ -241,6 +249,9 @@ class TraceReplay
     statistics::Scalar m_tapLocalDeliveredBytes;
     statistics::Scalar m_branchLegs;
     statistics::Scalar m_mcastCopies;
+    // write-ack eligibility (spec 12.4): RelayPut pops NOT answered with
+    // a RELAY_ACK because the record is multicast/reduce/allreduce
+    statistics::Scalar m_ackSuppressed;
 
   private:
     struct TraceRec
@@ -257,6 +268,8 @@ class TraceReplay
         std::string op;
         std::string stage;
         std::string rid;
+        std::string skind;  // window-semantic kind: unicast/multicast/
+                            // reduce/allreduce (write-ack eligibility)
         NetDest term_dest;   // dir-agent destination at rec.next (terminal eject)
         std::vector<int> ups;     // listed same-msg upstream arrivals
         std::vector<int> abs;     // absorbed legs (this rec is the merge cont)

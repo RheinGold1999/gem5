@@ -206,8 +206,10 @@ parser.add_argument(
     action="store_true",
     default=None,
     help="Trace-replay write responses (trace-replay-spec.md 12): every "
-         "relay write popped by a directory returns one RELAY_ACK "
+         "popped UNICAST relay write returns one RELAY_ACK "
          "(control class, 1 flit, vnet2) to the stream's injecting L1. "
+         "Multicast / reduce / allreduce records are fire-and-forget "
+         "(no B response, counted by trace_ack_suppressed; spec 12.4). "
          "Not-wait semantics: the replay is never gated on acks; the "
          "final exit is held until every ack arrived (ACK_DRAIN). "
          "DEFAULT ON for --synthetic=trace (write-back traffic is part of "
@@ -664,9 +666,11 @@ if args.synthetic == "trace":
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
     if args.trace_write_ack:
-        print("Trace write-ack mode ON (spec 12): every popped relay write "
-              "returns a 1-flit RELAY_ACK on vnet2 (not-wait; ACK_DRAIN "
-              "holds the exit). Budget --sim-cycles for the drain.")
+        print("Trace write-ack mode ON (spec 12): every popped UNICAST "
+              "relay write returns a 1-flit RELAY_ACK on vnet2 "
+              "(multicast/reduce/allreduce: no response, spec 12.4; "
+              "not-wait; ACK_DRAIN holds the exit). Budget --sim-cycles "
+              "for the drain.")
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
 

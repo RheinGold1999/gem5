@@ -603,7 +603,10 @@ def emit_plan(out_path, window_name, recs, msgs, flit_bytes, n_routers):
                     window_name))
     lines.append("# idx kind owner seq next bytes tap cls n_ups ups[n_ups] "
                  "n_abs abs[n_abs] n_after afters[n_after] lclock msg op "
-                 "stage rec")
+                 "stage rec skind")
+    lines.append("# skind: window-semantic record kind (records.csv 'kind': "
+                 "unicast / multicast / reduce / allreduce). The runtime "
+                 "write-ack (spec 12) acks unicast records only.")
     for r in recs:
         fields = ([str(r.idx), r.pkind, str(r.router), str(r.seq),
                    str(r.next), str(r.bytes), str(r.tap), str(r.cls),
@@ -613,7 +616,7 @@ def emit_plan(out_path, window_name, recs, msgs, flit_bytes, n_routers):
                   [str(x) for x in r.absorb] +
                   [str(len(r.afters_ext))] +
                   [str(x) for x in r.afters_ext] +
-                  [str(r.lclock), r.msg, r.op, r.stage, r.rid])
+                  [str(r.lclock), r.msg, r.op, r.stage, r.rid, r.mkind])
         lines.append(" ".join(fields))
     with open(out_path, "w") as f:
         f.write("\n".join(lines) + "\n")

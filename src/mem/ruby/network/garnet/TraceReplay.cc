@@ -117,7 +117,27 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         iss >> n;                                            // n_after
         rec.afters.resize(n);
         for (int i = 0; i < n; i++) iss >> rec.afters[i];
-        iss >> rec.lclock >> rec.msg >> rec.op >> rec.stage >> rec.rid;
+        // NOTE: the msg token is "mNNNNN" (string); rec.msg keeps the
+        // numeric part only. The old parse read it straight into an int,
+        // which silently failed the stream and left msg/op/stage/rid
+        // empty ever since -- harmless while nobody consumed them, but
+        // it would also swallow the trailing skind check below.
+        {
+            std::string msg_tok;
+            iss >> rec.lclock >> msg_tok >> rec.op >> rec.stage >> rec.rid;
+            rec.msg = msg_tok.empty() ? 0
+                     : std::stoi(msg_tok.substr(msg_tok.find_first_not_of("m")));
+        }
+        if (!(iss >> rec.skind)) {
+            fatal("TraceReplay: plan record %d has no semantic kind field "
+                  "(regenerate the plan with tools/trace_plan/"
+                  "compile_trace_plan.py)", idx);
+        }
+        if (rec.skind != "unicast" && rec.skind != "multicast" &&
+            rec.skind != "reduce" && rec.skind != "allreduce") {
+            fatal("TraceReplay: plan record %d has unknown semantic kind "
+                  "'%s'", idx, rec.skind.c_str());
+        }
         rec.kind = (kind_tok == "T") ? 0 : (kind_tok == "R") ? 1 : 2;
         // terminal routing destination: the dir agent at rec.next (the dir
         // controllers are created one per router, in router order)
@@ -849,6 +869,12 @@ TraceReplay::regStats(const std::string &prefix)
         .name(prefix + ".trace_mcast_copies")
         .desc("trace replay: same-axis fan-out copies emitted in-router "
               "(multicast engine on)")
+        ;
+    m_ackSuppressed
+        .name(prefix + ".trace_ack_suppressed")
+        .desc("trace replay: RelayPut pops NOT answered with a RELAY_ACK "
+              "(--trace-write-ack): the record is multicast/reduce/"
+              "allreduce (unicast-only ack semantics, spec 12.4)")
         ;
 }
 

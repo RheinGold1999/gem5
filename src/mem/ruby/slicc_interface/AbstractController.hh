@@ -258,6 +258,11 @@ class AbstractController : public ClockedObject, public Consumer
     // other protocols never call them).
     void traceAckIssue(int tid);
     void traceAckArrive(int tid);
+    // Unicast-only write-ack eligibility (trace-replay-spec.md 12.4):
+    // true when the popped relay write's record is UNICAST (multicast /
+    // reduce / allreduce pops get no RELAY_ACK). SLICC PROTOTYPE in the
+    // AIGCIC_NOC / AIGCIC_3CH machines; true for non-trace networks.
+    bool traceAckEligible(int tid);
 
     // Tracks outstanding transactions for latency profiling
     struct TransMapPair { unsigned transaction; unsigned state; Tick time; };

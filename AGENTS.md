@@ -355,10 +355,23 @@ default steps aside (auto-off + warning) under `--enable-multicast` /
 baseline is unchanged). Write acks (`--trace-write-ack`, spec §12) are
 **default ON for every engine-off trace replay and compose with the datagram
 default** (the combination was validated on all four windows, 2025-12-01,
-spec §12.7): the plain default trace run is **datagram + vcs=1 + write-ack**
-(s1-a/b/s4-a/b drain exits 2406000/2070000/6638000/6065000, reconcile
-13/13 + per-link EXACT, identical to explicit `--flit-datagram
---vcs-per-vnet=1 --trace-write-ack`). `--no-trace-write-ack` = datagram +
+spec §12.7): the plain default trace run is **datagram + vcs=1 +
+write-ack** — since 2025-12-01 evening the ack domain is **unicast-only**
+(spec §12.4): a popped relay write is answered with a RELAY_ACK only when
+its plan record's semantic kind (`skind`, trailing plan.txt column from
+records.csv `kind`) is `unicast`; multicast/reduce/allreduce records are
+fire-and-forget (counted by `trace_replay.trace_ack_suppressed`). The
+pre-revision numbers (every pop acked; s1-a/b/s4-a/b drain exits
+2406000/2070000/6638000/6065000 under datagram) are historical; the
+unicast-only validation is in spec §12.8: acks drop to the unicast-message
+count (391/255/604/468; suppressed = the rest of the pops), reconcile
+13/13 + per-link EXACT on both fabrics, and — the C1 design point — on the
+3ch fabric the window completes at exactly the zero-response ticks
+(2364000/2028000/6447000/5912000): unicast acks ride the WR_RSP parallel
+link group with zero interference, while the shared fabric pays only
++300..0 ticks (≤0.013%). Plan format note: plan.txt gained a trailing
+`skind` column (semantic kind from records.csv `kind`); old plans must be
+recompiled (fatal at load otherwise). `--no-trace-write-ack` = datagram +
 zero-response (s1-a 2364000, bit-identical); `--no-flit-datagram` =
 wormhole + vcs 2 + acks (s1-a 2549000, bit-identical);
 `--no-flit-datagram --no-trace-write-ack` reproduces the frozen

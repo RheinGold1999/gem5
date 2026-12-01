@@ -553,6 +553,20 @@ AbstractController::traceAckIssue(int tid)
         sched->ackIssued(tid, (int)getVersion());
 }
 
+bool
+AbstractController::traceAckEligible(int tid)
+{
+    // AIGCIC_NOC trace write-ack eligibility (trace-replay-spec.md 12.4):
+    // only UNICAST records answer their popped relay write with a
+    // RELAY_ACK (multicast / reduce / allreduce are fire-and-forget).
+    // The .sm actions call this BEFORE enqueueing the ack.  Defaults to
+    // true for every non-trace-replay network (those never call it: the
+    // callers gate on trace_write_ack).
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    return trace_replay ? trace_replay->ackEligible(tid) : true;
+}
+
 void
 AbstractController::traceAckArrive(int tid)
 {
