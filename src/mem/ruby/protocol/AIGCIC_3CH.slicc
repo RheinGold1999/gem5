@@ -1,0 +1,4 @@
+protocol "AIGCIC_3CH";
+include "AIGCIC_3CH-msg.sm";
+include "AIGCIC_3CH-cache.sm";
+include "AIGCIC_3CH-dir.sm";
