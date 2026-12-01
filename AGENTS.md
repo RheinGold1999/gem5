@@ -487,8 +487,16 @@ fabric property). Fixed at the protocol level (vnet0="response",
 rebuild required): dg reproduces the --buffers-per-ctrl-vc=8 numbers
 exactly, wh reproduces the old numbers exactly (depth-insensitive),
 trace bit-identical. The local-link split itself adds only +1.0% (UR)
-/+5.5% (NB) on top. Run dirs `log/aigcic_noc/3ch_optb/`,
-`3ch_vnet0resp/`.
+/+5.5% (NB) on top. **Reverted as the default after measurement** (design
+doc 11.5): the standing 3ch config is ONE shared ExtLink per controller
+(structure 64/64/312, same local-port shape as AIGCIC_NOC, so the two
+schemes differ only in the fabric parallel links + channel split); the
+option-b ext_links loop is preserved in commit 67d3fdad8c (the two
+shared-code dedups stay — no-ops at 1:1, latent-segfault defense), and
+re-enabling needs no C++ change. Standing 3ch-vs-NOC numbers: dg UR
++94.8% (124870 vs 64144), dg NB +8.0% (204183 vs 189071), wh2 NB +30.1%,
+wh1 NB +29.9%, UR wh +5-7%, trace −0.13~0% (bit-identical events). Run
+dirs `log/aigcic_noc/3ch_optb/`, `3ch_vnet0resp/`, `3ch_sharedlocal/`.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`

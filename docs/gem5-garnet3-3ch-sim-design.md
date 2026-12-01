@@ -212,6 +212,13 @@ synthetic 流量,出饱和曲线。
    的 m_nodes 推导按控制器去重)。实测(§11.5):dg 下对 UR 仅 +1.0%、
    NB +5.5% —— 共享本地口在饱和合成负载里是二阶因素;真正的差距来自
    vnet0 深度(见 §11.5 的 bcv8 发现)。
+   **测量后回退(2025-12-01 晚)**:鉴于贡献仅 +1~5.5%,且为与 NOC 严格同构
+   (两端共享本地口,方案差异只剩 fabric 平行链与通道划分),**默认配置回退
+   为每控制器一条共享 ExtLink**(64/64/312);option b 的实现保留在提交
+   `67d3fdad8c`,两处共享代码去重(Network.py/Network.cc)保留(1:1 拓扑
+   下 no-op,兼作潜在段错误的防御)。回退后 dg 复现 opt-a+深度等平数字
+   (UR 124870 / NB 204183)、trace events 逐位一致 —— 纯 Python 改动,
+   无需重编译。
 4. **宽度在 message 粒度建模。** 全网单一 `ni_flit_size = 1024`;AR/B 记
    1 flit 的约定(§4)使 cycle 结果与三分支宽度等价,但 bits 类统计(如每
    link 的 bit 吞吐)会失真,不要引用。wire 级结论以
@@ -299,7 +306,7 @@ synthetic 流量,出饱和曲线。
 | 组件 | 文件 | 说明 |
 |---|---|---|
 | 3ch 拓扑 | `configs/topologies/Mesh_XY_3ch.py` | 每方向 3 条平行 IntLink(同名 port,靠 `supported_vnets` 区分);通道→vnet 映射按 `number_of_virtual_networks` 自动选:4(AIGCIC_NOC)→ WIDE=[0]/RD_REQ=[1,3]/WR_RSP=[2],3(AIGCIC_3CH)→ WIDE=[1]/RD_REQ=[0]/WR_RSP=[2]。WIDE 先建(legacy 首匹配 fallback 落在数据通道)。无需自定义 routing:Topology.cc 的 per-vnet 权重表天然保持每通道内确定性 XY。 |
-| 本地口分通道(option b) | `configs/topologies/Mesh_XY_3ch.py`(ext_links 循环)、`configs/network/Network.py`(netifs 按 ext_node 去重)、`src/mem/ruby/network/Network.cc`(m_nodes 推导按控制器去重,1:1 拓扑 no-op) | 每控制器 3 条 ExtLink(每通道一条),NI 每通道一个 out port(独立 1 flit/cycle),router 每通道一个 Local 口。实测见 §11.5。 |
+| 本地口分通道(option b) | `configs/topologies/Mesh_XY_3ch.py`(ext_links 循环)、`configs/network/Network.py`(netifs 按 ext_node 去重)、`src/mem/ruby/network/Network.cc`(m_nodes 推导按控制器去重,1:1 拓扑 no-op) | 每控制器 3 条 ExtLink(每通道一条),NI 每通道一个 out port(独立 1 flit/cycle),router 每通道一个 Local 口。实测仅 +1~5.5%(§11.5),**默认已回退为每控制器一条共享 ExtLink**(与 NOC 同构,64/64/312);实现保留在提交 `67d3fdad8c`。 |
 | 通道感知 port 选择 | `Router::traceOutportForNext(next, vnet)`(Router.hh/cc)+ TraceReplay.cc 两处调用 | 引擎关的 REWRITE/EJECT 热路径按 flit 的 vnet 选平行 link;新增 per-outport vnet mask(`m_outport_vnet_mask`,从 routing table 空条目推导,常规 fabric 恒真不受影响)。 |
 | driver | `configs/example/aigcic_noc_synth_traffic.py` | `--topology=Mesh_XY_3ch` 透传(Network.py 原生 `--topology` 选项,set_defaults 覆盖默认);3ch 门:cross-die fatal、in-router 引擎 fatal(fan-out 分支的 port 选择非通道感知)。 |
 | 3ch 协议 | `src/mem/ruby/protocol/AIGCIC_3CH{,-msg.sm,-cache.sm,-dir.sm}.slicc*`、`configs/ruby/AIGCIC_3CH.py`、`build_opts/NULL_AIGCIC_3CH` | AIGCIC_NOC 的 3-vnet 分叉:GETX→vnet0(RD_REQ)、PUTX/RELAY_PUTX→vnet1(WIDE)、DATA→vnet1(WIDE,doc NOC_REQ_006:AW+W 与 R 共享 WIDE,拆自 vnet2 的 responseData 缓冲对)、WB_ACK/RELAY_ACK→vnet2(WR_RSP);无 XD 路径(协议级 cross-die fatal)。死锁序:0<1(读:GETX 等 DATA)、1<2(写:PUTX 等 WB_ACK)满足"只依赖更高 vnet"。dir 侧 TBE 分配按到达队列拆分(vg/vp)。【2025-12-01 修正:此前实现把 DATA 放 vnet2/WR_RSP(与 B 同组),与 §2 角色分配不符——type-split 权宜;已改为文档一致,R 走 WIDE。此改动只影响含读流量的合成模式;trace(纯写)四窗口逐位不变。80/20
@@ -417,3 +424,10 @@ per-channel per-link EXACT —— trace 注入是调度器驱动,本地口本就
 **运行目录**:`log/aigcic_noc/3ch_optb/`(option b 矩阵 + bcv8/分解列)、
 `log/aigcic_noc/3ch_vnet0resp/`(协议级深度等平复现列,dg 逐位 = bcv8、
 wh 逐位 = 旧行为、trace s1-a 逐位一致)。
+
+**回退后(现行默认)**:本地口回到每控制器一条共享 ExtLink(64/64/312,
+`log/aigcic_noc/3ch_sharedlocal/` 验证):dg UR **124870** / NB **204183**
+(= opt-a+深度等平,逐位)、trace s1-a events 逐位一致。现行 3ch-vs-NOC
+对比数字:**dg UR +94.8% / dg NB +8.0% / wh2 NB +30.1% / wh1 NB +29.9% /
+UR wh +5~7% / trace −0.13~0%**。需要 option b 列时,恢复提交 `67d3fdad8c`
+里的 ext_links 循环即可(共享代码去重仍在,无需改 C++)。
