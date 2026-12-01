@@ -370,6 +370,26 @@ tables below, whose runner passes `--enable-multicast`, under which datagram
 and acks auto-disable) is the engine-on reference, not the driver-default
 column.
 
+**3ch study (branch `aigcic_noc_3ch`, docs/gem5-garnet3-3ch-sim-design.md
+§11).** Three parallel links per direction (one per channel) via
+`--topology=Mesh_XY_3ch` (supported_vnets split; zero custom routing —
+Topology.cc per-vnet tables), plus the `AIGCIC_3CH` protocol twin (3 vnets
+RD_REQ/WIDE/WR_RSP, no cross-die; build `NULL_AIGCIC_3CH`) — see §3 key
+files. `Router::traceOutportForNext` gained a vnet argument (channel-aware
+port pick for the engine-off REWRITE path; stock fabrics unaffected).
+Gates: Mesh_XY_3ch fatals on cross-die and on `--enable-multicast` /
+`--enable-reduction` (branch port pick not channel-aware); AIGCIC_3CH
+fatals on cross-die at the protocol level. Validated four-window matrix
+(defaults): on the 3ch fabric the ack interference disappears (makespan
+vs shared fabric −0.33/−0.39/−2.4/−2.0 %, exits 2398000/2062000/6481000/
+5946000) while total flits stay conserved; the 3-vnet protocol relabel is
+bit-identical on BOTH fabrics (V1 + C1s cross-checks), i.e. the gain is
+pure fabric. W-only replay leaves RD_REQ idle (E1 semantics occupy
+WIDE+WR_RSP only); reads mode (P3) is where the third channel earns its
+keep. check_link_flits.py is 3ch-aware (per-pair aggregation + per-channel
+breakdown, protocol auto-detect). Run dirs `log/aigcic_noc/trace/3ch_*`
+(C1), `3chp_*` (protocol+3ch), `3chps_*` (protocol+shared).
+
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
 (`McPacketState::flit_ready_cycle`), so the engine does not bypass
