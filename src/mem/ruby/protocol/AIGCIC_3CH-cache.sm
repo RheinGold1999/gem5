@@ -49,10 +49,15 @@ machine(MachineType:L1Cache, "AIGCIC 3CH NoC L1 Cache")
       bool send_evictions;
 
       // NETWORK BUFFERS
-      // vnet0: RD_REQ channel -- control-typed (1-flit buffers): the read
-      // request itself never bursts.
+      // vnet0: RD_REQ channel -- the read request itself never bursts,
+      // but the vnet is annotated data class ("response") for buffer-depth
+      // parity with AIGCIC_NOC, whose GETX rides an 8-slot data-class
+      // vnet0 (AIGCIC_NOC annotates ALL its vnets response). A ctrl-class
+      // annotation here gives vnet0 1-slot VCs (buffers_per_ctrl_vc) and
+      // credit-starves the GETX stream under flit-datagram -- a measured
+      // -21% NB dg artifact vs NOC, not a fabric property.
       MessageBuffer * requestGetxFromCache, network="To", virtual_network="0",
-            vnet_type="request";
+            vnet_type="response";
 
       // vnet1: WIDE channel -- data-typed: PUTX writes and relay bursts.
       MessageBuffer * requestPutxFromCache, network="To", virtual_network="1",

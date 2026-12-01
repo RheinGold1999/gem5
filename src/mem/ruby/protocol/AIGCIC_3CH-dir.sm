@@ -74,9 +74,12 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
       MessageBuffer * responseDataFromDir, network="To", virtual_network="1",
             vnet_type="response";
 
-      // vnet0 RD_REQ channel (control-typed: GETX never bursts).
+      // vnet0 RD_REQ channel: GETX never bursts, but the vnet is annotated
+      // data class for buffer-depth parity with AIGCIC_NOC's all-response
+      // annotation (ctrl class = 1-slot VCs, credit-starves GETX under
+      // flit-datagram; see AIGCIC_3CH-cache.sm vnet0 note).
       MessageBuffer * requestGetxToDir, network="From", virtual_network="0",
-            vnet_type="request";
+            vnet_type="response";
 
       // vnet1 WIDE channel (data-typed: PUTX/RELAY_PUTX bursts).
       MessageBuffer * requestPutxToDir, network="From", virtual_network="1",
