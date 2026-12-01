@@ -208,11 +208,12 @@ parser.add_argument(
          "Not-wait semantics: the replay is never gated on acks; the "
          "final exit is held until every ack arrived (ACK_DRAIN). "
          "DEFAULT ON for --synthetic=trace (write-back traffic is part of "
-         "the replayed workload); auto-disabled with a warning under "
-         "--enable-multicast / --enable-reduction / --flit-datagram "
-         "(unvalidated combinations -- explicitly asking there is fatal). "
-         "Disable with --no-trace-write-ack (the frozen zero-response "
-         "semantics, F9).",
+         "the replayed workload); auto-disabled with a warning when "
+         "datagram arbitration is active (the default, unvalidated combo) "
+         "or under --enable-multicast / --enable-reduction (fatal if "
+         "asked there). An explicit --trace-write-ack turns datagram "
+         "arbitration off (wormhole) instead of erroring. Disable with "
+         "--no-trace-write-ack (the frozen zero-response semantics, F9).",
 )
 parser.add_argument(
     "--no-trace-write-ack",
@@ -428,7 +429,7 @@ parser.add_argument(
 parser.add_argument(
     "--flit-datagram",
     action="store_true",
-    default=False,
+    default=None,
     help="Arbitrate the network at single-flit granularity: every flit is "
                         "typed HEAD_TAIL and does its own route compute and "
                         "switch arbitration (multi-flit transfers stream as "
@@ -440,9 +441,22 @@ parser.add_argument(
                         "allocation). The endpoints still deliver whole "
                         "messages: the receiving NI counts the flits per "
                         "message and ejects the transfer when the last flit "
-                        "lands. Default (off) keeps stock wormhole behavior. "
-                        "Trace replay (engine-off, no --enable-multicast / "
-                        "--enable-reduction) is supported.",
+                        "lands. DEFAULT ON for every mode (trace replay "
+                        "engine-off, uniform_random/neighbor/table); "
+                        "--no-flit-datagram restores stock wormhole behavior. "
+                        "--vcs-per-vnet auto-resolves to 1 when not given "
+                        "explicitly (an explicit conflicting value is fatal). "
+                        "Auto-disabled with a warning under "
+                        "--enable-multicast / --enable-reduction (the engines "
+                        "assume in-order wormhole streams) and when "
+                        "--trace-write-ack is requested explicitly (the "
+                        "combination is unvalidated, spec 12).",
+)
+parser.add_argument(
+    "--no-flit-datagram",
+    dest="flit_datagram",
+    action="store_false",
+    help=argparse.SUPPRESS,
 )
 
 parser.add_argument(
@@ -497,7 +511,11 @@ parser.set_defaults(
     # the only bottleneck.
     mem_type="SimpleMemory",
     link_width_bits=1024,
-    vcs_per_vnet=2,
+    # None = follow the arbitration mode: 1 with the (default) datagram
+    # arbitration (its hard requirement), 2 (the historical default) with
+    # wormhole. An explicit --vcs-per-vnet is used as given and checked
+    # against the mode.
+    vcs_per_vnet=None,
     # 3-stage router pipeline: flit waits (latency-1) cycles in the input VC
     # before SA (see InputUnit::wakeup); the pre-[A3] default was 1.
     router_latency=3,
@@ -533,6 +551,31 @@ if args.synthetic == "table":
           "govern injection.")
 elif args.traffic_table:
     fatal("--traffic-table is only valid with --synthetic=table.")
+
+# Flit-datagram default (2025-12-01): ON for every mode. Explicit user
+# flags always win; the default steps aside for (a) the in-router
+# engines (--enable-multicast / --enable-reduction assume in-order
+# wormhole streams on one VC per record) and (b) an explicit
+# --trace-write-ack (unvalidated combination, spec 12) -- auto-off
+# with a printed warning, never silently.
+if args.flit_datagram is None:
+    if args.trace_write_ack:
+        args.flit_datagram = False
+        print("Flit-datagram auto-disabled: --trace-write-ack requested "
+              "and the combination is unvalidated (spec 12); wormhole "
+              "arbitration in effect.")
+    elif args.enable_multicast or args.enable_reduction:
+        args.flit_datagram = False
+        print("Flit-datagram auto-disabled: the in-router engines "
+              "(--enable-multicast / --enable-reduction) assume in-order "
+              "wormhole streams; wormhole arbitration in effect.")
+    else:
+        args.flit_datagram = True
+
+# vcs_per_vnet follows the resolved arbitration mode unless it was given
+# explicitly (set_defaults installs a None sentinel).
+if args.vcs_per_vnet is None:
+    args.vcs_per_vnet = 1 if args.flit_datagram else 2
 
 # flit-datagram mode is defined on a single shared (credit-gated) VC per
 # vnet; the gem5 side fatals too (GarnetNetwork::init), this is the

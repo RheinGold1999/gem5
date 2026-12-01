@@ -20,7 +20,10 @@
 **冻结决策(F):** F1、F2、F4b、F5、F6、F7、F8、F9、F15、F16、F17(见 §4),
 以及本节专属的 **X1–X3**。**F18(写响应 B,§12)已实现并冻结:`--trace-write-ack`
 为 trace 模式默认开(2025-12-01 起;`--no-trace-write-ack` 关闭,引擎/datagram
-组合下自动关闭,见 §12.4)**。
+组合下自动关闭,见 §12.4)。注:同日 flit-datagram 仲裁亦改为全模式默认开
+(AGENTS.md §2),write-ack 默认哨兵随 datagram 生效而自动关闭 —— 默认 trace
+运行 = datagram + 零响应;显式 `--trace-write-ack` 优先于 datagram 默认(关闭
+datagram,不报错)**。
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
 **在评估、未批准:** router 内 reduce 合并缓冲(§11.1-④)与 wire 级
@@ -131,6 +134,8 @@ tester 24–31(闲置 router)不加载记录。
   `Requestor` 回一条 `RELAY_ACK`(control 类,恒 1 flit,vnet2);REWRITE 中继不
   pop、不产生 B。`--no-trace-write-ack` 显式关闭(恢复 F9 零响应,与旧基线
   逐位一致);`--enable-multicast` / `--enable-reduction` / `--flit-datagram`
+  下自动关闭(datagram 现为默认仲裁模式,故默认 trace 运行实际是零响应;
+  显式 `--trace-write-ack` 会关掉 datagram 默认而非报错)
   下自动关闭(组合未验证,显式要求则 fatal)。
 
 ### 本窗口专属冻结项
@@ -341,7 +346,8 @@ segmented 模式 200/165/455 降为 **0**。当前分支只有 router 内组播�
 - **不得在本窗口启用 dateline VC 类**(X2:单类即无死锁;`cls` 恒 -1)。
 - 不得让 held/READY rec 提前出 tester 门(破坏 ni_src IDLE 语义)。
 - 不得为 trace 模式引入写响应、DRAM 往返、GETX/DATA。**唯一豁免:**
-  `--trace-write-ack`(§12,F18;trace 模式默认开)允许写响应 `RELAY_ACK`
+  `--trace-write-ack`(§12,F18;trace 模式默认开,但 datagram 默认下自动关闭)
+  允许写响应 `RELAY_ACK`
   (control 类,无 DRAM 往返、无 GETX/DATA、无数据内容);`--no-trace-write-ack`
   或引擎/datagram 自动关闭时本条禁令原样生效。
 - 不得手编 `plan.txt`;不得在热路径(router wakeup / 钩子)做跨 SimObject 同步调用。
@@ -391,8 +397,10 @@ python3 tools/trace_plan/reconcile_event_log.py \
 #   追加 --trace-discipline=burst-group
 
 # 写响应 B(§12,trace 模式默认开;engine-off 虫洞专用。--enable-multicast /
-#   --enable-reduction / --flit-datagram 下自动关闭,显式加 --trace-write-ack
-#   则 fatal;--no-trace-write-ack 恢复 F9 零响应,与旧基线逐位一致)
+#   --enable-reduction 下自动关闭,显式加 --trace-write-ack 则 fatal;
+#   datagram 仲裁(2025-12-01 起全模式默认开)下也自动关闭,而显式
+#   --trace-write-ack 会把 datagram 默认关掉(wormhole 生效);--no-trace-write-ack
+#   恢复 F9 零响应,与旧基线逐位一致)
 #   --sim-cycles 需为 ACK_DRAIN 预算余量
 ```
 
@@ -1220,13 +1228,22 @@ s1-layer-a:`events.txt` 逐字节相同(cmp 通过),全部网络统计行相同,
 退出 tick 同为 2498000。`--no-trace-write-ack` 与该参考**逐位一致**
 (实证:cmp events.txt 通过,退出 tick 2498000)。
 
-**2025-12-01 起默认开**:无 flag 的 trace 运行与显式 `--trace-write-ack`
-逐位一致(cmp 通过);`--enable-multicast` / `--enable-reduction` /
-`--flit-datagram` 下自动关闭(打印警告,config `trace_write_ack=false`,
-引擎路径与既有基线逐位不变);显式 `--trace-write-ack` + 引擎/datagram
-仍 fatal;非 trace 模式静默 False。
+**默认与优先级(2025-12-01,两次翻转后的最终语义)**:write-ack 哨兵默认
+在 datagram 生效时自动关闭(打印警告,config `trace_write_ack=false`)。
+同日 flit-datagram 仲裁改为全模式默认开(AGENTS.md §2),故**默认 trace
+运行 = datagram + vcs=1 + 零响应**(s1-a 退出 2364000,与显式
+`--flit-datagram --vcs-per-vnet=1 --no-trace-write-ack` 逐位一致;
+reconcile A–F PASS、per-link EXACT)。优先级链:**显式 flag > 对方默认**:
+显式 `--trace-write-ack` 会把 datagram 默认关掉(wormhole 生效,不报错);
+`--enable-multicast` / `--enable-reduction` 使 datagram 默认自动关闭(引擎
+基线不变)且显式 ack 仍 fatal;显式 `--flit-datagram` + 引擎/显式 ack 仍
+fatal。`--no-flit-datagram` 回到 wormhole+vcs2,write-ack 默认随之恢复开
+(无 flag 运行 = ack-on 参考,逐位一致);`--no-flit-datagram
+--no-trace-write-ack` = 零响应 wormhole 基线(逐位一致);非 trace 模式
+ack 静默 False、datagram 默认开。
 
-**Ack on(当前默认 vcs=2 / router=3 / ni_out=2 / buf=8 / engine off /
+**Ack on(wormhole;显式 `--trace-write-ack` 或 `--no-flit-datagram` 后的
+默认。vcs=2 / router=3 / ni_out=2 / buf=8 / engine off /
 reinject / copybuf,repeat=1)**:四窗口全部
 reconcile A–F + G1–G5 PASS、per-link EXACT(正向 flits 与无-ack 基线
 完全一致,ack 逆向逐链路精确叠加)、退出信息均为
@@ -1264,8 +1281,9 @@ flit 延迟。可见的竞争代价在 flit 排队延迟(s4 窗 +18~26%)与 drai
 在 ack-on 下有 2 条记录从 REWRITE 翻转为 EJECT+腿重注入(hook 时
 延续的外部 after 尚未清零,spec 5.1 的时序依赖分支),逐链路 flits
 仍 EXACT(差异只在本地口穿越),注入消息数 +2。负向门
-实测:`--enable-multicast` / 非 trace 模式 / `--flit-datagram` 三种组合
-均 fatal。正向 makespan 在 ack on 时会变(共享 fabric 上 vnet2 与
+实测:`--enable-multicast` / 非 trace 模式 / 显式 `--flit-datagram` + 显式
+ack 三种组合均 fatal(datagram 默认 + 显式 ack = 自动关 datagram,不
+fatal)。正向 makespan 在 ack on 时会变(共享 fabric 上 vnet2 与
 vnet0 竞争链路带宽,s1-a 窗口完成 2498000 → 2515000)—— 预期内
 (12.2),3ch 拓扑下 WIDE 通道不受影响,正是 C1/C2 要测的量。
 

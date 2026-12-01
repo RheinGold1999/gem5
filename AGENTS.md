@@ -346,21 +346,27 @@ and now replays clean at 5 928 000 (was 5 927 000):
 | s4-layer-b | 5 928 000 | 5 891 000 |
 
 The CURRENT working-tree driver defaults are different: `router_latency=3`,
-`ni_out_latency=2`, `buffers_per_data_vc=8`, `vcs_per_vnet=2`,
-`--enable-multicast` OFF + `--trace-fanout-reinject` ON, tap **`copybuf`**
-with `--trace-tap-copybuf-depth=32`, and **write acks ON by default**
-(`--trace-write-ack`, spec §12: every popped relay write returns a
-1-flit `RELAY_ACK` on vnet2; `--no-trace-write-ack` restores the frozen
-zero-response semantics bit-for-bit; auto-disabled under the in-router
-engines / `--flit-datagram` so engine-on baselines are unchanged).
-Measured impact of the default (four windows, engine-off): makespan
-+0.3–0.7 %, total flits +21–31 %, forward flit latency +0.6–0.8 %
-(spec §12.7). The current-default zero-response numbers (i.e. with
-`--no-trace-write-ack`) are s1-a/b 2498000/2086000, s4-a/b
-6910000/6376000 (per-link flits 13633/11920/47636/42904 EXACT); the
-table above (and the dense tables below, whose runner still passes
-`--enable-multicast`) is the engine-on reference, not the driver-default
-column.
+`ni_out_latency=2`, `buffers_per_data_vc=8`, **flit-datagram arbitration ON
+for every mode (2025-12-01)** — `vcs_per_vnet` auto-resolves to 1 (datagram's
+hard requirement) vs 2 under wormhole when not given explicitly;
+`--no-flit-datagram` restores stock wormhole + vcs 2 bit-for-bit (s1-a exit
+2498000, events identical to the reference). The datagram default steps
+aside (auto-off + warning) under `--enable-multicast` / `--enable-reduction`
+(so `tools/run_dense_trace.sh` and every engine-on baseline is unchanged)
+and when `--trace-write-ack` is requested explicitly. Write acks
+(`--trace-write-ack`, spec §12) default ON only when wormhole is in effect —
+the plain default trace run is therefore **datagram + zero-response**
+(s1-a exits 2364000, reconcile A–F + per-link EXACT, identical to explicit
+`--flit-datagram --vcs-per-vnet=1`). Get acks with an explicit
+`--trace-write-ack` (turns datagram off; s1-a exits 2549000, bit-identical
+to the wormhole ack reference) or with `--no-flit-datagram` (acks then
+default on); `--no-flit-datagram --no-trace-write-ack` reproduces the frozen
+zero-response wormhole baseline bit-for-bit (s1-a/b 2498000/2086000,
+s4-a/b 6910000/6376000, per-link flits 13633/11920/47636/42904 EXACT).
+Write-ack measured impact (four windows, wormhole): makespan +0.3–0.7 %,
+total flits +21–31 % (spec §12.7). The table above (and the dense tables
+below, whose runner passes `--enable-multicast`, under which datagram
+auto-disables) is the engine-on reference, not the driver-default column.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
