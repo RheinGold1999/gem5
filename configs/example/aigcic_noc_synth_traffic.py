@@ -201,15 +201,24 @@ parser.add_argument(
 parser.add_argument(
     "--trace-write-ack",
     action="store_true",
-    default=False,
+    default=None,
     help="Trace-replay write responses (trace-replay-spec.md 12): every "
          "relay write popped by a directory returns one RELAY_ACK "
          "(control class, 1 flit, vnet2) to the stream's injecting L1. "
          "Not-wait semantics: the replay is never gated on acks; the "
          "final exit is held until every ack arrived (ACK_DRAIN). "
-         "Default OFF = the frozen zero-response semantics (F9) bit for "
-         "bit. Engine-off only (conflicts with --enable-multicast / "
-         "--enable-reduction / --flit-datagram).",
+         "DEFAULT ON for --synthetic=trace (write-back traffic is part of "
+         "the replayed workload); auto-disabled with a warning under "
+         "--enable-multicast / --enable-reduction / --flit-datagram "
+         "(unvalidated combinations -- explicitly asking there is fatal). "
+         "Disable with --no-trace-write-ack (the frozen zero-response "
+         "semantics, F9).",
+)
+parser.add_argument(
+    "--no-trace-write-ack",
+    dest="trace_write_ack",
+    action="store_false",
+    help=argparse.SUPPRESS,
 )
 parser.add_argument(
     "--trace-repeat",
@@ -567,6 +576,19 @@ if args.synthetic == "trace":
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
                   "buffer); use copybuf for a tap without the engine.")
+    # Write-ack default (spec 12): ON for the default engine-off, wormhole
+    # replay.  The in-router engines and datagram arbitration are
+    # unvalidated combinations -- auto-disable with a warning unless the
+    # user explicitly asked for acks there (then fatal, loudly).
+    if args.trace_write_ack is None:
+        if (args.enable_multicast or args.enable_reduction
+                or args.flit_datagram):
+            args.trace_write_ack = False
+            print("Trace write-ack auto-disabled (unvalidated with the "
+                  "in-router engines / --flit-datagram, spec 12.4): "
+                  "zero-response semantics in effect.")
+        else:
+            args.trace_write_ack = True
     if args.trace_write_ack:
         if args.enable_multicast or args.enable_reduction:
             fatal("--trace-write-ack is an engine-off feature "
@@ -586,10 +608,14 @@ if args.synthetic == "trace":
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
 
-if args.trace_write_ack and args.synthetic != "trace":
-    fatal("--trace-write-ack is only valid with --synthetic=trace "
-          "(the acks ride RELAY_PUTX pops, which only trace replay "
-          "generates; elsewhere the switch would be a silent no-op).")
+if args.synthetic != "trace":
+    # The acks ride RELAY_PUTX pops, which only trace replay generates;
+    # an explicit request elsewhere is an error, the default is a no-op.
+    if args.trace_write_ack:
+        fatal("--trace-write-ack is only valid with --synthetic=trace "
+              "(the acks ride RELAY_PUTX pops, which only trace replay "
+              "generates; elsewhere the switch would be a silent no-op).")
+    args.trace_write_ack = False
 
 if not 0.0 <= args.traffic_read_ratio <= 1.0:
     fatal("--traffic-read-ratio %g outside [0, 1]."

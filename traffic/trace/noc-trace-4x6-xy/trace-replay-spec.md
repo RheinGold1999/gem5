@@ -18,8 +18,9 @@
 ## 0. 变更控制
 
 **冻结决策(F):** F1、F2、F4b、F5、F6、F7、F8、F9、F15、F16、F17(见 §4),
-以及本节专属的 **X1–X3**。**F18(写响应 B,§12)已冻结为 opt-in 规格
-(`--trace-write-ack`,默认关),实现 pending**;实现前本文件其余规则不受影响。
+以及本节专属的 **X1–X3**。**F18(写响应 B,§12)已实现并冻结:`--trace-write-ack`
+为 trace 模式默认开(2025-12-01 起;`--no-trace-write-ack` 关闭,引擎/datagram
+组合下自动关闭,见 §12.4)**。
 **本窗口废止/不启用:** F3、F4(规则 a/b,已被 [A3] after-only 取代),
 F10(dateline 两类 VC,本窗口不需要——见 X2)。
 **在评估、未批准:** router 内 reduce 合并缓冲(§11.1-④)与 wire 级
@@ -125,10 +126,12 @@ tester 24–31(闲置 router)不加载记录。
   fatal(plan 编译失败)**。唯一豁免:两阶段 allreduce 的 root 衔接边
   (`child.pkind=="R" && child.role=="fwd" && child.mkind=="allreduce"`)。
   报告行:`XY ordering: ENFORCED -- <row->col 转弯数>, <衔接边数>, <违规数>`。
-- **F18 写响应 B(opt-in,默认关;规格 §12,实现 pending)**:`--trace-write-ack`
-  打开时,每个**真实 dir pop** 的 trace W 在 pop 后向该消息 `Requestor` 回一条
-  `RELAY_ACK`(control 类,恒 1 flit,vnet2);REWRITE 中继不 pop、不产生 B。
-  默认关闭时行为与 F9 零响应**逐位一致**。
+- **F18 写响应 B(trace 模式默认开,2025-12-01 起;规格 §12,已实现)**:
+  `--trace-write-ack` 打开时,每个**真实 dir pop** 的 trace W 在 pop 后向该消息
+  `Requestor` 回一条 `RELAY_ACK`(control 类,恒 1 flit,vnet2);REWRITE 中继不
+  pop、不产生 B。`--no-trace-write-ack` 显式关闭(恢复 F9 零响应,与旧基线
+  逐位一致);`--enable-multicast` / `--enable-reduction` / `--flit-datagram`
+  下自动关闭(组合未验证,显式要求则 fatal)。
 
 ### 本窗口专属冻结项
 
@@ -338,8 +341,9 @@ segmented 模式 200/165/455 降为 **0**。当前分支只有 router 内组播�
 - **不得在本窗口启用 dateline VC 类**(X2:单类即无死锁;`cls` 恒 -1)。
 - 不得让 held/READY rec 提前出 tester 门(破坏 ni_src IDLE 语义)。
 - 不得为 trace 模式引入写响应、DRAM 往返、GETX/DATA。**唯一豁免:**
-  `--trace-write-ack`(§12,F18)允许写响应 `RELAY_ACK`(control 类,
-  无 DRAM 往返、无 GETX/DATA、无数据内容);默认关闭时本条禁令原样生效。
+  `--trace-write-ack`(§12,F18;trace 模式默认开)允许写响应 `RELAY_ACK`
+  (control 类,无 DRAM 往返、无 GETX/DATA、无数据内容);`--no-trace-write-ack`
+  或引擎/datagram 自动关闭时本条禁令原样生效。
 - 不得手编 `plan.txt`;不得在热路径(router wakeup / 钩子)做跨 SimObject 同步调用。
 - 永远不用 `configs/example/ruby_random_test.py` 验证(与无一致性协议不兼容)。
 - 不得改变 `uniform_random`/`table` 模式的任何行为或既有统计口径。
@@ -386,9 +390,10 @@ python3 tools/trace_plan/reconcile_event_log.py \
 # 对照实验(仅归因旧规则 a/b 代价;不得作为默认)
 #   追加 --trace-discipline=burst-group
 
-# 写响应 B(§12,默认关;engine-off 专用,与 --enable-multicast /
-#   --enable-reduction / --flit-datagram 互斥;关闭时与 F9 零响应逐位一致)
-#   追加 --trace-write-ack;--sim-cycles 需为 ACK_DRAIN 预算余量
+# 写响应 B(§12,trace 模式默认开;engine-off 虫洞专用。--enable-multicast /
+#   --enable-reduction / --flit-datagram 下自动关闭,显式加 --trace-write-ack
+#   则 fatal;--no-trace-write-ack 恢复 F9 零响应,与旧基线逐位一致)
+#   --sim-cycles 需为 ACK_DRAIN 预算余量
 ```
 
 ---
@@ -1070,10 +1075,14 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 
 ---
 
-## 12. 写响应 B(engine-off;`--trace-write-ack`,默认关)
+## 12. 写响应 B(engine-off;`--trace-write-ack`,trace 模式默认开)
 
-> 状态:**已规格化、未实现**(2025-12-01)。本节是 F9"零响应"的 opt-in 修订:
-> 默认(无 flag)行为不变;打开后每个被 dir pop 的 trace 写载荷回一条 B。
+> 状态:**已实现并验证**(2025-12-01;默认开关状态见下)。本节是 F9
+> "零响应"的修订:打开后每个被 dir pop 的 trace 写载荷回一条 B;
+> `--no-trace-write-ack` 关闭(与 F9 逐位一致)。**2025-12-01 起 trace
+> 模式默认开**(engine-off 虫孔;`--enable-multicast` / `--enable-reduction`
+> / `--flit-datagram` 组合自动关闭,显式要求 fatal —— 保持引擎路径与
+> 既有基线逐位不变)。
 > 目标:为 3ch 通道化方案(`docs/gem5-garnet3-3ch-sim-design.md`,E1/E4)提供
 > WR_RSP 通道的**真实网内流量**,同时保持本规范的逐跳 / EXACT / 无死锁性质。
 > 范围:**multicast engine off + reduction engine off**(driver 默认);
@@ -1106,14 +1115,14 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
   留在 dir 队列 = 向上反压)—— 与 synthetic `WB_ACK` 同构,已被现行
   fabric 无死锁运行覆盖。B 自身无依赖。
 
-### 12.2 对既有规则的修订(全部 opt-in)
+### 12.2 对既有规则的修订(ack on 为 trace 模式默认;off 显式要求)
 
-| 规则 | ack off(默认) | ack on |
+| 规则 | ack off(`--no-trace-write-ack`) | ack on(默认) |
 |---|---|---|
 | F9 零响应 | 原样 | 唯一豁免:pop 后 `RELAY_ACK`(§8 禁令的显式例外) |
 | X3 等待期不持有信道 | 原样 | 不变:pop 完成即释放,响应在 dir 响应缓冲排队 |
 | links.csv / per-link EXACT | 原样 | 正向 flits 仍 EXACT;B 的逆向 flits 走新增对账(12.4) |
-| makespan / 基准数 | 原样 | **不比较**:B 占 vnet2,现行共享 fabric 下正向时序会变(3ch 下 WIDE 不受影响)——这正是 C1/C2 对比的测量对象 |
+| makespan / 基准数 | 原样 | **不比较**:B 占 vnet2,现行共享 fabric 下正向时序会变(3ch 下 WIDE 不受影响)——这正是 C1/C2 对比的测量对象(实测影响:s1/s4 四窗 makespan +0.3~0.7%,flits +21~31%,见 12.7) |
 
 ### 12.3 已知偏差(v1,engine-off 固有;写明供对比解读)
 
@@ -1151,7 +1160,9 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
   (两个新增虚无关方法,`dynamic_cast<GarnetNetwork*>` → `traceReplay()`
   → `scheduler()`,非 trace 运行为 no-op;`.sm` 侧以 PROTOTYPE 声明,
   模式同 `profileMsgDelay`)→ `TraceScheduler::ackIssued/ackArrive`。
-- driver / 参数:`--trace-write-ack`(默认 False)→ `trace_write_ack`
+- driver / 参数:`--trace-write-ack` / `--no-trace-write-ack`
+  (default=None 哨兵;**trace 模式解析为默认开**,engine/datagram 自动关
+  +警告,显式要求 fatal,非 trace 模式强制 False)→ `trace_write_ack`
   (AIGCIC_NOC.py 布线到 dir 控制器;SLICC bool 字面量默认会生成
   `Param.Bool((false))` 的非法 Python,故参数无默认、Python 恒显式置
   位);fatal 门:非 `--synthetic=trace` / 与 `--enable-multicast` /
@@ -1206,7 +1217,14 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 **Ack off = bit-identical(实证)**:以同一工作树减去本 feature 重建参
 考二进制(HEAD + 当时未提交的 datagram 改动,无 ack 代码),同配置跑
 s1-layer-a:`events.txt` 逐字节相同(cmp 通过),全部网络统计行相同,
-退出 tick 同为 2498000。开关默认关,零行为差异。
+退出 tick 同为 2498000。`--no-trace-write-ack` 与该参考**逐位一致**
+(实证:cmp events.txt 通过,退出 tick 2498000)。
+
+**2025-12-01 起默认开**:无 flag 的 trace 运行与显式 `--trace-write-ack`
+逐位一致(cmp 通过);`--enable-multicast` / `--enable-reduction` /
+`--flit-datagram` 下自动关闭(打印警告,config `trace_write_ack=false`,
+引擎路径与既有基线逐位不变);显式 `--trace-write-ack` + 引擎/datagram
+仍 fatal;非 trace 模式静默 False。
 
 **Ack on(当前默认 vcs=2 / router=3 / ni_out=2 / buf=8 / engine off /
 reinject / copybuf,repeat=1)**:四窗口全部

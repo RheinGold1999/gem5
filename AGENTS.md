@@ -348,10 +348,19 @@ and now replays clean at 5 928 000 (was 5 927 000):
 The CURRENT working-tree driver defaults are different: `router_latency=3`,
 `ni_out_latency=2`, `buffers_per_data_vc=8`, `vcs_per_vnet=2`,
 `--enable-multicast` OFF + `--trace-fanout-reinject` ON, tap **`copybuf`**
-with `--trace-tap-copybuf-depth=32`. The current-default replay numbers have
-not been re-taken; the table above (and the dense tables below, whose runner
-still passes `--enable-multicast`) is the engine-on reference, not the
-driver-default column.
+with `--trace-tap-copybuf-depth=32`, and **write acks ON by default**
+(`--trace-write-ack`, spec §12: every popped relay write returns a
+1-flit `RELAY_ACK` on vnet2; `--no-trace-write-ack` restores the frozen
+zero-response semantics bit-for-bit; auto-disabled under the in-router
+engines / `--flit-datagram` so engine-on baselines are unchanged).
+Measured impact of the default (four windows, engine-off): makespan
++0.3–0.7 %, total flits +21–31 %, forward flit latency +0.6–0.8 %
+(spec §12.7). The current-default zero-response numbers (i.e. with
+`--no-trace-write-ack`) are s1-a/b 2498000/2086000, s4-a/b
+6910000/6376000 (per-link flits 13633/11920/47636/42904 EXACT); the
+table above (and the dense tables below, whose runner still passes
+`--enable-multicast`) is the engine-on reference, not the driver-default
+column.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
