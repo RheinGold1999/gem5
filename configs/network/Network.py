@@ -511,9 +511,21 @@ def init_network(options, network, InterfaceClass):
         network.setup_buffers()
 
     if InterfaceClass != None:
+        # One NI per external node, not per ExtLink.  Topologies that fan a
+        # node out over several ExtLinks (per-channel local links, e.g.
+        # Mesh_XY_3ch option b) would otherwise create one NI per link,
+        # while the C++ side indexes m_nis by ext-node id
+        # (GarnetNetwork::makeExtOutLink).  Dedupe by ext_node preserving
+        # first-appearance order (the ext-node id order), so NI id ==
+        # ext-node id still holds.  With one link per node (every other
+        # topology) this is a no-op.
+        seen_nodes = []
+        for link in network.ext_links:
+            if link.ext_node not in seen_nodes:
+                seen_nodes.append(link.ext_node)
         netifs = [
             InterfaceClass(id=i, ni_out_latency=options.ni_out_latency)
-            for (i, n) in enumerate(network.ext_links)
+            for (i, n) in enumerate(seen_nodes)
         ]
         network.netifs = netifs
 

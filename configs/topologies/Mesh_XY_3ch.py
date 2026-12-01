@@ -139,15 +139,25 @@ class Mesh_XY_3ch(SimpleTopology):
         for i, n in enumerate(network_nodes):
             cntrl_level, router_id = divmod(i, num_routers)
             assert cntrl_level < cntrls_per_router
-            ext_links.append(
-                ExtLink(
-                    link_id=link_count,
-                    ext_node=n,
-                    int_node=routers[router_id],
-                    latency=link_latency,
+            # Option b (design doc section 8 deviation 1): split the local
+            # hop per channel too -- one ExtLink per channel with a disjoint
+            # supported_vnets set, all to the same router.  The controller's
+            # NI then gets one out port per channel (each arbitrated
+            # independently: 1 flit/cycle per channel instead of 1 total)
+            # and the router one Local port per channel.  NI ids must stay
+            # aligned with ext-node ids, so the per-node links are emitted
+            # consecutively (Network.py dedupes netifs by first appearance).
+            for _ch_name, ch_vnets in channels:
+                ext_links.append(
+                    ExtLink(
+                        link_id=link_count,
+                        ext_node=n,
+                        int_node=routers[router_id],
+                        latency=link_latency,
+                        supported_vnets=ch_vnets,
+                    )
                 )
-            )
-            link_count += 1
+                link_count += 1
 
         # Connect the remaining nodes to router 0.  These should only be
         # DMA nodes.
