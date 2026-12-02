@@ -67,3 +67,42 @@ class RubyNetwork(ClockedObject):
         "Size of data messages. Defaults to the parent "
         "RubySystem cache line size.",
     )
+
+    data_header_flit = Param.Bool(
+        False,
+        "Count the message header as its own flit for data-class "
+        "messages: flits = ceil(data_size / flit_size) + 1 (stock-gem5 "
+        "style). Default False keeps the payload-only sizing "
+        "ceil(data_size / flit_size); control messages are never enlarged "
+        "in either mode.",
+    )
+
+    flit_datagram = Param.Bool(
+        False,
+        "Arbitrate the network at single-flit granularity: every flit is "
+        "typed HEAD_TAIL and does its own route compute and switch "
+        "arbitration, so multi-flit transfers stream as independent "
+        "datagram flits. Requires vcs_per_vnet == 1: the vnet's single VC "
+        "is then a shared credit-gated channel — a flit is accepted "
+        "whenever the downstream VC buffer has a free slot, so one VC "
+        "buffer can hold flits of several packets at once (no per-packet "
+        "out-VC allocation). The endpoints still see the true transfer "
+        "framing (the NI reassembles message completion from the flit "
+        "count). Default False keeps stock wormhole behavior.",
+    )
+
+    vc_slot_sharing = Param.Bool(
+        False,
+        "Wormhole mode with SHARED VC buffer slots (per-message VC "
+        "continuity preserved): the NI door admits a message whenever the "
+        "out-VC FIFO can accept it (no one-unacked-message-per-VC "
+        "ACTIVE/IDLE handshake) and every flit of the message then rides "
+        "that one out-VC; a router head flit allocates an out-VC on credit "
+        "availability (any VC of the vnet with a free slot, most-credits "
+        "first) and its body/tail keep it.  Several messages may therefore "
+        "be in flight on one VC simultaneously, but each message stays a "
+        "contiguous in-order stream on its VC.  Removes the free-signal "
+        "round-trip serialization of stock wormhole while keeping "
+        "message-level (not per-flit) arbitration. Default False keeps "
+        "stock wormhole behavior.",
+    )

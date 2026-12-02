@@ -71,17 +71,20 @@ def reduction_trees_from_plan(plan_path):
         for r in sorted(owners)
     )
 
-# This script is tuned for the NULL_AIGCIC_NOC build (NULL/ISA-free, Ruby,
-# PROTOCOL="AIGCIC_NOC"). Its defaults (4x6 active mesh on a 4x8 fabric,
-# xor_low_bit, ...) assume that binary; refuse to run otherwise.
-if buildEnv["PROTOCOL"] != "AIGCIC_NOC" or not buildEnv["RUBY"] or any(
+# This script is tuned for the NULL_AIGCIC_NOC / NULL_AIGCIC_3CH builds
+# (NULL/ISA-free, Ruby, PROTOCOL="AIGCIC_NOC" or "AIGCIC_3CH"). Its
+# defaults (4x6 active mesh on a 4x8 fabric, xor_low_bit, ...) assume
+# those binaries; refuse to run otherwise.
+if buildEnv["PROTOCOL"] not in ("AIGCIC_NOC", "AIGCIC_3CH") \
+        or not buildEnv["RUBY"] or any(
     buildEnv[k] for k in buildEnv if k.startswith("USE_") and k.endswith("_ISA")
 ):
     fatal(
-        "aigcic_noc_synth_traffic.py requires a NULL_AIGCIC_NOC build "
-        "(PROTOCOL=AIGCIC_NOC, Ruby enabled, no ISA). "
+        "aigcic_noc_synth_traffic.py requires a NULL_AIGCIC_NOC or "
+        "NULL_AIGCIC_3CH build (Ruby enabled, no ISA). "
         "This binary has PROTOCOL=%s, RUBY=%s. "
-        "Build with: scons build/NULL_AIGCIC_NOC/gem5.opt"
+        "Build with: scons build/NULL_AIGCIC_NOC/gem5.opt "
+        "(or scons build/NULL_AIGCIC_3CH/gem5.opt)"
         % (buildEnv["PROTOCOL"], buildEnv["RUBY"])
     )
 
@@ -195,6 +198,31 @@ parser.add_argument(
 parser.add_argument(
     "--no-trace-fanout-reinject",
     dest="trace_fanout_reinject",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+parser.add_argument(
+    "--trace-write-ack",
+    action="store_true",
+    default=None,
+    help="Trace-replay write responses (trace-replay-spec.md 12): every "
+         "popped UNICAST relay write returns one RELAY_ACK "
+         "(control class, 1 flit, vnet2) to the stream's injecting L1. "
+         "Multicast / reduce / allreduce records are fire-and-forget "
+         "(no B response, counted by trace_ack_suppressed; spec 12.4). "
+         "Not-wait semantics: the replay is never gated on acks; the "
+         "final exit is held until every ack arrived (ACK_DRAIN). "
+         "DEFAULT ON for --synthetic=trace (write-back traffic is part of "
+         "the replayed workload), under both wormhole and datagram "
+         "arbitration (the datagram combination is validated on all four "
+         "windows, spec 12.7). Auto-disabled with a warning under "
+         "--enable-multicast / --enable-reduction (fatal if asked there). "
+         "Disable with --no-trace-write-ack (the frozen zero-response "
+         "semantics, F9).",
+)
+parser.add_argument(
+    "--no-trace-write-ack",
+    dest="trace_write_ack",
     action="store_false",
     help=argparse.SUPPRESS,
 )
@@ -387,14 +415,106 @@ parser.add_argument(
     "--data-msg-size",
     type=int,
     default=64,
-    help="Data-message payload size in bytes for the network (default 64).\
-                        Garnet sizes a packet's flit count as\
-                        ceil((data_msg_size + control_msg_size) / flit_size),\
-                        with control_msg_size=8 and flit_size=16 by default,\
-                        so the default gives (64+8)/16 = 5 flits for a data\
-                        (ST/response vnet) packet and 8/16 = 1 flit for\
-                        control packets. Lower it to make data packets 1 flit\
-                        (e.g. --data-msg-size 8 -> (8+8)/16 = 1 flit).",
+    help="Data-message payload size in bytes for the network (default 64).")
+
+parser.add_argument(
+    "--data-header-flit",
+    action="store_true",
+    default=False,
+    help="Count the message header as its own flit for data-class messages: \
+                        a data packet occupies ceil(data_msg_size/flit_size)+1 \
+                        flits (stock-gem5 style) instead of the default \
+                        payload-only ceil(data_msg_size/flit_size). Control \
+                        packets are always 1 flit. With the default \
+                        data_msg_size=128/flit_size=128 this makes a 128 B \
+                        data packet 2 flits instead of 1; a --burst-size \
+                        2048 write goes from 16 to 17 flits.",
+)
+
+parser.add_argument(
+    "--flit-datagram",
+    action="store_true",
+    default=None,
+    help="Arbitrate the network at single-flit granularity: every flit is "
+                        "typed HEAD_TAIL and does its own route compute and "
+                        "switch arbitration (multi-flit transfers stream as "
+                        "independent datagram flits). Requires --vcs-per-vnet=1: "
+                        "the vnet's single VC is a shared credit-gated channel "
+                        "-- a flit is accepted whenever the downstream VC buffer "
+                        "has a free slot, so one VC buffer can hold flits of "
+                        "several packets at once (no per-packet out-VC "
+                        "allocation). The endpoints still deliver whole "
+                        "messages: the receiving NI counts the flits per "
+                        "message and ejects the transfer when the last flit "
+                        "lands. DEFAULT ON for every mode (trace replay "
+                        "engine-off, uniform_random/neighbor/table); "
+                        "--no-flit-datagram restores stock wormhole behavior. "
+                        "--vcs-per-vnet auto-resolves to 1 when not given "
+                        "explicitly (an explicit conflicting value is fatal). "
+                        "Auto-disabled with a warning under "
+                        "--enable-multicast / --enable-reduction (the engines "
+                        "assume in-order wormhole streams).",
+)
+parser.add_argument(
+    "--no-flit-datagram",
+    dest="flit_datagram",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+
+parser.add_argument(
+    "--vc-slot-sharing",
+    dest="vc_slot_sharing",
+    action="store_true",
+    default=None,
+    help="Wormhole arbitration with SHARED VC buffer slots, per-message "
+         "VC continuity kept: the NI door admits a message whenever the "
+         "out-VC FIFO can accept it and every flit of the message then "
+         "rides that one out-VC; a router head flit allocates an out-VC "
+         "on credit availability (any VC of the vnet with a free slot, "
+         "most credits first) and its body/tail keep it. Several "
+         "messages may be in flight on one VC simultaneously, but each "
+         "stays a contiguous in-order stream on its VC. Removes the "
+         "free-signal round-trip serialization of stock wormhole while "
+         "keeping message-granular (not per-flit) arbitration -- the "
+         "control experiment between --no-flit-datagram (stock) and the "
+         "default flit-datagram. Mutually exclusive with "
+         "--flit-datagram (an explicit --vc-slot-sharing turns the "
+         "datagram default off); works with any --vcs-per-vnet.",
+)
+parser.add_argument(
+    "--no-vc-slot-sharing",
+    dest="vc_slot_sharing",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+
+parser.add_argument(
+    "--open-loop",
+    action="store_true",
+    default=None,
+    help="Injection-rate-test integrity mode (synthetic traffic only; "
+         "DEFAULT ON since 2025-12-02): "
+         "raises sequencer outstanding + controller TBE caps to 1e6 so "
+         "the tester's offered rate is never throttled, and makes any "
+         "upstream block a fatal error instead of silent backpressure "
+         "(a hit on the outstanding cap fatals in Sequencer::makeRequest; "
+         "a low-associativity L1 whose in-flight reads set-conflict and "
+         "head-of-line stall the mandatory queue is rejected up front). "
+         "Requires --l1d_assoc>=256 (measured: assoc=2 adds ~386 cyc/msg "
+         "of .sm-side upstream stall at saturation; assoc=256 reduces it "
+         "to ~11). Keep --sim-cycles bounded when sweeping above the "
+         "saturation knee: excess offered load queues without bound "
+         "(memory grows with the window). Revert to the closed-loop "
+         "system (256 outstanding, silent backpressure) with "
+         "--no-open-loop.",
+)
+
+parser.add_argument(
+    "--no-open-loop",
+    dest="open_loop",
+    action="store_false",
+    help=argparse.SUPPRESS,
 )
 
 parser.add_argument(
@@ -414,6 +534,12 @@ parser.add_argument(
     help="Only nodes in the first N rows send/receive. 0 disables. Default is 4.",
 )
 
+# NOTE: --topology comes from configs/network/Network.py define_options
+# (free string, default Crossbar); the AIGCIC default Mesh_XY is installed
+# by set_defaults below. Mesh_XY_3ch (three parallel links per direction,
+# one per channel WIDE/RD_REQ/WR_RSP) is the 3ch study fabric,
+# docs/gem5-garnet3-3ch-sim-design.md.
+
 # NOTE: the fork-buffer/deadlock knobs already exist in
 # configs/network/Network.py and are wired there:
 #   --garnet-deadlock-threshold (raise it to let the TraceScheduler stall
@@ -430,8 +556,8 @@ Ruby.define_options(parser)
 # so the fabric keeps 32 routers/dirs and traffic is masked to the
 # top-left 4x6. Override with --num-active-columns=0 --num-active-rows=0.
 # 1024-bit links -> 128B flits: control messages (8B) and default data
-# messages (64B + 8B) are a single flit. For burst traffic raise the
-# payload together with the line size, e.g.
+# messages (128B, payload only) are a single flit. For burst traffic
+# raise the payload together with the line size, e.g.
 #   --cacheline-size 1024 --data-msg-size 1024
 # (they must be passed together: data_msg_size <= cacheline_size is
 # enforced by the Ruby core). Burst flits = ceil(data_length / 128B);
@@ -449,7 +575,11 @@ parser.set_defaults(
     # the only bottleneck.
     mem_type="SimpleMemory",
     link_width_bits=1024,
-    vcs_per_vnet=2,
+    # None = follow the arbitration mode: 1 with the (default) datagram
+    # arbitration (its hard requirement), 2 (the historical default) with
+    # wormhole. An explicit --vcs-per-vnet is used as given and checked
+    # against the mode.
+    vcs_per_vnet=None,
     # 3-stage router pipeline: flit waits (latency-1) cycles in the input VC
     # before SA (see InputUnit::wakeup); the pre-[A3] default was 1.
     router_latency=3,
@@ -481,10 +611,83 @@ args = parser.parse_args()
 if args.synthetic == "table":
     if not args.traffic_table:
         fatal("--synthetic=table requires --traffic-table=<file>.")
+    if args.burst_size:
+        print("WARNING: --burst-size is ignored in table mode: the "
+              "table's bytes column governs the payload (table v2; "
+              "--burst-size=%d)" % args.burst_size)
     print("Traffic table mode: --injectionrate is ignored; per-pair PIRs "
           "govern injection.")
 elif args.traffic_table:
     fatal("--traffic-table is only valid with --synthetic=table.")
+
+# 3ch fabric (Mesh_XY_3ch, docs/gem5-garnet3-3ch-sim-design.md): three
+# parallel links per direction, one per channel (WIDE / RD_REQ / WR_RSP).
+# Scope gates for the study: engine-off (the fork engines' fan-out branch
+# port pick is first-match, not channel-aware) and no cross-die (the XD
+# vnets ride the RD_REQ links; the 4-vnet XD isolation is gone).
+# The AIGCIC_3CH protocol has no XD vnets at all: cross-die is fatal
+# regardless of topology.
+if buildEnv["PROTOCOL"] == "AIGCIC_3CH" and args.cross_die_ratio > 0:
+    fatal("the AIGCIC_3CH protocol has no cross-die vnets: "
+          "--cross-die-ratio > 0 needs the 4-vnet AIGCIC_NOC build.")
+if args.topology == "Mesh_XY_3ch":
+    if args.cross_die_ratio > 0:
+        fatal("--topology=Mesh_XY_3ch does not model cross-die traffic: "
+              "the XD vnets ride the RD_REQ links, so the 4-vnet XD "
+              "isolation of the shared fabric is gone.")
+    if args.enable_multicast or args.enable_reduction:
+        fatal("--topology=Mesh_XY_3ch requires the engine-off "
+              "configuration: the fork/reduction engines' fan-out branch "
+              "port pick (Router::traceOutportForNext) is not "
+              "channel-aware.")
+
+# VC slot-sharing (2025-12-02): explicit request wins over the
+# flit-datagram default; both explicitly set is fatal. The mode keeps
+# message-granular arbitration (per-message out-VC continuity end to
+# end) and only removes the one-message-per-VC occupancy gates (NI door
+# ACTIVE handshake, router head free-VC gate).
+if args.vc_slot_sharing and args.flit_datagram is None:
+    args.flit_datagram = False
+    print("Flit-datagram default yields to the explicit --vc-slot-sharing "
+          "request: wormhole arbitration with shared VC buffers in "
+          "effect.")
+if args.vc_slot_sharing and args.flit_datagram:
+    fatal("--vc-slot-sharing and --flit-datagram are mutually exclusive: "
+          "slot-sharing arbitrates per message on per-message VCs, "
+          "datagram arbitrates every flit independently.")
+if args.vc_slot_sharing and (args.enable_multicast or
+                             args.enable_reduction):
+    fatal("--vc-slot-sharing requires the in-router engines off: "
+          "--enable-multicast / --enable-reduction assume exclusive "
+          "one-record-per-VC wormhole streams, while slot-sharing lets "
+          "several messages share a VC buffer.")
+
+# Flit-datagram default (2025-12-01): ON for every mode. Explicit user
+# flags always win; the default steps aside only for the in-router
+# engines (--enable-multicast / --enable-reduction assume in-order
+# wormhole streams on one VC per record) -- auto-off with a printed
+# warning, never silently.
+if args.flit_datagram is None:
+    if args.enable_multicast or args.enable_reduction:
+        args.flit_datagram = False
+        print("Flit-datagram auto-disabled: the in-router engines "
+              "(--enable-multicast / --enable-reduction) assume in-order "
+              "wormhole streams; wormhole arbitration in effect.")
+    else:
+        args.flit_datagram = True
+
+# vcs_per_vnet follows the resolved arbitration mode unless it was given
+# explicitly (set_defaults installs a None sentinel).
+if args.vcs_per_vnet is None:
+    args.vcs_per_vnet = 1 if args.flit_datagram else 2
+
+# flit-datagram mode is defined on a single shared (credit-gated) VC per
+# vnet; the gem5 side fatals too (GarnetNetwork::init), this is the
+# friendly early message.
+if args.flit_datagram and args.vcs_per_vnet != 1:
+    fatal("--flit-datagram requires --vcs-per-vnet=1 (got %d): the mode "
+          "arbitrates every flit independently on the vnet's single, "
+          "shared credit-gated VC.", args.vcs_per_vnet)
 
 if args.synthetic == "trace":
     if not args.trace_plan:
@@ -496,6 +699,13 @@ if args.synthetic == "trace":
               "addresses target the per-node dir windows).")
     if args.cross_die_ratio > 0:
         fatal("--synthetic=trace does not model cross-die traffic.")
+    if args.flit_datagram and (args.enable_multicast or
+                               args.enable_reduction):
+        fatal("--flit-datagram with --synthetic=trace requires the default "
+              "engine-off replay: the in-router fork (--enable-multicast) "
+              "and reduction (--enable-reduction) engines assume in-order "
+              "wormhole streams on one VC per record, while datagram flits "
+              "arbitrate independently on the shared VC.")
     # Default fan-out realization: eject + owning-tester re-inject with the
     # multicast engine OFF and copybuf tap.  --enable-multicast switches the
     # fan-out to the in-router fork engine and takes precedence over (the
@@ -513,11 +723,45 @@ if args.synthetic == "trace":
             fatal("--trace-tap-copy-mode=branch requires --enable-multicast "
                   "(the tap copy is an extra LOCAL branch of the fork "
                   "buffer); use copybuf for a tap without the engine.")
+    # Write-ack default (spec 12): ON for every engine-off replay -- under
+    # both wormhole and datagram arbitration (the datagram combination is
+    # validated on all four windows, spec 12.7).  Only the in-router engines
+    # are incompatible (auto-off with a warning unless explicitly asked,
+    # then fatal, loudly).
+    if args.trace_write_ack is None:
+        if args.enable_multicast or args.enable_reduction:
+            args.trace_write_ack = False
+            print("Trace write-ack auto-disabled (the in-router engines own "
+                  "the stream realization; spec 12.4): zero-response "
+                  "semantics in effect.")
+        else:
+            args.trace_write_ack = True
+    if args.trace_write_ack:
+        if args.enable_multicast or args.enable_reduction:
+            fatal("--trace-write-ack is an engine-off feature "
+                  "(trace-replay-spec.md 12): with the in-router engines "
+                  "the fork/merge machinery owns the stream realization "
+                  "and the ack semantics would differ (spec 12.6).")
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
+    if args.trace_write_ack:
+        print("Trace write-ack mode ON (spec 12): every popped UNICAST "
+              "relay write returns a 1-flit RELAY_ACK on vnet2 "
+              "(multicast/reduce/allreduce: no response, spec 12.4; "
+              "not-wait; ACK_DRAIN holds the exit). Budget --sim-cycles "
+              "for the drain.")
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
+
+if args.synthetic != "trace":
+    # The acks ride RELAY_PUTX pops, which only trace replay generates;
+    # an explicit request elsewhere is an error, the default is a no-op.
+    if args.trace_write_ack:
+        fatal("--trace-write-ack is only valid with --synthetic=trace "
+              "(the acks ride RELAY_PUTX pops, which only trace replay "
+              "generates; elsewhere the switch would be a silent no-op).")
+    args.trace_write_ack = False
 
 if not 0.0 <= args.traffic_read_ratio <= 1.0:
     fatal("--traffic-read-ratio %g outside [0, 1]."
@@ -538,12 +782,14 @@ if args.synthetic == "table" and args.table_scale != 1.0:
             if not line or line.startswith("#"):
                 continue
             fields = line.split()
-            if len(fields) in (3, 4):
+            if len(fields) in (3, 4, 5):
                 try:
                     src, dst = int(fields[0]), int(fields[1])
-                    if len(fields) == 4:
-                        # New format 'src dst rw pir': the 3rd column is
-                        # the transaction type, pir comes 4th.
+                    if len(fields) >= 4:
+                        # New format 'src dst rw pir [bytes]': the 3rd
+                        # column is the transaction type, pir comes 4th,
+                        # the optional 5th is the payload bytes (table
+                        # v2; unchanged by scaling).
                         rw = fields[2].upper()
                         if rw not in ("R", "W"):
                             fatal("--table-scale: %s:%d: transaction type "
@@ -554,11 +800,13 @@ if args.synthetic == "table" and args.table_scale != 1.0:
                         # Legacy 3-column 'src dst pir' means W.
                         pir = float(fields[2])
                         rw = "W"
+                    bytes_col = (" %d" % int(fields[4])) \
+                                 if len(fields) == 5 else ""
                 except ValueError:
                     src = None
                 else:
                     scaled_rows.append((src, dst, pir * args.table_scale,
-                                        rw))
+                                        rw, bytes_col))
                     src_sums[src] = src_sums.get(src, 0.0) + \
                         pir * args.table_scale
                     continue
@@ -566,12 +814,12 @@ if args.synthetic == "table" and args.table_scale != 1.0:
             if not scaled_rows and not any(c.isdigit() for c in line):
                 continue
             fatal("--table-scale: %s:%d: expected "
-                  "'src_id dst_id [R|W] pir' (or legacy "
+                  "'src_id dst_id [R|W] pir [bytes]' (or legacy "
                   "'src_id dst_id pir')" % (args.traffic_table, lineno))
     if not scaled_rows:
         fatal("--table-scale: table '%s' has no (src, dst, pir) entries."
               % args.traffic_table)
-    for src, dst, pir, _rw in scaled_rows:
+    for src, dst, pir, _rw, _b in scaled_rows:
         if pir > 1.0:
             fatal("--table-scale: pair (%d,%d) pir %.6f exceeds 1 after "
                   "scaling by %g." % (src, dst, pir, args.table_scale))
@@ -585,9 +833,9 @@ if args.synthetic == "table" and args.table_scale != 1.0:
     with open(scaled_path, "w") as sf:
         sf.write("# scaled from %s by --table-scale=%g\n"
                  % (args.traffic_table, args.table_scale))
-        sf.write("# src dst rw pir\n")
-        for src, dst, pir, rw in scaled_rows:
-            sf.write("%d %d %s %.6f\n" % (src, dst, rw, pir))
+        sf.write("# src dst rw pir [bytes]\n")
+        for src, dst, pir, rw, bytes_col in scaled_rows:
+            sf.write("%d %d %s %.6f%s\n" % (src, dst, rw, pir, bytes_col))
     print("Traffic table scaled by %g: %d pairs, max source pir sum "
           "%.4f (source %d); simulated table: %s"
           % (args.table_scale, len(scaled_rows), src_sums[worst_src],
@@ -730,6 +978,46 @@ def check_address_encoding(args):
         )
 
 
+if args.open_loop is None:
+    # Default resolution (nothing explicit on the command line):
+    # open-loop ON for synthetic traffic, OFF for trace replay. An
+    # explicit --l1d-assoc<256 (the global default is 256) also turns
+    # the default off -- explicit beats the other option's default,
+    # same idiom as --flit-datagram / --trace-write-ack.
+    if args.synthetic == "trace":
+        args.open_loop = False
+        print("Open-loop injection auto-disabled (trace replay): "
+              "scheduler-paced, closed-loop by construction.")
+    elif args.l1d_assoc < 256:
+        args.open_loop = False
+        print("Open-loop injection auto-disabled (--l1d-assoc<256): low "
+              "associativity would head-of-line stall the L1 upstream "
+              "of the network (see --open-loop help).")
+    else:
+        args.open_loop = True
+elif args.synthetic == "trace" and args.open_loop:
+    fatal(
+        "--open-loop is for synthetic injection-rate testing only; "
+        "trace replay is scheduler-paced and its closed-loop "
+        "semantics is part of the measurement."
+    )
+elif args.open_loop and args.l1d_assoc < 256:
+    fatal(
+        "--open-loop requires --l1d-assoc>=256: with low "
+        "associativity, in-flight reads (IS lines) set-conflict in "
+        "the L1 and the Replacement z_stall head-of-line blocks the "
+        "mandatory queue -- exactly the upstream 'pending' this mode "
+        "exists to prevent (measured at assoc=2: ~386 cyc/msg "
+        "average stall, queue depth 96-117; assoc=256: ~11 cyc/msg)."
+    )
+if args.open_loop:
+    print(
+        "Open-loop injection: outstanding/TBE caps raised to 1e6; any "
+        "upstream block (outstanding cap hit) is fatal. Bound "
+        "--sim-cycles above the saturation knee -- queues grow with "
+        "the window."
+    )
+
 if args.reduction_tree_from_plan:
     if args.reduction_tree_config:
         fatal("--reduction-tree-from-plan conflicts with "
@@ -851,11 +1139,17 @@ system.ruby.clk_domain = SrcClockDomain(
     clock=args.ruby_clock, voltage_domain=system.voltage_domain
 )
 
-# Override the network data-message size. The Garnet NI sizes a packet as
-# ceil((data_msg_size + control_msg_size) / flit_size) flits, so with the
-# default 64 data packets are 5 flits; pass --data-msg-size 8 to make them
-# 1 flit (control packets are always 1 flit).
+# Override the network data-message size. The Garnet NI sizes a data
+# packet as ceil(data_msg_size / flit_size) flits (payload only; the
+# header rides inside the first flit), and a control packet as
+# ceil(control_msg_size / flit_size) = 1 flit. With the default 128 B
+# data / 128 B flit this is 1 flit; --data-header-flit adds one extra
+# header flit to every data-class message instead.
 system.ruby.network.data_msg_size = args.data_msg_size
+system.ruby.network.data_header_flit = args.data_header_flit
+system.ruby.network.flit_datagram = args.flit_datagram
+system.ruby.network.vc_slot_sharing = (
+    True if args.vc_slot_sharing else False)
 
 # Trace replay: wire the plan into the network and create the global
 # scheduler (created after the network so its init() sees the loaded plan).

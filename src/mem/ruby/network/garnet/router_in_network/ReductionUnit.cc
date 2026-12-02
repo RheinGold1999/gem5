@@ -299,6 +299,15 @@ ReductionUnit::releaseResult(uint32_t tree_id, uint64_t reduction_id,
     const int ctx = m_table.find(tree_id, reduction_id, epoch);
     if (ctx >= 0) {
         m_ctx_gate_ok[ctx] = true;
+        // The release usually arrives as a REMOTE scheduler event: the
+        // merge continuation's last external dependency arrived at some
+        // other router, whose InputUnit call chain reached this unit's
+        // context here.  Garnet routers are event driven -- an otherwise
+        // idle router runs no output arbitration at all -- so without an
+        // explicit wakeup the newly ungated ReadyToEmit context is never
+        // scanned again and the result never emits (the window wedges with
+        // zero flits moving; see the s1-layer-a +1-header-flit run).
+        m_router->schedule_wakeup(Cycles(1));
         return;
     }
     if (ctx == -1) {

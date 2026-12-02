@@ -6,6 +6,8 @@
 
 #include "mem/ruby/network/garnet/TraceReplay.hh"
 
+#include "mem/ruby/network/Network.hh"
+
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/protocol/MachineType.hh"
 
@@ -115,7 +117,27 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
         iss >> n;                                            // n_after
         rec.afters.resize(n);
         for (int i = 0; i < n; i++) iss >> rec.afters[i];
-        iss >> rec.lclock >> rec.msg >> rec.op >> rec.stage >> rec.rid;
+        // NOTE: the msg token is "mNNNNN" (string); rec.msg keeps the
+        // numeric part only. The old parse read it straight into an int,
+        // which silently failed the stream and left msg/op/stage/rid
+        // empty ever since -- harmless while nobody consumed them, but
+        // it would also swallow the trailing skind check below.
+        {
+            std::string msg_tok;
+            iss >> rec.lclock >> msg_tok >> rec.op >> rec.stage >> rec.rid;
+            rec.msg = msg_tok.empty() ? 0
+                     : std::stoi(msg_tok.substr(msg_tok.find_first_not_of("m")));
+        }
+        if (!(iss >> rec.skind)) {
+            fatal("TraceReplay: plan record %d has no semantic kind field "
+                  "(regenerate the plan with tools/trace_plan/"
+                  "compile_trace_plan.py)", idx);
+        }
+        if (rec.skind != "unicast" && rec.skind != "multicast" &&
+            rec.skind != "reduce" && rec.skind != "allreduce") {
+            fatal("TraceReplay: plan record %d has unknown semantic kind "
+                  "'%s'", idx, rec.skind.c_str());
+        }
         rec.kind = (kind_tok == "T") ? 0 : (kind_tok == "R") ? 1 : 2;
         // terminal routing destination: the dir agent at rec.next (the dir
         // controllers are created one per router, in router order)
@@ -168,21 +190,18 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             const int dc = rec.next % m_fabric_cols
                            - rec.owner % m_fabric_cols;
             bool ok = ((dr < 0 ? -dr : dr) + (dc < 0 ? -dc : dc)) == 1;
-            const int cont_flits =
-                (rec.bytes + m_flit_bytes - 1) / m_flit_bytes;
+            const int cont_flits = flitsForBytes(rec.bytes);
             for (int a : rec.ups) {
                 ok = ok && m_recs[a].next == rec.owner &&
                      m_recs[a].owner != m_recs[a].next &&
                      !m_arrival[a].tap &&
-                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
-                         cont_flits;
+                     flitsForBytes(m_recs[a].bytes) == cont_flits;
             }
             for (int a : rec.abs) {
                 ok = ok && m_recs[a].next == rec.owner &&
                      m_recs[a].owner != m_recs[a].next &&
                      !m_arrival[a].tap &&
-                     (m_recs[a].bytes + m_flit_bytes - 1) / m_flit_bytes ==
-                         cont_flits;
+                     flitsForBytes(m_recs[a].bytes) == cont_flits;
             }
             g.engine = ok;
         }
@@ -285,8 +304,7 @@ TraceReplay::loadPlan(const std::string &plan_path, int fabric_cols,
             // 14-record row-0 E/W cycle, each packet also holding an
             // already-dispatched col copy).  Single-flit cross-axis fan-outs
             // never wait across flits and were verified deadlock-free.
-            const int nflits = (m_recs[e.conts[0].rec].bytes + m_flit_bytes - 1)
-                               / m_flit_bytes;
+            const int nflits = flitsForBytes(m_recs[e.conts[0].rec].bytes);
             e.replicate = same_axis || (nflits == 1);
         }
     }
@@ -354,6 +372,7 @@ void
 TraceReplay::windowStart(long rep_base)
 {
     m_rep_base = rep_base;
+    m_dgram_hook_cache.clear();
     for (auto &g : m_groups) {
         g.arrivals_remaining = g.group_size;
         g.afters_ok = m_recs[g.cont].afters.empty();
@@ -361,8 +380,47 @@ TraceReplay::windowStart(long rep_base)
     }
 }
 
+bool
+TraceReplay::ackEligible(long tid)
+{
+    // Write-ack eligibility (spec 12.4): only UNICAST records answer a
+    // popped relay write with a RELAY_ACK.  Multicast / reduce / allreduce
+    // records are fire-and-forget: no B response rides the WR_RSP channel.
+    // tid decodes as rep * n_recs + rec (reconcile_event_log.py agrees);
+    // the modulo is window-independent, so the answer is stable even if
+    // the pop happens during the drain tail of the previous window.
+    if (tid < 0 || m_recs.empty())
+        return true;
+    const TraceRec &rec = m_recs[(int)(tid % (long)m_recs.size())];
+    if (rec.skind != "unicast") {
+        m_ackSuppressed++;
+        return false;
+    }
+    return true;
+}
+
 TraceReplay::HookResult
 TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
+     flit *t_flit)
+{
+    // AIGCIC_NOC flit-datagram: see the header.  Keyed by (router, rec):
+    // a cache hit means a later flit of a record whose head was already
+    // hooked AT THIS ROUTER -- replay the decision, fire no side effects.
+    if (Network::getFlitDatagram()) {
+        const uint64_t key =
+            ((uint64_t)(unsigned)router->get_id() << 32) | (uint32_t)trace_id;
+        auto it = m_dgram_hook_cache.find(key);
+        if (it != m_dgram_hook_cache.end())
+            return it->second;
+        HookResult hr = hookCompute(router, inport, vc, trace_id, t_flit);
+        m_dgram_hook_cache[key] = hr;
+        return hr;
+    }
+    return hookCompute(router, inport, vc, trace_id, t_flit);
+}
+
+TraceReplay::HookResult
+TraceReplay::hookCompute(Router *router, int inport, int vc, int trace_id,
      flit *t_flit)
 {
     HookResult hr;
@@ -453,7 +511,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         bool bend = !turn_allowed(dr, dc, cr, cc);
         if (g.group_size == 1 && g.afters_ok && !bend) {
             hr.action = HOOK_REWRITE;
-            hr.outport = router->traceOutportForNext(cont.next);
+            hr.outport = router->traceOutportForNext(cont.next,
+                                                    t_flit->get_vnet());
             hr.next = cont.next;
             hr.cont = m_rep_base + g.cont;
             hr.cls = -1;                  // segmented: no VC classes
@@ -480,8 +539,7 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
             // this burst's arrival completion is the group's only arrival
             g.arrivals_remaining = 1;
         } else {
-            m_relayDrainFlits += (m_recs[rec].bytes + m_flit_bytes - 1) /
-                                 m_flit_bytes;
+            m_relayDrainFlits += flitsForBytes(m_recs[rec].bytes);
         }
         hr.action = HOOK_EJECT;
         hr.cls = -1;                  // segmented: no VC classes
@@ -522,7 +580,8 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
         const TraceRec &cont = m_recs[primary];
         const int pdr = cont.next / m_fabric_cols - cont.owner / m_fabric_cols;
         hr.action = HOOK_REWRITE;
-        hr.outport = router->traceOutportForNext(cont.next);
+        hr.outport = router->traceOutportForNext(cont.next,
+                                                t_flit->get_vnet());
         hr.next = cont.next;
         hr.cont = m_rep_base + primary;
         hr.cls = -1;
@@ -577,11 +636,20 @@ TraceReplay::hook(Router *router, int inport, int vc, int trace_id,
 }
 
 int
+TraceReplay::flitsForBytes(int bytes) const
+{
+    int flits = (bytes + m_flit_bytes - 1) / m_flit_bytes;
+    if (Network::getDataHeaderFlit())
+        flits += 1;
+    return flits;
+}
+
+int
 TraceReplay::expectedFlits(int trace_id) const
 {
     int rec = (int)(trace_id - m_rep_base);
     assert(rec >= 0 && rec < (int)m_recs.size());
-    return (m_recs[rec].bytes + m_flit_bytes - 1) / m_flit_bytes;
+    return flitsForBytes(m_recs[rec].bytes);
 }
 
 void
@@ -654,8 +722,8 @@ TraceReplay::reductionHint(int router_id, int trace_id) const
     if (!g.engine)
         return h;
     const TraceRec &cont = m_recs[g.cont];
-    const int flits = (r.bytes + m_flit_bytes - 1) / m_flit_bytes;
-    if (flits != (cont.bytes + m_flit_bytes - 1) / m_flit_bytes)
+    const int flits = flitsForBytes(r.bytes);
+    if (flits != flitsForBytes(cont.bytes))
         return h;
 
     h.eligible = true;
@@ -841,6 +909,12 @@ TraceReplay::regStats(const std::string &prefix)
         .name(prefix + ".trace_mcast_copies")
         .desc("trace replay: same-axis fan-out copies emitted in-router "
               "(multicast engine on)")
+        ;
+    m_ackSuppressed
+        .name(prefix + ".trace_ack_suppressed")
+        .desc("trace replay: RelayPut pops NOT answered with a RELAY_ACK "
+              "(--trace-write-ack): the record is multicast/reduce/"
+              "allreduce (unicast-only ack semantics, spec 12.4)")
         ;
 }
 

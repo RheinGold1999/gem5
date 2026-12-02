@@ -52,6 +52,7 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
     m_num_buffer_reads.resize(m_num_vcs/m_vc_per_vnet);
     m_num_buffer_writes.resize(m_num_vcs/m_vc_per_vnet);
     m_trace_vc.resize(m_num_vcs);
+    m_vss_ctx.resize(m_num_vcs);
     m_mc_plan.resize(m_num_vcs);
     m_mc_packet.assign(m_num_vcs, -1);
     m_mc_flits.assign(m_num_vcs, 0);
@@ -110,8 +111,7 @@ InputUnit::inNetPreConsume()
     const int vc = peek->get_vc();
     if (vc < 0 || vc >= (int)m_mc_packet.size())
         return false;
-    const bool last = (peek->get_type() == TAIL_ ||
-                       peek->get_type() == HEAD_TAIL_);
+    const bool last = peek->is_msg_tail();
     auto *mu = m_router->getMulticastUnit();
     auto *ru = m_router->getReductionUnit();
 
@@ -123,8 +123,7 @@ InputUnit::inNetPreConsume()
     // be a member of a later merge: its head enters here again and is
     // re-stamped with the new operation's metadata.
     const ReductionPacketMeta &rmeta = peek->get_red_meta();
-    const bool red_head = (peek->get_type() == HEAD_ ||
-                           peek->get_type() == HEAD_TAIL_);
+    const bool red_head = peek->is_msg_head();
     if (ru->enabled() && m_router->traceEnabled() &&
         ru->handlesInport(m_id) &&
         (peek->get_in_net_kind() == InNetKind::None ||
@@ -262,8 +261,7 @@ InputUnit::inNetPreConsume()
 
     // (3) head flit of a trace stream with a fan-out plan: full-packet
     // admission into the fork buffer.
-    const bool is_head = (peek->get_type() == HEAD_ ||
-                          peek->get_type() == HEAD_TAIL_);
+    const bool is_head = peek->is_msg_head();
     if (!mu->enabled() || !is_head || !m_router->traceEnabled() ||
         peek->get_in_net_kind() != InNetKind::None)
         return false;
@@ -419,8 +417,28 @@ InputUnit::wakeup()
                              (t_flit->get_type() == HEAD_TAIL_);
 
         if (is_head) {
-            assert(virtualChannels[vc].get_state() == IDLE_);
-            set_vc_active(vc, curTick());
+            if (virtualChannels[vc].get_state() == IDLE_) {
+                set_vc_active(vc, curTick());
+            } else {
+                // flit-datagram mode: the source NI credit-streams the
+                // back-to-back flits of one transfer into this VC, so a
+                // "head" can land while the previous datagram flit is
+                // still in the buffer.  Each flit is its own packet here,
+                // so refresh the VC's arrival time and let it carry its
+                // own route.
+                // VC slot-sharing mode: same situation with wormhole-typed
+                // flits -- the next message's head follows this message's
+                // tail on the same VC, and the tail may still be buffered
+                // (or even ungranted) when the head arrives.  The head
+                // refreshes the VC's arrival time and overwrites the
+                // VC-level outport / trace identity with ITS message's
+                // values (per-flit state makes that safe).
+                panic_if(!(Network::getFlitDatagram() ||
+                           Network::getVcSlotSharing()),
+                         "Router[%d]: head flit arrived on active VC %d",
+                         m_router->get_id(), vc);
+                set_vc_active(vc, curTick());
+            }
 
             if (trace && tid >= 0) {
                 McPlan &plan = m_mc_plan[vc];
@@ -450,6 +468,11 @@ InputUnit::wakeup()
                     // buffer before this head was consumed); this VC keeps
                     // carrying only the primary stream toward hr.outport.
                     grant_outport(vc, hr.outport);
+                    // flit-datagram: every flit of the record replays this
+                    // cached decision here -- each must also carry its own
+                    // outport for the per-flit SA (InputUnit-level grant
+                    // is a single-packet cache).
+                    t_flit->set_outport(hr.outport);
                 } else if (hr.action == TraceReplay::HOOK_EJECT) {
                     // hold point: eject the stream into the local dir (the
                     // dir pops it silently); the continuation's stream is
@@ -465,6 +488,8 @@ InputUnit::wakeup()
                     int outport = m_router->route_compute(
                         t_flit->get_route(), m_id, m_direction);
                     grant_outport(vc, outport);
+                    // flit-datagram: per-flit outport (see HOOK_REWRITE)
+                    t_flit->set_outport(outport);
                 } else {
                     // terminal (eject here): unconstrained class -- or
                     // source pass-through: pinned to class 0 (F10) so the
@@ -479,6 +504,8 @@ InputUnit::wakeup()
                     // The output port field in the flit is updated after it
                     // wins SA
                     grant_outport(vc, outport);
+                    // flit-datagram: per-flit outport (see HOOK_REWRITE)
+                    t_flit->set_outport(outport);
                 }
             } else {
                 resetTraceVc(vc, -1, -1, 0);
@@ -491,18 +518,65 @@ InputUnit::wakeup()
                 // The output port field in the flit is updated after it
                 // wins SA
                 grant_outport(vc, outport);
+                // AIGCIC_NOC flit-datagram: every flit takes the head
+                // path, so each flit must also remember its own outport:
+                // the VC-level field is a single-packet cache that the
+                // next buffered flit's consume overwrites.
+                t_flit->set_outport(outport);
+            }
+
+            if (Network::getVcSlotSharing()) {
+                // VC slot-sharing: record THIS message's context on the
+                // input VC, keyed by packet id.  A later message's head
+                // can arrive (and overwrite the VC-level caches) between
+                // this message's body flits -- every flit of this message
+                // then reads its own context instead.  The values just
+                // written by THIS head are copied here, in the same
+                // wakeup, so they are guaranteed to be our own.
+                VssCtx &c = m_vss_ctx[vc][t_flit->getPacketID()];
+                c.outport = virtualChannels[vc].get_outport();
+                c.outvc = -1;
+                c.rec = m_trace_vc[vc].rec;
+                c.dest = m_trace_vc[vc].dest;
+                c.flits = 1;
             }
         } else {
             assert(virtualChannels[vc].get_state() == ACTIVE_);
             // body/tail of a trace stream always carry the input VC's
             // current identity and destination (the head may already have
-            // been rewritten at this router while the body was in flight)
-            if (trace && m_trace_vc[vc].rec >= 0) {
+            // been rewritten at this router while the body was in flight).
+            // Under VC slot-sharing the VC-level identity may already
+            // belong to a LATER message -- the per-message context is
+            // authoritative there.
+            if (trace && !Network::getVcSlotSharing() &&
+                m_trace_vc[vc].rec >= 0) {
                 RouteInfo route = t_flit->get_route();
                 route.trace_id = m_trace_vc[vc].rec;
                 route.dest_router = m_trace_vc[vc].dest;
                 t_flit->set_route(route);
                 m_trace_vc[vc].flits++;
+            }
+            // AIGCIC_NOC VC slot-sharing: read THIS flit's own message
+            // context (keyed by packet id).  The VC-level outport /
+            // trace-identity caches may already belong to a LATER message
+            // whose head was interleaved between this message's body
+            // flits by the shared output VC upstream -- only the
+            // per-message context is safe.
+            if (Network::getVcSlotSharing()) {
+                auto it = m_vss_ctx[vc].find(t_flit->getPacketID());
+                panic_if(it == m_vss_ctx[vc].end(),
+                         "Router[%d]: body flit of packet %d arrived with "
+                         "no slot-sharing context on VC %d",
+                         m_router->get_id(), t_flit->getPacketID(), vc);
+                VssCtx &c = it->second;
+                if (trace && c.rec >= 0) {
+                    RouteInfo route = t_flit->get_route();
+                    route.trace_id = c.rec;
+                    route.dest_router = c.dest;
+                    t_flit->set_route(route);
+                }
+                c.flits++;
+                t_flit->set_outport(c.outport);
             }
         }
 
@@ -535,15 +609,22 @@ InputUnit::wakeup()
         // Burst completion: the tail flit of the arriving record just
         // landed. Fires the arrival event with the identity the stream
         // carried on this hop (the record whose delivery this is).
-        if (trace && tid >= 0 &&
-            (t_flit->get_type() == TAIL_ ||
-             t_flit->get_type() == HEAD_TAIL_)) {
+        if (trace && tid >= 0 && t_flit->is_msg_tail()) {
             // spec 6: the delivered burst's flit count must equal the
-            // plan's ceil(bytes/flit) for the record it delivered
-            panic_if(m_trace_vc[vc].flits !=
+            // plan's ceil(bytes/flit) for the record it delivered.
+            // flit-datagram: every flit resets the VC's counter, so count
+            // from the flit's own index instead (datagram flits of one
+            // record stay in order end-to-end: FIFO VCs + deterministic
+            // per-leg routes).
+            const int delivered = Network::getFlitDatagram() ?
+                (int)t_flit->get_id() + 1 :
+                (Network::getVcSlotSharing() ?
+                    m_vss_ctx[vc].at(t_flit->getPacketID()).flits :
+                    m_trace_vc[vc].flits);
+            panic_if(delivered !=
                          m_router->traceExpectedFlits(tid),
                      "Router[%d]: burst of rec %d delivered %d flits, "
-                     "plan expects %d", m_id, tid, m_trace_vc[vc].flits,
+                     "plan expects %d", m_id, tid, delivered,
                      m_router->traceExpectedFlits(tid));
             m_router->traceArrival(m_id, vc, tid);
         }
@@ -552,6 +633,32 @@ InputUnit::wakeup()
             m_router->schedule_wakeup(Cycles(1));
         }
     }
+}
+
+// ---- VC slot-sharing: per-message context accessors ------------------
+// See InputUnit.hh (struct VssCtx) for the ownership protocol: the head's
+// arrival creates the context, the head's SA grant stamps the out-VC,
+// body / tail arrivals consult it, and the tail's grant erases it.
+int
+InputUnit::vssOutvc(int vc, int pkt)
+{
+    auto it = m_vss_ctx[vc].find(pkt);
+    panic_if(it == m_vss_ctx[vc].end(),
+             "Router[%d]: packet %d has no slot-sharing context on VC %d",
+             m_router->get_id(), pkt, vc);
+    return it->second.outvc;
+}
+
+void
+InputUnit::vssStampOutvc(int vc, int pkt, int outvc)
+{
+    m_vss_ctx[vc][pkt].outvc = outvc;
+}
+
+void
+InputUnit::vssErase(int vc, int pkt)
+{
+    m_vss_ctx[vc].erase(pkt);
 }
 
 // Send a credit back to upstream router for this VC.

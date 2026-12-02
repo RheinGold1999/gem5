@@ -32,6 +32,7 @@
 #include "mem/ruby/network/garnet/SwitchAllocator.hh"
 
 #include "debug/RubyNetwork.hh"
+#include "mem/ruby/network/Network.hh"
 #include "mem/ruby/network/garnet/GarnetNetwork.hh"
 #include "mem/ruby/network/garnet/InputUnit.hh"
 #include "mem/ruby/network/garnet/OutputUnit.hh"
@@ -139,8 +140,21 @@ SwitchAllocator::arbitrate_inports()
             if (!input_unit->need_stage(invc, SA_, curTick()))
                 continue;
 
-            int outport = input_unit->get_outport(invc);
-            int outvc = input_unit->get_outvc(invc);
+            // AIGCIC_NOC flit-datagram / VC slot-sharing: per-flit
+            // outport — read the top flit's own stamped outport (at
+            // consume), not the VC-level single-message cache (a later
+            // message's head on the same VC may already have overwritten
+            // it while this flit is still buffered).
+            int outport = (Network::getFlitDatagram() ||
+                           Network::getVcSlotSharing()) ?
+                input_unit->peekTopFlit(invc)->get_outport() :
+                input_unit->get_outport(invc);
+            int outvc = Network::getFlitDatagram() ?
+                get_vnet(invc) :
+                (Network::getVcSlotSharing() ?
+                    input_unit->vssOutvc(invc,
+                        input_unit->peekTopFlit(invc)->getPacketID()) :
+                    input_unit->get_outvc(invc));
 
             // check if the flit in this InputVC is allowed to be sent
             // send_allowed conditions described in that function.
@@ -171,7 +185,10 @@ SwitchAllocator::arbitrate_inports()
 
         m_input_arbiter_activity++;
         m_requests[inport].push_back(
-            {input_unit->get_outport(winner), winner});
+            {(Network::getFlitDatagram() ||
+              Network::getVcSlotSharing()) ?
+                input_unit->peekTopFlit(winner)->get_outport() :
+                input_unit->get_outport(winner), winner});
     }
 }
 
@@ -205,23 +222,48 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     auto &tvc = input_unit->traceVc(invc);
     auto output_unit = m_router->getOutputUnit(outport);
 
-    // output VC: allocated once, on the flit that opens the packet (the
-    // input VC carries it from then on).  If none is free this cycle the
-    // request is simply retried (SA re-evaluates every cycle).
-    int outvc = input_unit->get_outvc(invc);
+    flit *t_flit = input_unit->getTopFlit(invc);
+
+    // output VC: allocated once, on the flit that opens the packet.  If
+    // none is free this cycle the request is simply retried (SA
+    // re-evaluates every cycle).
+    // - flit-datagram: the vnet's single out-VC is a shared
+    //   credit-gated channel (see send_allowed); the per-packet
+    //   allocation state machine is bypassed.
+    // - VC slot-sharing: the mapping is per MESSAGE (keyed by packet
+    //   id), not per input VC -- a later message's head sharing this
+    //   input VC must not read (or inherit) an earlier message's
+    //   out-VC.  The head's grant stamps the chosen out-VC into the
+    //   message context; body / tail grants read it back (same VC).
+    int outvc = Network::getFlitDatagram() ? get_vnet(invc)
+        : (Network::getVcSlotSharing() ?
+               input_unit->vssOutvc(invc, t_flit->getPacketID())
+               : input_unit->get_outvc(invc));
     if (outvc == -1) {
         outvc = vc_allocate(outport, inport, invc);
         if (outvc == -1)
             return false;
+        if (Network::getVcSlotSharing())
+            input_unit->vssStampOutvc(invc, t_flit->getPacketID(), outvc);
     }
 
-    flit *t_flit = input_unit->getTopFlit(invc);
-
     // this stream's identity / destination travels with the flit
-    RouteInfo route = t_flit->get_route();
-    route.trace_id = tvc.rec;
-    route.dest_router = tvc.dest;
-    t_flit->set_route(route);
+    if (!Network::getFlitDatagram() && !Network::getVcSlotSharing()) {
+        // wormhole: the VC-level identity is authoritative (it was set by
+        // this packet's head at consume time and no other packet shares
+        // the VC yet).
+        RouteInfo route = t_flit->get_route();
+        route.trace_id = tvc.rec;
+        route.dest_router = tvc.dest;
+        t_flit->set_route(route);
+    }
+    // flit-datagram: the VC's bookkeeping may already belong to a LATER
+    // flit of another record sharing the VC -- the flit's own route
+    // (stamped at NI injection / hook rewrite) is authoritative.
+    // VC slot-sharing: same reason -- a later message's head may already
+    // have reset the VC-level trace identity while this flit is still
+    // buffered; the flit's own route (stamped at ARRIVAL in
+    // InputUnit::wakeup, wire-order safe) is authoritative.
 
     DPRINTF(RubyNetwork, "SwitchAllocator at Router %d "
                          "granted outvc %d at outport %d "
@@ -252,11 +294,49 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     if ((t_flit->get_type() == TAIL_) ||
         (t_flit->get_type() == HEAD_TAIL_)) {
 
-        // This Input VC should now be empty
-        assert(!(input_unit->isReady(invc, curTick())));
-
-        // Free this VC
-        input_unit->set_vc_idle(invc, curTick());
+        if (!(input_unit->isReady(invc, curTick()))) {
+            // This Input VC is now empty: free it.
+            // VC slot-sharing: do NOT free it -- another message sharing
+            // this input VC may still have flits ON THE WIRE (its head
+            // arrived between the granted message's flits, its bodies
+            // follow this tail).  Freeing on an empty buffer is only
+            // safe when the VC carries one message at a time (stock
+            // wormhole / datagram).  Under vss the VC stays ACTIVE
+            // forever: the IDLE state is unused (allocation is
+            // credit-driven), and the head-on-ACTIVE branch in
+            // InputUnit::wakeup is the norm.
+            if (!Network::getVcSlotSharing())
+                input_unit->set_vc_idle(invc, curTick());
+        } else {
+            // flit-datagram mode: the upstream streams back-to-back
+            // datagram flits into this VC on credits (possibly of
+            // several packets), so the next flit can already be
+            // buffered when this one is granted.  Keep the VC active
+            // (VirtualChannel::need_stage asserts ACTIVE while the
+            // buffer holds a flit) — the free signal below tells the
+            // upstream the channel carries datagram flits, which is
+            // what lets the source NI append further messages to its
+            // single out-VC queue behind the current one.
+            //
+            // VC slot-sharing mode: same situation with wormhole-typed
+            // flits -- the next message's head can already be buffered
+            // behind this tail.  Keep the VC active, and release THIS
+            // message's out-VC mapping so the next head re-allocates
+            // its own (per-message out-VC continuity: the mapping is
+            // owned by the head that set it and must not leak to the
+            // next message).
+            panic_if(!(Network::getFlitDatagram() ||
+                       Network::getVcSlotSharing()),
+                     "Router[%d]: input VC %d not empty at tail grant",
+                     m_router->get_id(), invc);
+            if (Network::getVcSlotSharing()) {
+                // release this message's context (its tail leaves this
+                // router) and its out-VC mapping; the VC itself stays
+                // active for the next message sharing it
+                input_unit->vssErase(invc, t_flit->getPacketID());
+                input_unit->grant_outvc(invc, -1);
+            }
+        }
 
         // Send a credit back
         // along with the information that this VC is now idle
@@ -411,6 +491,32 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
     // Check if ordering violated (in ordered vnet)
 
     int vnet = get_vnet(invc);
+
+    if (Network::getFlitDatagram()) {
+        // AIGCIC_NOC flit-datagram: vcs_per_vnet == 1 (enforced at
+        // init), so `outvc` is the vnet's single out-VC, used as a
+        // shared credit-gated channel.  A flit may enter whenever the
+        // downstream VC buffer has a free slot — no per-packet out-VC
+        // allocation / idle-state gate, so one VC buffer can hold
+        // flits of several packets at once.
+        auto output_unit = m_router->getOutputUnit(outport);
+        return output_unit->has_credit(outvc);
+    }
+
+    if (Network::getVcSlotSharing()) {
+        // AIGCIC_NOC VC slot-sharing: per-message out-VC continuity (a
+        // head allocated the VC at its grant and the body/tail keep it
+        // via the input-VC mapping), but the VC buffer slots are shared
+        // -- a head can be buffered while the previous message's flits
+        // still occupy the VC.  Both gates are pure space checks: a head
+        // (outvc == -1) needs ANY VC of the vnet with a free slot; a
+        // body/tail needs a credit on its own out-VC.
+        auto output_unit = m_router->getOutputUnit(outport);
+        if (outvc == -1)
+            return output_unit->has_credit_vc(vnet);
+        return output_unit->has_credit(outvc);
+    }
+
     bool has_outvc = (outvc != -1);
     bool has_credit = false;
 
@@ -480,8 +586,14 @@ SwitchAllocator::vc_allocate(int outport, int inport, int invc)
 {
     // Select a free VC from the output port (no VC classes: every stream of
     // a vnet competes for the plain VC set of that vnet).
-    int outvc = m_router->getOutputUnit(outport)->select_free_vc(
-        get_vnet(invc));
+    // VC slot-sharing: allocate on credit availability instead of the
+    // ACTIVE/IDLE gate -- any VC of the vnet with a free downstream slot
+    // can carry this message (most credits first, see OutputUnit).
+    int outvc = Network::getVcSlotSharing() ?
+        m_router->getOutputUnit(outport)->select_vc_with_credit(
+            get_vnet(invc)) :
+        m_router->getOutputUnit(outport)->select_free_vc(
+            get_vnet(invc));
 
     // -1 = every VC of this vnet is taken at this output port right now; the
     // caller retries next cycle.

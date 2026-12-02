@@ -160,15 +160,45 @@ class GarnetSyntheticTraffic : public ClockedObject
 
     // TABLE_ traffic (--synthetic=table --traffic-table=<file>), parsed
     // and validated in the constructor. Per source id: destinations in
-    // ascending id order with their cumulative PIR thresholds and the
-    // flow's transaction type (tuple: cum, dst, isWrite);
+    // ascending id order with their cumulative PIR thresholds, the
+    // flow's transaction type and the flow's payload size in bytes
+    // (tuple: cum, dst, isWrite, bytes);
     // tableThresholds[id] (sum of the source's pirs) is that source's
     // per-cycle injection probability. --injection-rate is ignored in
     // table mode. A missing rw column in a 3-column legacy line means
-    // W (writeback on replacement), matching pre-rw-column semantics.
+    // W (writeback on replacement), matching pre-rw-column semantics;
+    // a missing 5th bytes column defaults to one cacheline (128 B).
+    //
+    // Payload semantics (bytes > cacheline, "table v2"):
+    //  * W flow: the burst is split AT THE STIMULUS SIDE into
+    //    ceil(bytes / cacheline) single-line writes, issued as a
+    //    DMA-paced stream at one line per cycle (each line is its own
+    //    PUTX message and gets its own 1-flit WB_ACK response).
+    //  * R flow: ONE burst read request (a single control flit; the
+    //    burst length rides in extraData exactly like --burst-size) and
+    //    the dir replies with one data message of DataLength = bytes;
+    //    under flit-datagram every beat of that reply arbitrates
+    //    independently on the fabric (equivalent to HEAD_TAIL
+    //    single-flit packets, spec: multi-beat read data).
     std::vector<double> tableThresholds;
-    std::vector<std::vector<std::tuple<double, int, bool>>> tableEntries;
+    std::vector<std::vector<std::tuple<double, int, bool, uint32_t>>> tableEntries;
     void initTrafficTable(const std::string &fname);
+
+    // DMA-paced line stream for table-mode W bursts: a flow event with
+    // bytes > cacheline enqueues one TableStream; the head stream issues
+    // exactly one single-line write per cycle (port- and retry-gated)
+    // while further flow draws keep appending behind it. base is the
+    // paddr of line 0 (cacheline-aligned, drawn inside the destination
+    // window with room for the whole burst).
+    struct TableStream {
+        Addr base;
+        uint32_t lines;
+        uint32_t issued;
+    };
+    std::deque<TableStream> tableStreams;
+    uint64_t tableStreamPending = 0;  // total queued lines (watchdog)
+    uint32_t flowBytes = 0;           // winning flow's bytes (per event)
+    void issueTableStreamLine();
 
     // ---- TRACE_ traffic (--synthetic=trace --trace-plan=<file>) ----
     // Replays one compiled trace window (see
@@ -262,6 +292,8 @@ class GarnetSyntheticTraffic : public ClockedObject
     void completeRequest(PacketPtr pkt);
 
     void generatePkt();
+    void sendSingleReq(Addr paddr, bool isRead, uint64_t extra);
+
     void sendPkt(PacketPtr pkt);
     void initTrafficType();
 

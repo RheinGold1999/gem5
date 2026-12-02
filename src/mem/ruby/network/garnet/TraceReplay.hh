@@ -111,6 +111,17 @@ class TraceReplay
     TraceReplay();
 
     void setScheduler(TraceScheduler *sched) { m_scheduler = sched; }
+    // Write-ack event sink (--trace-write-ack, spec 12); null when no
+    // trace replay is armed (controllers treat it as a no-op).
+    TraceScheduler *scheduler() const { return m_scheduler; }
+
+    // Write-ack eligibility (spec 12.4): a popped relay write is answered
+    // with a RELAY_ACK only when its record is UNICAST.  Multicast,
+    // reduce and allreduce records are fire-and-forget (no B response).
+    // Counts non-unicast pops in m_ackSuppressed.  Returns true for any
+    // tid without a record (non-trace traffic never calls here: the
+    // callers gate on trace_write_ack).
+    bool ackEligible(long tid);
 
     // Who realizes a plan fan-out: with the in-router multicast engine
     // enabled (--enable-multicast) the router replicates, so the hook emits
@@ -186,6 +197,23 @@ class TraceReplay
     HookResult hook(Router *router, int inport, int vc, int trace_id,
                     flit *t_flit);
 
+    // AIGCIC_NOC flit-datagram: every flit is HEAD_TAIL and therefore
+    // takes the head path, so hook() would fire per FLIT of a record
+    // while its side effects (tap delivery, RELAY events, HoldGroup
+    // state, hook stats) are per RECORD AND PER ROUTER: a stream PASSes
+    // through transit routers but is REWITTEN/EJECTed at its next-hop
+    // (fork) router.  The cache is therefore keyed by (router, record):
+    // the first flit of a record at a given router computes and caches
+    // the decision, every later flit of the same record at that router
+    // replays it without re-triggering side effects.  Cleared at
+    // windowStart (ids are per-repetition anyway).
+    std::unordered_map<uint64_t, HookResult> m_dgram_hook_cache;
+
+    // The uncached, side-effectful hook body (wormhole mode calls this
+    // directly: the head flit is the only hook consumer).
+    HookResult hookCompute(Router *router, int inport, int vc, int trace_id,
+                           flit *t_flit);
+
     // Realize one LOCAL tap copy of record 'rec' at 'router'.  Two
     // realizations (GarnetNetwork param trace_tap_copybuf):
     //   * copybuf: clone the copy into the input port's own FIFO; the local
@@ -238,6 +266,9 @@ class TraceReplay
     statistics::Scalar m_tapLocalDeliveredBytes;
     statistics::Scalar m_branchLegs;
     statistics::Scalar m_mcastCopies;
+    // write-ack eligibility (spec 12.4): RelayPut pops NOT answered with
+    // a RELAY_ACK because the record is multicast/reduce/allreduce
+    statistics::Scalar m_ackSuppressed;
 
   private:
     struct TraceRec
@@ -254,6 +285,8 @@ class TraceReplay
         std::string op;
         std::string stage;
         std::string rid;
+        std::string skind;  // window-semantic kind: unicast/multicast/
+                            // reduce/allreduce (write-ack eligibility)
         NetDest term_dest;   // dir-agent destination at rec.next (terminal eject)
         std::vector<int> ups;     // listed same-msg upstream arrivals
         std::vector<int> abs;     // absorbed legs (this rec is the merge cont)
@@ -311,6 +344,12 @@ class TraceReplay
 
     void maybeFire(int cont);
     int outportForHop(int router_id, int next_router) const;
+
+    // On-wire flit count of a trace burst: ceil(bytes / m_flit_bytes),
+    // plus one header flit when the network runs in data_header_flit
+    // mode (every trace message is data-class).  Must stay in sync with
+    // NetworkInterface::flitisizeMessage.
+    int flitsForBytes(int bytes) const;
     // [A3] XY turn mode: in-network rewrite eligibility.  (dr,dc) =
     // arrival hop delta, (cr,cc2) = continuation hop delta.  Delta
     // convention (dir_of / fabric row,col): dc != 0 = ROW segment

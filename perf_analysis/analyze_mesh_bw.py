@@ -120,6 +120,17 @@ def parse_stats(path):
     # per-NI src boundary-state counters (this fork's NetworkInterface)
     nirx = re.compile(r"^system\.ruby\.network\.netifs(\d+)\.ni_src_(\w+)\s+(.*)$")
     nis = {}
+    # real-outstanding / in-flight counters (this fork's Sequencer +
+    # AbstractController instrumentation): per-sequencer outstanding
+    # (insert-sampled, cycle-sampled, max) and per-dir TBE in-flight.
+    orx = re.compile(
+        r"^system\.ruby\.(l1_cntrl|dir_cntrl)(\d+)"
+        r"(?:\.sequencer)?\."
+        r"(outstanding_hist_cycle|outstanding_hist_insert|outstanding_max|"
+        r"inflightHistEvent|inflightHistCycle|inflightMax)"
+        r"(::mean|::samples)?\s+([\d.]+)")
+    ost = {}
+    seqr_mean = None
     numrx = re.compile(r"[\d.]+(?:[eE][+-]?\d+)?")
     with open(path) as f:
         for line in f:
@@ -158,6 +169,15 @@ def parse_stats(path):
                 nis.setdefault(int(mn.group(1)), {})[mn.group(2)] = \
                     parse_stat_vector(mn.group(3))
                 continue
+            mo = orx.match(line)
+            if mo:
+                kind, nid, stat, suffix, val = mo.groups()
+                sfx = {"::mean": "_mean", "::samples": "_samples", None: "_value"}[suffix]
+                ost[(kind, int(nid), stat + sfx)] = float(val)
+                continue
+            if seqr_mean is None and line.startswith(
+                    "system.ruby.m_outstandReqHistSeqr::mean"):
+                seqr_mean = float(line.split()[1])
             if residency_ticks is None and "pwrStateResidencyTicks" in line:
                 residency_ticks = int(line.split()[1])
             mt = re.match(r"^system\.ruby\.network\.(flits_injected|flits_received|packets_injected|"
@@ -166,7 +186,7 @@ def parse_stats(path):
             if mt:
                 totals[f"{mt.group(1)}::total" if mt.group(2) else mt.group(1)] = \
                     int(mt.group(3))
-    return data, ctrl, totals, residency_ticks, rstat, bufs, nis
+    return data, ctrl, totals, residency_ticks, rstat, bufs, nis, ost, seqr_mean
 
 
 def parse_stat_vector(col):
@@ -239,7 +259,7 @@ def read_config(path):
                    the DMA's OUT, responseFromDir is its IN). Only present when
                    gem5 serialised the ports (MI_example does, some configs do
                    not) -- the per-link view falls back to the name rule then.
-      data_msg_size / control_msg_size / ni_flit_size
+      data_msg_size / control_msg_size / ni_flit_size / data_header_flit
                    [system.ruby.network] sizing params. Together they fix the
                    flit count gem5 actually puts on the wire (this fork:
                    Network.cc sets m_data_msg_size = data_msg_size WITHOUT
@@ -248,6 +268,8 @@ def read_config(path):
                      data pkt flits = ceil(data_msg_size / ni_flit_size)
                      ctrl pkt flits = ceil(control_msg_size / ni_flit_size)
                    e.g. 64B or 128B data at 1024-bit links -> 1 flit.
+                   With data_header_flit=True every data-class message gets
+                   one extra header flit (ceil(payload/flit)+1).
                    None if not found.
       burst_size   burst_size= of the GarnetSyntheticTraffic testers
                    (--burst-size, 0 = off). When > 0 every data-class
@@ -263,7 +285,7 @@ def read_config(path):
            "ext_map": {}, "buf_dir": {},
            "data_msg_size": None, "control_msg_size": None,
            "ni_flit_size": None, "ext_order": [], "vcs_per_vnet": None,
-           "burst_size": None}
+           "burst_size": None, "data_header_flit": False}
     if not os.path.exists(path):
         return cfg
     in_network = False
@@ -348,6 +370,10 @@ def read_config(path):
                 m = re.match(r"^\s*data_msg_size=(\d+)", line)
                 if m and cfg["data_msg_size"] is None:
                     cfg["data_msg_size"] = int(m.group(1))
+                m = re.match(r"^\s*data_header_flit=([Tt]rue|[Ff]alse)",
+                            line)
+                if m:
+                    cfg["data_header_flit"] = (m.group(1).lower() == "true")
                 m = re.match(r"^\s*control_msg_size=(\d+)", line)
                 if m and cfg["control_msg_size"] is None:
                     cfg["control_msg_size"] = int(m.group(1))
@@ -601,7 +627,7 @@ def run_analysis(stats_path, args):
     if cmd:
         print(f"# {cmd}")
 
-    data, ctrl, totals, residency, rstat, bufs, nis = parse_stats(stats_path)
+    data, ctrl, totals, residency, rstat, bufs, nis, ost, seqr_mean = parse_stats(stats_path)
     max_id = max([max(s, d) for (s, d) in data] +
                  [max(s, d) for (s, d) in ctrl])
     # data/ctrl_traffic_distribution is keyed by ROUTER id, not controller/node
@@ -670,6 +696,12 @@ def run_analysis(stats_path, args):
                              "ni_flit_size; pass --flits-per-data-pkt"
                              % cfg["burst_size"])
                 sizing_src.append("burst=%dB" % cfg["burst_size"])
+            # --data-header-flit runs: every data-class message pays one
+            # extra flit for the message header (ceil(payload/flit)+1);
+            # control messages are never enlarged.
+            if cfg["data_header_flit"]:
+                auto_data += 1
+                sizing_src.append("header flit +1")
             if fpp_data is None:
                 fpp_data = auto_data
                 if not cfg["burst_size"]:
@@ -942,6 +974,60 @@ def run_analysis(stats_path, args):
                   "the head):")
             for bpc, ni, v in bkl:
                 print(f"    NI{ni} ({who(ni)}) vnet{v}: avg {bpc:.3f} msg/cyc pending")
+        print()
+
+    # --- real outstanding / slave in-flight ----------------------------------
+    # (this fork) per-sequencer outstanding occupancy and per-dir TBE
+    # in-flight. Master side: L1 sequencer requests not yet responded
+    #   .outstanding_hist_cycle = time-weighted true occupancy (per cycle);
+    #   .outstanding_hist_insert = event-sampled at insertion (biased,
+    #     no removal dwell; kept for the Profiler aggregate comparison);
+    #   .outstanding_max        = peak (exact: the count only rises at
+    #                              insertion, sampled there).
+    # Slave side: dir TBE residency = requests accepted from the network
+    # whose response has not been sent yet (stateless proxy/relay paths
+    # allocate no TBE and stay 0 by design).
+    # Skipped entirely for stats.txt files without the counters (older
+    # binaries).
+    if ost:
+        print("--- outstanding / in-flight (real occupancy) ---")
+        def ogrid(kind, key, rows_, cols_, a_r, a_c):
+            g = {}
+            for r in range(a_r):
+                for c in range(a_c):
+                    nid = c + r * cols_
+                    g[(r, c)] = ost.get((kind, nid, key))
+            return g
+        def show(label, g, fmt):
+            if any(v is not None for v in g.values()):
+                print_value_grid(label, g, a_rows, a_cols, fmt=fmt, unit="")
+        show("L1 sequencer outstanding, time-weighted mean (per cycle)",
+             ogrid("l1_cntrl", "outstanding_hist_cycle_mean", rows, cols,
+                   a_rows, a_cols),
+             "{:7.1f}")
+        show("L1 sequencer outstanding, max ever observed (cap = "
+             f"{max((ost.get(('l1_cntrl', c + r * cols, 'outstanding_max_value'), 0)
+                     for r in range(a_rows) for c in range(a_cols)), default=0):.0f}+)",
+             ogrid("l1_cntrl", "outstanding_max_value", rows, cols,
+                   a_rows, a_cols),
+             "{:7.0f}")
+        show("dir TBE in-flight, time-weighted mean (per cycle)",
+             ogrid("dir_cntrl", "inflightHistCycle_mean", rows, cols,
+                   a_rows, a_cols),
+             "{:7.1f}")
+        show("dir TBE in-flight, max ever observed",
+             ogrid("dir_cntrl", "inflightMax_value", rows, cols,
+                   a_rows, a_cols),
+             "{:7.0f}")
+        ins_means = [ost.get(("l1_cntrl", c + r * cols,
+                              "outstanding_hist_insert_mean"))
+                     for r in range(a_rows) for c in range(a_cols)]
+        ins_means = [m for m in ins_means if m is not None]
+        if ins_means:
+            print(f"  reference: insert-sampled mean over active sequencers = "
+                  f"{sum(ins_means) / len(ins_means):.1f}"
+                  + (f" (Profiler aggregate m_outstandReqHistSeqr::mean = "
+                     f"{seqr_mean:.1f})" if seqr_mean is not None else ""))
         print()
 
     # --- internal link flit load -------------------------------------------
@@ -1228,13 +1314,15 @@ def run_analysis(stats_path, args):
 
     # --- flit whole-lifetime latency (network-wide, GarnetNetwork) ----------
     # Source: NetworkInterface::incrementStats records, at the DEST NI, the
-    # full life of each delivered flit: source-NI message enqueue ->
-    # dest-NI dequeue + drain of the dest-NI out queue (ticks).
-    # average_flit_latency = network part (links + routers) + queueing part
-    # (src-NI injection queue + dest-NI out queue). Converted here to
-    # NETWORK cycles (divide by the ruby clock period). flit_lifetime_
-    # {median,p75,max} come from the per-flit lifetime samples kept by the
-    # instrumented NI (rebuild gem5 with them for the distribution).
+    # life of each delivered flit (ticks).  Since 2025-12-02 the composite
+    # average_flit_latency STARTS when the flit enters the source-NI out-VC
+    # (flitisize time): network part (links + routers, incl. the credit
+    # wait inside the out-VC queue) + dest-NI out-queue drain only.  The
+    # src-NI door/inNode wait is visible in average_flit_queueing_latency
+    # (src + dest) together with the whole-lifetime quantiles below.
+    # Converted here to NETWORK cycles (divide by the ruby clock period).
+    # flit_lifetime_{median,p75,max} come from the per-flit lifetime
+    # samples kept by the instrumented NI (rebuild gem5 with them).
     if "average_flit_latency" in totals and net_period:
         def _cyc(t):
             return t / net_period
@@ -1242,10 +1330,10 @@ def run_analysis(stats_path, args):
         fl_tot = totals["average_flit_latency"]
         fl_net = totals.get("average_flit_network_latency")
         fl_que = totals.get("average_flit_queueing_latency")
-        print(f"\n--- flit latency (src NI enqueue -> dest NI dequeue + "
-              f"drain; network-wide over delivered flits) ---")
-        print(f"  [whole lifetime = network + queueing]")
-        print(f"  flit lifetime MEAN    : {_cyc(fl_tot):8.2f} cyc "
+        print(f"\n--- flit latency (src-NI out-VC entry -> dest NI dequeue"
+              f" + drain; network-wide over delivered flits) ---")
+        print(f"  [out-VC-entry lifetime = network + dest queueing]")
+        print(f"  flit latency MEAN      : {_cyc(fl_tot):8.2f} cyc "
               f"({fl_tot:.0f} ticks)")
         lt_med = totals.get("flit_lifetime_median")
         lt_p75 = totals.get("flit_lifetime_p75")
@@ -1268,9 +1356,10 @@ def run_analysis(stats_path, args):
             print(f"  network part P75      : {_cyc(nt_p75):8.2f} cyc")
         if nt_max is not None:
             print(f"  network part MAX      : {_cyc(nt_max):8.2f} cyc")
-        print(f"  [queueing part = src-NI injection queue + dest-NI out queue]")
+        print(f"  [queueing part = src-NI door/inNode + dest-NI out queue]")
         if fl_que is not None:
-            print(f"  queueing part MEAN    : {_cyc(fl_que):8.2f} cyc")
+            print(f"  queueing part MEAN    : {_cyc(fl_que):8.2f} cyc "
+                  f"(door wait = this - dest)")
         # NOTE: garnet's average_flit_vnet_latency is m_flit_network_latency
         # / m_flits_received per vnet, i.e. the NETWORK part per vnet (the
         # stat name is misleading); average_flit_vqueue_latency is the

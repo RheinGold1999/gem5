@@ -41,6 +41,8 @@
 
 #include "mem/ruby/system/Sequencer.hh"
 
+#include <algorithm>
+
 #include "base/logging.hh"
 #include "cpu/testers/rubytest/RubyTester.hh"
 #include "debug/LLSC.hh"
@@ -64,7 +66,9 @@ namespace ruby
 
 Sequencer::Sequencer(const Params &p)
     : RubyPort(p), m_IncompleteTimes(MachineType_NUM),
-      deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check")
+      deadlockCheckEvent([this]{ wakeup(); }, "Sequencer deadlock check"),
+      outstandingSampleEvent([this]{ sampleOutstanding(); },
+                             "Sequencer outstanding sampler")
 {
     m_outstanding_count = 0;
 
@@ -72,6 +76,7 @@ Sequencer::Sequencer(const Params &p)
 
     m_dataCache_ptr = p.dcache;
     m_max_outstanding_requests = p.max_outstanding_requests;
+    m_open_loop = p.open_loop;
     m_deadlock_threshold = p.deadlock_threshold;
 
     m_coreId = p.coreid; // for tracking the two CorePair sequencers
@@ -89,6 +94,9 @@ Sequencer::Sequencer(const Params &p)
     // The profiler will collate these across different
     // sequencers and display those collated statistics.
     m_outstandReqHist.init(10);
+    // 20 log buckets: covers the open-loop 1e6 cap (closed-loop
+    // saturation sits around 256).
+    m_outstandReqHistCycle.init(20);
     m_latencyHist.init(10);
     m_hitLatencyHist.init(10);
     m_missLatencyHist.init(10);
@@ -302,6 +310,50 @@ void Sequencer::resetStats()
     }
 }
 
+void
+Sequencer::regStats()
+{
+    RubyPort::regStats();
+
+    // Per-sequencer outstanding statistics (injection-rate testing).
+    // m_outstandReqHist stays bucket-compatible with the Profiler's
+    // m_outstandReqHistSeqr (init(10)); the cycle-sampled histogram is
+    // the time-weighted truth (insertion sampling misses the dwell time
+    // spent waiting for responses).
+    m_outstandReqHist
+        .name(name() + ".outstanding_hist_insert")
+        .desc("Outstanding requests, sampled at each request insertion "
+              "(event-sampled; no removal dwell time)")
+        .flags(statistics::nozero | statistics::pdf | statistics::oneline);
+
+    m_outstandReqHistCycle
+        .name(name() + ".outstanding_hist_cycle")
+        .desc("Outstanding requests, sampled once per clock cycle "
+              "(time-weighted true occupancy)")
+        .flags(statistics::pdf | statistics::oneline);
+
+    m_outstandReqMax
+        .name(name() + ".outstanding_max")
+        .desc("Maximum outstanding requests observed");
+}
+
+void
+Sequencer::startup()
+{
+    RubyPort::startup();
+
+    // Arm the per-cycle outstanding sampler. It only reads a counter,
+    // so it cannot perturb protocol timing.
+    schedule(outstandingSampleEvent, clockEdge(Cycles(1)));
+}
+
+void
+Sequencer::sampleOutstanding()
+{
+    m_outstandReqHistCycle.sample(m_outstanding_count);
+    schedule(outstandingSampleEvent, clockEdge(Cycles(1)));
+}
+
 // Insert the request in the request table. Return RequestStatus_Aliased
 // if the entry was already present.
 RequestStatus
@@ -374,6 +426,9 @@ Sequencer::insertRequest(PacketPtr pkt, RubyRequestType primary_type,
     seq_req_list.emplace_back(pkt, primary_type,
         secondary_type, curCycle());
     m_outstanding_count++;
+    // The count only ever rises here, so this is the exact max.
+    m_outstandReqMax =
+        std::max(m_outstandReqMax.value(), (double)m_outstanding_count);
 
     if (seq_req_list.size() > 1) {
         return RequestStatus_Aliased;
@@ -955,6 +1010,13 @@ Sequencer::makeRequest(PacketPtr pkt)
     // the same cycle they are issued. They cannot be retried.
     if ((m_outstanding_count >= m_max_outstanding_requests) &&
         !pkt->req->isHTMAbort()) {
+        fatal_if(
+            m_open_loop,
+            "%s: open-loop injection violated: outstanding cap (%d) "
+            "reached -- the tester would be throttled and the results "
+            "misleading. The window ran past the valid open-loop regime; "
+            "shorten --sim-cycles or lower the injection rate.\n",
+            name(), m_max_outstanding_requests);
         return RequestStatus_BufferFull;
     }
 

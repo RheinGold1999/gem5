@@ -32,6 +32,7 @@
 
 #include "base/intmath.hh"
 #include "debug/RubyNetwork.hh"
+#include "mem/ruby/network/Network.hh"
 
 namespace gem5
 {
@@ -64,6 +65,19 @@ flit::flit(int packet_id, int id, int  vc, int vnet, RouteInfo route, int size,
 
     if (size == 1) {
         m_type = HEAD_TAIL_;
+        m_msg_head = true;
+        m_msg_tail = true;
+        return;
+    }
+    if (Network::getFlitDatagram()) {
+        // AIGCIC_NOC flit-datagram mode: every flit of a multi-flit
+        // transfer is typed HEAD_TAIL_ so the network arbitrates it as
+        // its own single-flit packet (per-flit route compute, out-VC
+        // allocation and channel release).  The transfer's true framing
+        // stays visible to the endpoints via is_msg_head/is_msg_tail.
+        m_type = HEAD_TAIL_;
+        m_msg_head = (id == 0);
+        m_msg_tail = (id == size - 1);
         return;
     }
     if (id == 0)
@@ -72,6 +86,8 @@ flit::flit(int packet_id, int id, int  vc, int vnet, RouteInfo route, int size,
         m_type = TAIL_;
     else
         m_type = BODY_;
+    m_msg_head = (m_type == HEAD_);
+    m_msg_tail = (m_type == TAIL_);
 }
 
 flit *
@@ -90,6 +106,8 @@ flit::clone()
     f->m_vc = m_vc;
     f->m_route = m_route;
     f->m_type = m_type;                // head/body/tail preserved
+    f->m_msg_head = m_msg_head;
+    f->m_msg_tail = m_msg_tail;
     f->m_outport = m_outport;
     f->src_delay = src_delay;
     f->m_width = m_width;

@@ -155,6 +155,12 @@ class GarnetNetwork : public Network
         m_flit_queueing_latency[vnet] += latency;
     }
 
+    void
+    increment_flit_dest_queueing(Tick latency, int vnet)
+    {
+        m_flit_dest_queueing_latency[vnet] += latency;
+    }
+
     // Record the whole lifetime (in ticks) of one flit delivered to its
     // destination controller: source-NI message enqueue -> dest-NI dequeue
     // + drain of the dest-NI out queue (= src queueing + network + dest
@@ -258,6 +264,7 @@ class GarnetNetwork : public Network
     statistics::Vector m_flits_injected;
     statistics::Vector m_flit_network_latency;
     statistics::Vector m_flit_queueing_latency;
+    statistics::Vector m_flit_dest_queueing_latency;
 
     // Whole-lifetime distribution of delivered flits (per-vnet sum in
     // ticks + sample set for the quantile stats below).
@@ -278,6 +285,7 @@ class GarnetNetwork : public Network
     statistics::Formula m_avg_flit_vqueue_latency;
     statistics::Formula m_avg_flit_network_latency;
     statistics::Formula m_avg_flit_queueing_latency;
+    statistics::Formula m_avg_flit_dest_queueing_latency;
     statistics::Formula m_avg_flit_latency;
 
     statistics::Scalar m_total_ext_in_link_utilization;

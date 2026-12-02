@@ -132,7 +132,10 @@ class Router : public BasicRouter, public Consumer
     void traceReductionEmitted(uint64_t reduction_id);
     // Output port index for one hop toward an adjacent router (the plan's
     // continuations are single hops, so the axis move names the direction).
-    int traceOutportForNext(int next_router) const;
+    // vnet >= 0 (3ch fabrics: several parallel ports share a direction,
+    // one per channel) selects the port that actually serves that vnet;
+    // vnet < 0 keeps the legacy first-match behavior.
+    int traceOutportForNext(int next_router, int vnet = -1) const;
 
     PortDirection getOutportDirection(int outport);
     PortDirection getInportDirection(int inport);
@@ -214,6 +217,12 @@ class Router : public BasicRouter, public Consumer
 
     std::vector<std::shared_ptr<InputUnit>> m_input_unit;
     std::vector<std::shared_ptr<OutputUnit>> m_output_unit;
+
+    // Per output port: which vnets the port's link carries (from the
+    // per-vnet routing table entries; empty entry = not served).  Needed
+    // by traceOutportForNext on multi-channel fabrics where several
+    // parallel ports share one direction name.
+    std::vector<std::vector<bool>> m_outport_vnet_mask;
 
     // trace_tap_copybuf: one copy FIFO per input port (flits cloned at hook
     // time, read out by the local out NI one per buffer per cycle).

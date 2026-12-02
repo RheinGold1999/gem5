@@ -1,0 +1,30 @@
+# dp_ring_allreduce_24.tbl
+# DP ring all-reduce, single global ring of 24 nodes (snake order).
+# Anchor: Baidu ring all-reduce / NCCL ring; data-parallel SGD.
+# Per-pair: event PIR 0.001074 x 65536 B (512 lines => 0.55 flit/cyc request wire per link).
+# rw column: R = read (burst GETX + DATA reply); W = write (DMA-split single lines, PUTX + WB_ACK each)
+# src dst rw pir [bytes]
+0 1 W 0.001074 65536
+1 2 W 0.001074 65536
+2 3 W 0.001074 65536
+3 4 W 0.001074 65536
+4 5 W 0.001074 65536
+5 13 W 0.001074 65536
+13 12 W 0.001074 65536
+12 11 W 0.001074 65536
+11 10 W 0.001074 65536
+10 9 W 0.001074 65536
+9 8 W 0.001074 65536
+8 16 W 0.001074 65536
+16 17 W 0.001074 65536
+17 18 W 0.001074 65536
+18 19 W 0.001074 65536
+19 20 W 0.001074 65536
+20 21 W 0.001074 65536
+21 29 W 0.001074 65536
+29 28 W 0.001074 65536
+28 27 W 0.001074 65536
+27 26 W 0.001074 65536
+26 25 W 0.001074 65536
+25 24 W 0.001074 65536
+24 0 W 0.001074 65536

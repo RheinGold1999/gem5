@@ -34,6 +34,7 @@
 #define __MEM_RUBY_NETWORK_GARNET_0_NETWORKINTERFACE_HH__
 
 #include <iostream>
+#include <unordered_map>
 #include <vector>
 
 #include "base/statistics.hh"
@@ -331,6 +332,10 @@ class NetworkInterface : public ClockedObject, public Consumer
     std::vector<uint64_t> m_src_xfer;
     std::vector<uint64_t> m_src_busy;
     std::vector<uint64_t> m_src_backlog;
+    // flit-datagram: per-vnet bit set by scheduleOutputPort when a flit
+    // left the door this wakeup; consumed by the flit-level accounting
+    // pass in wakeup().
+    uint32_t m_dgram_sent_mask = 0;
     // network cycle of the previous wakeup; -1 = none yet. The cycle it
     // marks is already accounted, so gaps are (now - last - 1) and the
     // partition idle+xfer+busy covers every cycle from 0.
@@ -350,7 +355,13 @@ class NetworkInterface : public ClockedObject, public Consumer
     void scheduleOutputLink();
     void checkReschedule();
 
-    void incrementStats(flit *t_flit);
+    void incrementStats(flit *t_flit, bool msg_complete);
+
+    // flit-datagram mode: per-message outstanding-flit count, keyed by the
+    // message pointer every flit of a transfer carries. A multi-flit
+    // transfer is delivered when the count hits zero (the last flit to
+    // land may be any flit id — datagram flits can pass each other).
+    std::unordered_map<const void*, int> m_dgram_pending;
 
     InputPort *getInportForVnet(int vnet);
     OutputPort *getOutportForVnet(int vnet);

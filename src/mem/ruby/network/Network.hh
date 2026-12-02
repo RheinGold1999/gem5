@@ -94,6 +94,33 @@ class Network : public ClockedObject
 
     static uint32_t MessageSizeType_to_int(MessageSizeType size_type);
 
+    // AIGCIC_NOC: data-class flit sizing mode. When true a data-class
+    // message occupies ceil(payload / flit_size) + 1 flits (the header
+    // gets its own flit, stock-gem5 style); when false the payload-only
+    // rule ceil(payload / flit_size) applies. Control messages are never
+    // enlarged. Used by NetworkInterface::flitisizeMessage and by the
+    // trace-replay plan accounting (TraceReplay::recFlits).
+    static bool getDataHeaderFlit() { return m_data_header_flit; }
+
+    // AIGCIC_NOC: flit-datagram mode. When true every flit is typed
+    // HEAD_TAIL and the network arbitrates each flit as its own packet
+    // (single-flit route compute / out-VC allocation / channel release);
+    // the endpoints recover the transfer framing via
+    // flit::is_msg_head/is_msg_tail. When false (default) stock wormhole
+    // behavior applies.
+    static bool getFlitDatagram() { return m_flit_datagram; }
+
+    // AIGCIC_NOC: VC slot-sharing mode (wormhole with shared VC buffers).
+    // Per-message VC continuity is preserved end-to-end -- the NI appends
+    // every flit of a message to the one out-VC FIFO it picked for it, and
+    // a router head flit allocates the out-VC that its body/tail keep --
+    // but a VC buffer's slots may be shared by several in-flight messages:
+    // the NI door admits on FIFO capacity (no one-unacked-message IDLE
+    // handshake) and a router head allocates an out-VC on credit
+    // availability (no one-message-per-VC ACTIVE/IDLE gate).  When false
+    // (default) stock wormhole applies.
+    static bool getVcSlotSharing() { return m_vc_slot_sharing; }
+
     // returns the queue requested for the given component
     void setToNetQueue(NodeID global_id, bool ordered, int netNumber,
                                std::string vnet_type, MessageBuffer *b);
@@ -164,6 +191,9 @@ class Network : public ClockedObject
     Topology* m_topology_ptr;
     static uint32_t m_control_msg_size;
     static uint32_t m_data_msg_size;
+    static bool m_data_header_flit;
+    static bool m_flit_datagram;
+    static bool m_vc_slot_sharing;
 
     // vector of queues from the components
     std::vector<std::vector<MessageBuffer*> > m_toNetQueues;

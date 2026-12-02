@@ -40,9 +40,14 @@
 
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 
+#include <algorithm>
+#include "base/logging.hh"
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
+#include "mem/ruby/network/garnet/GarnetNetwork.hh"
+#include "mem/ruby/network/garnet/TraceReplay.hh"
 #include "mem/ruby/protocol/MemoryMsg.hh"
+#include "mem/ruby/structures/TraceScheduler.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "mem/ruby/system/Sequencer.hh"
 #include "sim/system.hh"
@@ -66,6 +71,8 @@ AbstractController::AbstractController(const Params &p)
       memoryPort(csprintf("%s.memory", name()), this),
       addrRanges(p.addr_ranges.begin(), p.addr_ranges.end()),
       mRetryRespEvent{*this, false},
+      m_inflightSampleEvent([this]{ sampleInflight(); },
+                             "controller in-flight sampler"),
       stats(this)
 {
     if (m_version == 0) {
@@ -76,9 +83,42 @@ AbstractController::AbstractController(const Params &p)
 }
 
 void
+AbstractController::dirInflightBegin()
+{
+    m_inflightLevel++;
+    stats.inflightHistEvent.sample(m_inflightLevel);
+    stats.inflightMax =
+        std::max(stats.inflightMax.value(), (double)m_inflightLevel);
+    // Arm the cycle sampler lazily: protocols that never call the hooks
+    // pay nothing, and stats stay zero (suppressed by nozero).
+    if (!m_inflightSampleEvent.scheduled())
+        schedule(m_inflightSampleEvent, clockEdge(Cycles(1)));
+}
+
+void
+AbstractController::dirInflightEnd()
+{
+    assert(m_inflightLevel > 0);
+    m_inflightLevel--;
+    stats.inflightHistEvent.sample(m_inflightLevel);
+}
+
+void
+AbstractController::sampleInflight()
+{
+    stats.inflightHistCycle.sample(m_inflightLevel);
+    schedule(m_inflightSampleEvent, clockEdge(Cycles(1)));
+}
+
+
+void
 AbstractController::init()
 {
     stats.delayHistogram.init(10);
+    // 16 log buckets: covers the 16384 closed-loop dir TBE table and the
+    // open-loop 1e6 cap with room to spare.
+    stats.inflightHistEvent.init(16);
+    stats.inflightHistCycle.init(16);
     uint32_t size = Network::getNumberOfVirtualNetworks();
     for (uint32_t i = 0; i < size; i++) {
         stats.delayVCHistogram.push_back(new statistics::Histogram(this));
@@ -536,6 +576,45 @@ AbstractController::MemoryPort::recvReqRetry()
     controller->serviceMemoryQueue();
 }
 
+void
+AbstractController::traceAckIssue(int tid)
+{
+    // AIGCIC_NOC trace write-ack (trace-replay-spec.md 12): the directory
+    // just popped a relay write and enqueued a RELAY_ACK. Forward to the
+    // TraceScheduler; no-op for every non-trace-replay network.
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    TraceScheduler *sched = trace_replay ? trace_replay->scheduler() : nullptr;
+    if (sched)
+        sched->ackIssued(tid, (int)getVersion());
+}
+
+bool
+AbstractController::traceAckEligible(int tid)
+{
+    // AIGCIC_NOC trace write-ack eligibility (trace-replay-spec.md 12.4):
+    // only UNICAST records answer their popped relay write with a
+    // RELAY_ACK (multicast / reduce / allreduce are fire-and-forget).
+    // The .sm actions call this BEFORE enqueueing the ack.  Defaults to
+    // true for every non-trace-replay network (those never call it: the
+    // callers gate on trace_write_ack).
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    return trace_replay ? trace_replay->ackEligible(tid) : true;
+}
+
+void
+AbstractController::traceAckArrive(int tid)
+{
+    // The RELAY_ACK reached its master L1 and was popped: the ack's
+    // terminal point. Nothing is sent on.
+    auto *gnet = dynamic_cast<garnet::GarnetNetwork *>(m_net_ptr);
+    auto *trace_replay = gnet ? gnet->traceReplay() : nullptr;
+    TraceScheduler *sched = trace_replay ? trace_replay->scheduler() : nullptr;
+    if (sched)
+        sched->ackArrive(tid, (int)getVersion());
+}
+
 AbstractController::MemoryPort::MemoryPort(const std::string &_name,
                                            AbstractController *_controller,
                                            PortID id)
@@ -548,11 +627,26 @@ ControllerStats::ControllerStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(fullyBusyCycles,
                "cycles for which number of transistions == max transitions"),
-      ADD_STAT(delayHistogram, "delay_histogram")
+      ADD_STAT(delayHistogram, "delay_histogram"),
+      ADD_STAT(inflightHistEvent,
+               "slave-side in-flight count, event-sampled at TBE "
+               "allocate/deallocate (protocol opt-in)"),
+      ADD_STAT(inflightHistCycle,
+               "slave-side in-flight count, sampled once per clock cycle "
+               "(protocol opt-in)"),
+      ADD_STAT(inflightMax,
+               "maximum slave-side in-flight count observed "
+               "(protocol opt-in)")
 {
     fullyBusyCycles
         .flags(statistics::nozero);
     delayHistogram
+        .flags(statistics::nozero);
+    inflightHistEvent
+        .flags(statistics::nozero | statistics::pdf | statistics::oneline);
+    inflightHistCycle
+        .flags(statistics::nozero | statistics::pdf | statistics::oneline);
+    inflightMax
         .flags(statistics::nozero);
 }
 

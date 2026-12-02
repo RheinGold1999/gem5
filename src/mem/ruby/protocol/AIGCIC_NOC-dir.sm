@@ -54,6 +54,16 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
       Cycles directory_latency := 12;
       Cycles to_memory_controller_latency := 1;
 
+      // Trace-replay write ack (trace-replay-spec.md 12, --trace-write-ack):
+      // when on, every popped RELAY_PUTX returns one RELAY_ACK (control,
+      // 1 flit, vnet2) to the stream's Requestor. Off (the Python setup
+      // default) = the frozen zero-response trace semantics (F9) bit for
+      // bit.  No SLICC default: bool literals emit C++ `false` in the
+      // generated param module (gem5 SLICC limitation) -- the Python
+      // setup (configs/ruby/AIGCIC_NOC.py) always sets it explicitly,
+      // like send_evictions on the L1 side.
+      bool trace_write_ack;
+
       MessageBuffer * responseFromDir, network="To", virtual_network="2",
             vnet_type="response";
 
@@ -75,6 +85,27 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
       MessageBuffer * requestToMemory;
       MessageBuffer * responseFromMemory;
 {
+  // PROTOTYPES
+  // Trace-replay write ack (trace-replay-spec.md 12, --trace-write-ack):
+  // report a RELAY_ACK enqueue to the global TraceScheduler. Implemented
+  // on the controller base (AbstractController) -- a no-op unless the run
+  // is a garnet trace replay.
+  void traceAckIssue(int tid);
+
+  // unicast-only write-ack eligibility (spec 12.4): true when the popped
+  // relay write's record is UNICAST. Multicast / reduce / allreduce pops
+  // stay fire-and-forget (no B response). Implemented on the controller
+  // base; true for non-trace networks.
+  bool traceAckEligible(int tid);
+
+  // Slave-side in-flight instrumentation (per-controller stats on the
+  // AbstractController base): TBE residency = requests accepted from the
+  // network whose response has not been sent yet. Called at TBE
+  // allocate/deallocate. Stateless paths (cross-die proxy, trace relay)
+  // allocate no TBE and stay at 0 by design.
+  void dirInflightBegin();
+  void dirInflightEnd();
+
   // STATES
   state_declaration(State, desc="DRAM controller states", default="Directory_State_I") {
     I, AccessPermission:Read_Write, desc="Invalid/Idle";
@@ -292,6 +323,29 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
     requestQueue_in.dequeue(clockEdge());
   }
 
+  action(ra_sendRelayAck, "ra", desc="Trace write ack: RELAY_ACK to the requestor (spec 12)") {
+    if (trace_write_ack) {
+      peek(requestQueue_in, RequestMsg) {
+        // unicast-only (spec 12.4): multicast / reduce / allreduce
+        // records are fire-and-forget -- no RELAY_ACK, no B traffic
+        if (traceAckEligible(in_msg.TraceId)) {
+          enqueue(responseNetwork_out, ResponseMsg, 1) {
+            out_msg.addr := address;
+            out_msg.Type := CoherenceResponseType:RELAY_ACK;
+            out_msg.Sender := machineID;
+            out_msg.Destination.add(in_msg.Requestor);
+            out_msg.MessageSize := MessageSizeType:Writeback_Control;
+            // the injected stream's identity: the message object is never
+            // rewritten in-network, so this is the ISSUE tid the
+            // reconciliation joins on
+            out_msg.RelayTid := in_msg.TraceId;
+          }
+          traceAckIssue(in_msg.TraceId);
+        }
+      }
+    }
+  }
+
   action(ix_popIncomingRequestXDQueue, "ix", desc="Pop incoming cross-die request queue") {
     requestXDQueue_in.dequeue(clockEdge());
   }
@@ -303,11 +357,15 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
       tbe.DataBlk := in_msg.DataBlk;
       tbe.Requestor := in_msg.Requestor;
     }
+    // slave-side in-flight: request accepted, response not sent yet
+    dirInflightBegin();
   }
 
   action(w_deallocateTBE, "w", desc="Deallocate TBE") {
     TBEs.deallocate(address);
     unset_tbe();
+    // slave-side in-flight: the response is being sent this transition
+    dirInflightEnd();
   }
 
   action(z_recycleRequestQueue, "z", desc="recycle request queue") {
@@ -437,12 +495,15 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
   // normal access is in flight for the same block -- impossible in
   // trace-only traffic, but harmless by construction)
   transition(I, RelayPut) {
+    ra_sendRelayAck;
     i_popIncomingRequestQueue;
   }
   transition(IM, RelayPut) {
+    ra_sendRelayAck;
     i_popIncomingRequestQueue;
   }
   transition(MI, RelayPut) {
+    ra_sendRelayAck;
     i_popIncomingRequestQueue;
   }
 }

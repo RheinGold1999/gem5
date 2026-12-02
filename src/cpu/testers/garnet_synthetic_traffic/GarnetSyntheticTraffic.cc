@@ -492,18 +492,33 @@ GarnetSyntheticTraffic::tick()
             sendAllowedThisCycle = false;
     }
 
-    // always generatePkt unless fixedPkts or singleSender is enabled
-    if (sendAllowedThisCycle) {
-        bool senderEnable = true;
+    // Table v2: DMA-paced burst service -- exactly one single-line
+    // write per cycle from the head stream, independent of (and in
+    // addition to) this cycle's flow draw; a held retryPkt pauses it.
+    if (traffic == TABLE_ && !tableStreams.empty() && !retryPkt)
+        issueTableStreamLine();
 
-        if (numPacketsMax >= 0 && numPacketsSent >= numPacketsMax)
-            senderEnable = false;
+    // A held retryPkt means the port is back-pressured (RubyPort NACKed
+    // the last send -- e.g. the sequencer's outstanding cap in
+    // closed-loop mode): no new request until recvReqRetry has resent
+    // it. Without this guard every tick would overwrite retryPkt,
+    // leaking the held packet and silently dropping that request.
+    // Open-loop mode (the default) never NACKs, so the guard is a
+    // no-op there.
+    if (!retryPkt) {
+        // always generatePkt unless fixedPkts or singleSender is enabled
+        if (sendAllowedThisCycle) {
+            bool senderEnable = true;
 
-        if (singleSender >= 0 && id != singleSender)
-            senderEnable = false;
+            if (numPacketsMax >= 0 && numPacketsSent >= numPacketsMax)
+                senderEnable = false;
 
-        if (senderEnable)
-            generatePkt();
+            if (singleSender >= 0 && id != singleSender)
+                senderEnable = false;
+
+            if (senderEnable)
+                generatePkt();
+        }
     }
 
     // Schedule wakeup
@@ -549,10 +564,12 @@ GarnetSyntheticTraffic::generatePkt()
         }
         flowWrite = std::get<2>(tableEntries[id].back());
         destination = std::get<1>(tableEntries[id].back());
+        flowBytes = std::get<3>(tableEntries[id].back());
         for (const auto &entry : tableEntries[id]) {
             if (r < std::get<0>(entry)) {
                 flowWrite = std::get<2>(entry);
                 destination = std::get<1>(entry);
+                flowBytes = std::get<3>(entry);
                 break;
             }
         }
@@ -661,6 +678,19 @@ GarnetSyntheticTraffic::generatePkt()
     // directly above the block offset. The address selects the owning
     // node's per-node window via range-based directory mapping, so no
     // XOR hashing is involved.
+    // Table v2: a W burst is split into consecutive lines starting at
+    // the drawn line, so the whole burst must fit inside the
+    // destination window. R bursts and non-table modes draw freely
+    // (the burst length rides in extraData, not in the address).
+    int reserve_lines = 1;
+    if (traffic == TABLE_ && flowWrite &&
+        flowBytes > (1u << blockSizeBits))
+        reserve_lines = flowBytes >> blockSizeBits;
+    if (linesPerDest < reserve_lines)
+        fatal("%s: W burst of %u B (%d lines) cannot fit in the "
+              "destination window (lines_per_dest = %d)\n",
+              name(), flowBytes, reserve_lines, linesPerDest);
+
     Addr paddr;
     // Cross-die traffic: with probability cross_die_ratio, stamp a
     // remote mpu_id (0..7, != local) into bits [39:37] of the address.
@@ -688,7 +718,8 @@ GarnetSyntheticTraffic::generatePkt()
         }
         paddr = (Addr)((node_y << 2) | node_x) << destShift;
         if (linesPerDest > 1) {
-            Addr line_sel = rng->random<unsigned>(0, linesPerDest - 1);
+            Addr line_sel =
+                rng->random<unsigned>(0, linesPerDest - reserve_lines);
             paddr |= line_sel << blockSizeBits;
         }
         // Die identity in the address: this die's own id by default, or
@@ -707,7 +738,8 @@ GarnetSyntheticTraffic::generatePkt()
     } else {
         paddr = destination;
         if (linesPerDest > 1) {
-            Addr line_sel = rng->random<unsigned>(0, linesPerDest - 1);
+            Addr line_sel =
+                rng->random<unsigned>(0, linesPerDest - reserve_lines);
             paddr |= line_sel << ceilLog2(numDestinations);
         }
         paddr <<= blockSizeBits;
@@ -719,74 +751,101 @@ GarnetSyntheticTraffic::generatePkt()
             paddr |= (Addr)remoteMpu << 37;
         }
     }
-    unsigned access_size = 1; // Does not affect Ruby simulation
 
-    // Modeling different coherence msg types over different msg classes.
-    //
-    // GarnetSyntheticTraffic assumes the Garnet_standalone coherence protocol
-    // which models three message classes/virtual networks.
-    // These are: request, forward, response.
-    // requests and forwards are "control" packets (typically 8 bytes),
-    // while responses are "data" packets (typically 72 bytes).
-    //
-    // Life of a packet from the tester into the network:
-    // (1) generatePkt() generates a ReadReq (read) or WriteReq (write),
-    //     per --traffic-read-ratio (non-table modes) or the table's rw
-    //     column (table mode)
-    // (2) mem/ruby/system/RubyPort.cc converts these to RubyRequestType_LD,
-    //     RubyRequestType_IFETCH, RubyRequestType_ST respectively
-    // (3) mem/ruby/system/Sequencer.cc sends these to the cache controllers
-    //     in the coherence protocol.
-    // (4) Network_test-cache.sm tags RubyRequestType:LD,
-    //     RubyRequestType:IFETCH and RubyRequestType:ST as
-    //     Request, Forward, and Response events respectively;
-    //     and injects them into virtual networks 0, 1 and 2 respectively.
-    //     It immediately calls back the sequencer.
-    // (5) The packet traverses the network (simple/garnet) and reaches its
-    //     destination (Directory), and network stats are updated.
-    // (6) Network_test-dir.sm simply drops the packet.
-    //
-    MemCmd::Command requestType;
-
-    RequestPtr req = nullptr;
-    Request::Flags flags;
+    // Table v2: a W flow with bytes > cacheline becomes a DMA-paced
+    // stream of single-line writes (one line per cycle, each line its
+    // own PUTX + WB_ACK pair). The event itself issues no packet here;
+    // tick() services the stream queue, so overlapping bursts queue up
+    // behind each other (realistic DMA engine behavior).
+    if (traffic == TABLE_ && flowWrite &&
+        flowBytes > (1u << blockSizeBits)) {
+        tableStreams.push_back(
+            {paddr, (uint32_t)(flowBytes >> blockSizeBits), 0});
+        tableStreamPending += flowBytes >> blockSizeBits;
+        if (tableStreamPending > 1000000) {
+            fatal("%s: over %llu pending table-burst lines -- the network "
+                  "cannot drain the stimulus; lower the table's rates\n",
+                  name(), (unsigned long long) tableStreamPending);
+        }
+        return;
+    }
 
     // Read vs write: in table mode the chosen flow's rw column decides;
     // in all other modes --traffic-read-ratio decides (default 0.5).
     // Under AIGCIC_NOC the network vnet is chosen by the protocol from
     // the address (internal vs cross-die), so the retired inj_vnet-based
     // type selection no longer applies. Reads fetch clean lines (the L1
-    // drops them silently on replacement, no PUTX/WB_ACK); writes fetch
-    // dirty lines that are written back on replacement.
+    // drops them silently on replacement, no PUTX/WB_ACK); writes are
+    // fire-and-forget (the PUTX itself carries the write; the dir's
+    // WB_ACK completes the store).
     bool isRead = traffic == TABLE_
         ? !flowWrite
         : rng->random<double>() < trafficReadRatio;
-    requestType = isRead ? MemCmd::ReadReq : MemCmd::WriteReq;
-    req = std::make_shared<Request>(paddr, access_size, flags,
-                                    requestorId);
 
-    req->setContext(id);
-
-    // Optional network burst size: the functional access stays one byte
-    // (the protocol's block size and data payload are untouched); only
-    // the on-NoC message length grows, so the NI emits ceil(burst/128)
-    // flits for this request and for the matching data reply.
-    if (burstSize > 0) {
-        req->setExtraData(burstSize);
+    // Table v2 R bursts: the flow's bytes ride extraData exactly like
+    // --burst-size (one GETX control flit; the dir replies with one
+    // DataLength = bytes DATA message). W bursts never reach here (they
+    // were split into a stream above).
+    uint64_t extra = 0;
+    if (traffic == TABLE_) {
+        if (!flowWrite && flowBytes > (1u << blockSizeBits))
+            extra = flowBytes;
+    } else if (burstSize > 0) {
+        extra = burstSize;
     }
-
-    //No need to do functional simulation
-    //We just do timing simulation of the network
 
     DPRINTF(GarnetSyntheticTraffic,
             "Generated packet with destination %d, embedded in address %x\n",
-            destination, req->getPaddr());
+            destination, paddr);
+
+    sendSingleReq(paddr, isRead, extra);
+}
+
+void
+GarnetSyntheticTraffic::sendSingleReq(Addr paddr, bool isRead,
+                                      uint64_t extra)
+{
+    // Build and send one single-line request (shared by generatePkt's
+    // tail and the table-burst stream service). The functional access
+    // stays one byte -- only the on-NoC message length grows when
+    // extra > 0: the NI emits ceil(extra/128) flits for this request
+    // and for the matching data reply, exactly like --burst-size.
+    MemCmd::Command requestType =
+        isRead ? MemCmd::ReadReq : MemCmd::WriteReq;
+    Request::Flags flags;
+    RequestPtr req = std::make_shared<Request>(paddr, 1, flags,
+                                               requestorId);
+    req->setContext(id);
+    if (extra > 0) {
+        req->setExtraData(extra);
+    }
 
     PacketPtr pkt = new Packet(req, requestType);
     pkt->dataDynamic(new uint8_t[req->getSize()]);
     pkt->senderState = NULL;
 
     sendPkt(pkt);
+}
+
+void
+GarnetSyntheticTraffic::issueTableStreamLine()
+{
+    // One single-line write per cycle from the head stream. Line
+    // ownership transfers to the port HERE: on NACK the exact packet
+    // rides the retryPkt machinery (doRetry resends it), so the stream
+    // position must advance on call, not on success (advancing on
+    // success would duplicate a line after a NACK + retry).
+    assert(!tableStreams.empty());
+    TableStream &s = tableStreams.front();
+    const Addr line = s.base + ((Addr)s.issued << blockSizeBits);
+    DPRINTF(GarnetSyntheticTraffic,
+            "table burst line %u/%u to address %x\n",
+            s.issued + 1, s.lines, line);
+    s.issued++;
+    tableStreamPending--;
+    if (s.issued == s.lines)
+        tableStreams.pop_front();
+    sendSingleReq(line, false /* write */, 0);
 }
 
 void
@@ -815,9 +874,11 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
     tableThresholds.assign(numDestinations, 0.0);
     tableEntries.assign(numDestinations, {});
 
-    // First pass: per-source (dst -> (pir, isWrite)) maps; catches range,
-    // pir-value, type and duplicate errors before anything is cumulated.
-    std::vector<std::map<int, std::pair<double, bool>>> raw(numDestinations);
+    // First pass: per-source (dst -> (pir, isWrite, bytes)) maps;
+    // catches range, pir-value, type, payload-size and duplicate errors
+    // before anything is cumulated.
+    std::vector<std::map<int, std::tuple<double, bool, uint32_t>>> raw(
+        numDestinations);
     size_t num_pairs = 0;
 
     std::string line;
@@ -841,8 +902,8 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
                 headerSeen = true;
                 continue;
             }
-            fatal("%s: %s:%d: expected 'src_id dst_id [R|W] pir' (or "
-                  "legacy 'src_id dst_id pir')\n",
+            fatal("%s: %s:%d: expected 'src_id dst_id [R|W] pir [bytes]' "
+                  "(or legacy 'src_id dst_id pir')\n",
                   name(), fname, lineno);
         }
         // 3rd column: transaction type (new format 'src dst rw pir') or
@@ -859,9 +920,9 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
             try {
                 pir = std::stod(tok, &pos);
             } catch (const std::exception &) {
-                fatal("%s: %s:%d: expected 'src_id dst_id [R|W] pir' (or "
-                      "legacy 'src_id dst_id pir'); 3rd token '%s' is "
-                      "neither R/W nor a pir\n",
+                fatal("%s: %s:%d: expected 'src_id dst_id [R|W] pir "
+                      "[bytes]' (or legacy 'src_id dst_id pir'); 3rd token "
+                      "'%s' is neither R/W nor a pir\n",
                       name(), fname, lineno, tok.c_str());
             }
             if (pos != tok.size()) {
@@ -873,10 +934,30 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
             fatal("%s: %s:%d: missing pir after the rw column\n",
                   name(), fname, lineno);
         }
+        // 5th column (optional, table v2): the flow's payload size in
+        // bytes. Default = one cacheline (the pre-v2 semantics).
+        uint32_t bytes = 0;
+        std::string bytesTok;
+        if (iss >> bytesTok) {
+            size_t pos = 0;
+            unsigned long parsed;
+            try {
+                parsed = std::stoul(bytesTok, &pos);
+            } catch (const std::exception &) {
+                fatal("%s: %s:%d: malformed bytes column '%s'\n",
+                      name(), fname, lineno, bytesTok.c_str());
+            }
+            if (pos != bytesTok.size() || parsed == 0 ||
+                parsed > 0xfffffffful) {
+                fatal("%s: %s:%d: malformed bytes column '%s'\n",
+                      name(), fname, lineno, bytesTok.c_str());
+            }
+            bytes = (uint32_t) parsed;
+        }
         std::string extra;
         if (iss >> extra) {
             fatal("%s: %s:%d: trailing characters ('%s'); format is "
-                  "'src_id dst_id [R|W] pir'\n",
+                  "'src_id dst_id [R|W] pir [bytes]'\n",
                   name(), fname, lineno, extra.c_str());
         }
 
@@ -899,7 +980,29 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
             fatal("%s: %s:%d: duplicate (src_id=%d, dst_id=%d) pair\n",
                   name(), fname, lineno, src, dst);
 
-        raw[src][dst] = {pir, isWrite};
+        // Payload-size validation: a multiple of the cacheline, at
+        // least one line, at most 16 MiB (a bigger entry is surely a
+        // units mistake). A W burst is split into consecutive lines
+        // inside the destination window, so it must also fit in
+        // lines_per_dest.
+        const uint32_t line_size = 1u << blockSizeBits;
+        if (bytes == 0)
+            bytes = line_size;
+        if (bytes % line_size != 0 || bytes < line_size)
+            fatal("%s: %s:%d: bytes %u is not a positive multiple of the "
+                  "cacheline size (%u)\n",
+                  name(), fname, lineno, bytes, line_size);
+        if (bytes > (16u << 20))
+            fatal("%s: %s:%d: bytes %u exceeds the 16 MiB cap\n",
+                  name(), fname, lineno, bytes);
+        if (isWrite && bytes / line_size > (uint32_t) linesPerDest)
+            fatal("%s: %s:%d: W burst of %u B needs %u lines but the "
+                  "destination window (lines_per_dest = %d) is smaller; "
+                  "lower the bytes column or raise --lines-per-dest\n",
+                  name(), fname, lineno, bytes, bytes / line_size,
+                  linesPerDest);
+
+        raw[src][dst] = {pir, isWrite, bytes};
         num_pairs++;
     }
 
@@ -914,8 +1017,10 @@ GarnetSyntheticTraffic::initTrafficTable(const std::string &fname)
     for (int s = 0; s < numDestinations; s++) {
         double cum = 0.0;
         for (const auto &kv : raw[s]) {
-            cum += kv.second.first;
-            tableEntries[s].emplace_back(cum, kv.first, kv.second.second);
+            cum += std::get<0>(kv.second);
+            tableEntries[s].emplace_back(cum, kv.first,
+                                         std::get<1>(kv.second),
+                                         std::get<2>(kv.second));
         }
         tableThresholds[s] = cum;
         if (cum > 1.0 + 1e-9) {

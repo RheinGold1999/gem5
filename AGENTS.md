@@ -38,7 +38,119 @@ Everything outside the network is intentionally ideal or minimal:
   `src/mem/ruby/network/Network.cc` was modified (`m_data_msg_size =
   payload`, header **not** counted) so burst flits =
   `ceil(data_length / 128 B)`. This is global — other protocols (e.g.
-  `X86_MI_example`) get the same semantics if rebuilt.
+  `X86_MI_example`) get the same semantics if rebuilt. Opt-in
+  `--data-header-flit` (`RubyNetwork.data_header_flit`, default off) adds
+  one header flit per data-class message (`ceil(payload/flit)+1`,
+  stock-gem5 style; control messages are never enlarged). Mode-aware on
+  the gem5 side (`NetworkInterface::flitisizeMessage`, trace replay via
+  `TraceReplay::flitsForBytes` — engine eligibility, the single-flit
+  `e.replicate` rule, reduce hints, `expectedFlits` admission) and in the
+  analysis tools (`perf_analysis/analyze_mesh_bw.py` auto flits/pkt,
+  `tools/trace_plan/check_link_flits.py` per-link EXACT). Plans stay
+  byte-based; incompatible with ser/des bridges (fatal at init).
+* **Flit-datagram arbitration** (`--flit-datagram`,
+  `RubyNetwork.flit_datagram`, **default ON for every mode since
+  2025-12-01**; requires `--vcs-per-vnet=1` — auto-resolved to 1 when
+  `--vcs-per-vnet` is not given explicitly, fatal on an explicit
+  conflicting value; `--no-flit-datagram` restores stock wormhole + the
+  vcs=2 default bit-for-bit; the default auto-disables with a printed
+  warning under the in-router engines — an explicit `--flit-datagram`
+  there stays fatal; composes with `--trace-write-ack`, see spec §12.7):
+  every flit is typed
+  `HEAD_TAIL_` and arbitrates for itself — per-flit route compute,
+  SA and channel ownership; the vnet's single VC per link becomes a
+  shared credit-gated channel whose buffer accepts any flit whenever a
+  slot is free (multiple messages' flits coexist; no one-packet-per-VC
+  allocation). Wormhole per-packet VC pinning is bypassed:
+  `SwitchAllocator` reads the per-flit `outport` (stamped at consume
+  for the top flit), uses `outvc = vnet`, gates sends on credit only,
+  and emits the free-signal credit per flit (so the source NI may
+  append further messages behind the current one on the same out-VC);
+  `OutputUnit::has_credit` drops its ACTIVE-state assert. Endpoints
+  still see the true message boundaries: `flit` carries
+  `m_msg_head/m_msg_tail` flags (mode-independent, mirrored from the
+  type in wormhole mode), the NI reassembles by a per-message count
+  (`m_dgram_pending`, keyed by `MsgPtr`) and counts each message once
+  in packet stats; the completing flit delivers the whole message.
+  Deadlock-free like stock single-flit control traffic (each flit holds
+  one buffer slot). Explicit `--flit-datagram` is fatal together with
+  the in-router engines under `--synthetic=trace` (`--enable-multicast` /
+  `--enable-reduction`: their fork/merge machinery assumes in-order
+  wormhole streams) and with ser/des
+  bridges. **Engine-off trace replay IS supported** (fanout-reinject +
+  copybuf tap): `TraceReplay::hook` caches its per-(router, record)
+  decision in `m_dgram_hook_cache` so every flit of a record replays the
+  head's decision without re-firing tap/RELAY/HoldGroup side effects
+  (the decision is ROUTER-dependent — PASS in transit, REWRITE/EJECT at
+  the fork — so the key must include the router id; a record-only key
+  wedges the window: the fork hook replays the source's cached PASS, the
+  straight continuation is never realized); the tail delivery count uses
+  the flit's own `get_id()+1` (VC counters reset per flit); SA skips the
+  VC-level tvc route stamping (flit route is authoritative). Validated
+  s1/s4 × {dg, dg+data-header-flit}: A-F PASS, per-link EXACT, tap counts
+  canonical — see `log/aigcic_noc/trace/dg_ab_vcs1/AB-SUMMARY.md`
+  (+1-header penalty +6.6..9.9%; dg matches wormhole vcs=2 at half the
+  VCs, beats wormhole vcs=1 by 18-23%). The NI **admission door is credit-gated**
+  (space-driven, 2025-11-30 fix): in datagram mode `flitisizeMessage`
+  no longer sets the out-VC ACTIVE, so `calculateVC` admits whenever
+  the (unbounded) door FIFO can accept and transmission alone waits
+  for credits — the same space-gated semantics as the router VCs;
+  `ni_src_{xfer,busy,idle}` are accounted at the FLIT level in this
+  mode (set bit = flit on the wire; `m_dgram_sent_mask`), and the
+  NI-side deadlock watchdog is disarmed (mode is deadlock-free by
+  construction). Measured (uniform_random inj=0.99, 2048 B bursts):
+  sustained +34% messages vs wormhole at the same vcs=1 and +9% vs
+  wormhole vcs=2 — per-flit statistical multiplexing removes wormhole
+  HOL blocking; queueing moves from the NI door into the network
+  (netAvg ~1209 cyc vs NIq ~1838 cyc for wormhole vcs=1). Neighbor
+  200k-cycle A/B post-fix (`log/aigcic_noc/datagram_ab/neighbor_200k/`,
+  supersedes the 1M pre-fix table in `neighbor_1m/`): dg 37.5 msgs/cyc
+  (1.56/node, NIq 20, busiest link 92%) vs wh2 10.6 (0.44/node, NIq
+  208, 25%) vs wh1 5.3 — the door fix lifts single-flit datagram 7×
+  and finally puts the fabric, not the door, on the critical path;
+  with the honest door dg beats dg+`--data-header-flit` 1.57× (both
+  carry ~36 flits/cyc; the +1 header flit is pure wire overhead once
+  the door pipelines). The pre-fix numbers ("dgh 4.45× dg", "+48% at
+  128 B") were door artifacts of the one-unacked-message-per-RTT
+  admission and are historical.
+* **VC slot-sharing** (`--vc-slot-sharing`, `RubyNetwork.vc_slot_sharing`,
+  default off, mutually exclusive with `--flit-datagram` and with the
+  in-router engines; composes with trace replay and the AI tables):
+  wormhole-typed arbitration with SHARED VC buffer slots and per-message
+  VC continuity — the discriminating control between "slot sharing"
+  and datagram's per-flit statistical multiplexing. NI door
+  (`calculateVC`): admits whenever the round-robin VC of the vnet can
+  accept (no IDLE gate; the door watchdog is disarmed); every flit of a
+  message rides the ONE out-VC the NI picked (contiguous block in
+  `niOutVcs[vc]`). Router: a head allocates an out-VC on credit
+  availability (`OutputUnit::select_vc_with_credit`, any VC of the
+  vnet with a free slot, most credits first) and its body/tail keep it
+  (`InputUnit` per-VC per-message context `m_vss_ctx[vc][packet_id]`:
+  head arrival records outport/trace identity, the head's SA grant
+  stamps the outvc, body/tail arrivals re-stamp route + outport from
+  the context, the tail's grant erases it — a later message's head can
+  be interleaved between this message's body flits by the shared
+  output VC upstream, so the VC-level caches are NEVER read under
+  vss); the input VC stays ACTIVE forever (the tail-grant
+  `set_vc_idle` is skipped — another message's flits may still be on
+  the wire; IDLE is unused: allocation is credit-driven) and the
+  free-signal credit stays advisory upstream. Deadlock-free by the
+  same argument as datagram (a flit holds one slot; within a VC the
+  per-message streams are FIFO). Both continuity requirements verified
+  on a 470-packet 16-flit-burst RubyNetwork trace (every message leaves
+  each router on ONE out-VC; the NI emits each message on ONE out-VC;
+  per-VC grant order = flit order). Validated: dg/wh paths bit-identical
+  with the flag off (trace s1-a `cmp`-identical, exit 2401000); 4 trace
+  windows under vss reconcile A–F+G PASS + per-link EXACT (makespans
+  2394k/2058k/6591k/6064k vs dg 2401k/2063k/6481k/5949k — s1 ≈ dg,
+  s4 +1.7–1.9% slower: dense multi-flit overlaps are where per-flit
+  multiplexing pays); synthetic 10k open-loop matrix (vss at vcs=2):
+  UR noc 62813 ≈ dg 61455 (wh2 39362), UR 3ch 126260 ≈ dg 123357
+  (wh2 41308), NB noc 181731 vs dg 191443 (wh2 55574), NB 3ch 207025
+  vs dg 204456 (wh2 101803) — **slot sharing alone captures ~all of
+  the datagram gain on single-flit traffic (UR +60–206% over wh2,
+  within ±5% of dg on all four cells)**; per-flit statistical
+  multiplexing only matters for overlapped multi-flit streams.
 * **Burst transactions** (`--burst-size=<bytes>`, default 0 = off): a
   NoC-level burst stamped on every synthetic request. Verified flit
   counts at B=2048/128 B flits: write PUTX 16, WB_ACK 1, read GETX 1,
@@ -78,11 +190,20 @@ Everything outside the network is intentionally ideal or minimal:
   the store. Both types cost exactly 2 msgs/access. Non-table modes
   draw R/W with `--traffic-read-ratio` (default 0.5); table mode takes
   the per-flow type from the table's 3rd `rw` column (format `src dst
-  rw pir`; a legacy 3-column line `src dst pir` means W). The retired
-  `--inj-vnet` no longer selects request types. The ready-made AI
-  tables are all `W`; the `log/aigcic_noc/ai_workloads/` baselines were
-  re-taken under these semantics (writes used to be fetch-on-write,
-  4 msgs/access — older baselines are historical).
+  rw pir [bytes]`; a legacy 3-column line `src dst pir` means W). The
+  optional 5th `bytes` column (table v2, 2025-12-02) is the flow's
+  payload per event: a W burst is split at the tester into bytes/128
+  single-line PUTX writes streamed at one line per cycle (each line
+  gets its own WB_ACK); an R burst is one GETX (length in extraData,
+  like `--burst-size`) answered by one DataLength=bytes DATA message
+  whose beats arbitrate independently under flit-datagram. `--burst-size`
+  is ignored in table mode (bytes column is authoritative). The
+  canonical `traffic/table/ai/*.tbl` are v2 (realistic 16-256 KiB
+  payloads, calibrated ~1e-3 event pirs); the single-line v1 versions
+  live on as `*_b128.tbl` (+ `pd_disagg_kv_transfer.tbl`), which is
+  what the `log/aigcic_noc/ai_workloads/` baselines were taken with
+  (all `W`; re-taken under fire-and-forget semantics — the older
+  fetch-on-write 4-msgs/access baselines are historical).
 * The legacy `garnet_synth_traffic.py` stays untouched; AIGCIC_NOC has
   its own driver (see below).
 * **Trace replay: the DEFAULT trace is `traffic/trace/noc-trace-4x6-xy/`**
@@ -107,16 +228,17 @@ Everything outside the network is intentionally ideal or minimal:
 | `configs/ruby/AIGCIC_NOC.py` | controller creation, sequencer/TBE params, 4-vnet wiring |
 | `configs/example/aigcic_noc_synth_traffic.py` | the only valid driver for AIGCIC_NOC; sets all defaults; **aborts on any non-`NULL_AIGCIC_NOC` build** |
 | `configs/ruby/Ruby.py` | `setup_memory_controllers` (ideal-DRAM hook), `create_directories` (dir TBE size) — shared with legacy protocols, gate AIGCIC changes by protocol |
-| `src/mem/ruby/network/garnet/` | instrumented stats (router residence, flit lifetime, network-part quantiles; src-NI door states `ni_src_{idle,xfer,busy}_cycles` + `ni_src_backlog_msgs` per (NI, vnet) — BUSY = no free out VC = credit backpressure, the saturation-at-the-door probe; idle+xfer+busy = run cycles ±1; analyzed FIRST in the report as per-router XFER/BUSY/IDLE matrices (one per vnet × controller kind, active-door aggregate + top-BUSY/backlog lists follow) |
+| `src/mem/ruby/network/garnet/` | instrumented stats (router residence, flit lifetime, network-part quantiles; `average_flit_latency` STARTS at the source-NI out-VC entry (2025-12-02: door/inNode wait excluded — it stays in `average_flit_queueing_latency`, the new `flit_dest_queueing_latency` accumulates the dest-only part); src-NI door states `ni_src_{idle,xfer,busy}_cycles` + `ni_src_backlog_msgs` per (NI, vnet) — BUSY = no free out VC = credit backpressure, the saturation-at-the-door probe; idle+xfer+busy = run cycles ±1; analyzed FIRST in the report as per-router XFER/BUSY/IDLE matrices (one per vnet × controller kind, active-door aggregate + top-BUSY/backlog lists follow) |
 | `src/mem/ruby/network/Network.cc` | flit-sizing rule (see above) |
-| `perf_analysis/analyze_mesh_bw.py` | `stats.txt` → per-router bandwidth/latency report |
+| `perf_analysis/analyze_mesh_bw.py` | `stats.txt` → per-router bandwidth/latency report; also prints the real-occupancy OUTSTANDING grids (per-sequencer time-weighted outstanding + max, per-dir TBE in-flight) after the door matrices, and auto-skips them on old binaries |
+| `Sequencer` / `AbstractController` outstanding stats | per-sequencer `outstanding_hist_cycle` (time-weighted, per-cycle sampler — the TRUE occupancy; insert-sampled `outstanding_hist_insert` is biased low by removal dwell) + `outstanding_max`; per-dir `inflightHistEvent/Cycle` + `inflightMax` (TBE residency = accepted-not-yet-responded; stateless proxy/relay paths stay 0; nozero suppresses never-calling L1s). Names: `system.ruby.l1_cntrlN.sequencer.outstanding_*`, `system.ruby.dir_cntrlN.inflight*` |
 | `docs/multicast-engine-spec.md` | **RTL/technology-neutral spec of the in-router multicast (fork) engine**: signals, tables, FSMs, cycle rules, owed-bitmask refcount, unified output arbitration, `CAP ≥ 3–4 × L_MAX` sizing rule, invariants/assertions, test plan (gem5 mapping only in an informative appendix) — English principle/flow overview in `docs/multicast-engine-overview-en.md` |
 | `traffic/trace/noc-trace-4x6-xy/` | **default trace for trace replay** (`--synthetic=trace`): global row-then-col (XY) windows `s{1,4}-layer-{a,b}` + compiled `_plan/`; authoritative spec + baseline in `trace-replay-spec.md` (frozen premise: F17) |
 | `traffic/trace/noc-trace-4x6/` | **legacy (col-first) trace — historical comparison only** (see the frozen rule in §2); its `trace-replay-spec.md` documents the legacy windows and stays the reference for reproducing them |
 | `tools/trace_plan/compile_trace_plan.py` | plan compiler: EXACT reconciliation vs `links.csv`/`summary.json`, F16 edge classification, **F17 XY gate (default on)**, dateline/single-class CDG checks |
 | `tools/trace_plan/scale_trace_window.py` | dense-window generator (`s4` → `s8/s16/s32`, replicate/byte-scale rules, fan-out chunking at `--mcast-max-bytes`, default 2048 B) |
 | `tools/run_dense_trace.sh` | canonical dense-window runner (`TAP=branch` default / `copybuf`; copybuf writes to `dense_<win>-copybuf`) |
-| `traffic_tables/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
+| `traffic/table/ai/` | AI-workload traffic tables (ring/TP/PP all-reduce, MoE all-to-all, LLaMA-3 4D composite, prefill-decode KV transfer) for `--synthetic=table`; generator + scenario docs (`README.md`, 中文); reference runs in `log/aigcic_noc/ai_workloads/` |
 | `extras/aigcic_sc/` | SystemC/TLM demo master IP (`sc_master.hh/cc`, `AigcicScMaster.py`); build with `EXTRAS=extras/aigcic_sc` |
 | `configs/example/aigcic_sc_demo.py` | Pattern-A SystemC demo: SC master → `TlmToGem5Bridge` → RubySequencer → NoC |
 | `configs/example/aigcic_noc_synth_traffic.py --addr-layout` | **`mpu52` (default)**: MPU-Die 52-bit layout, per-node 4GiB windows, `SimpleMemory(null=True)` = zero backing, `--lines-per-dest=2^25`. `legacy` = old XOR-interleaved 512MiB space (needed to reproduce `log/aigcic_noc/mesh_4x6/vc*_ideal`); mpu52 reference sweep in `log/aigcic_noc/mpu52_mesh_4x6/` |
@@ -175,6 +297,30 @@ million.
   **Never** use `configs/example/ruby_random_test.py` — it verifies data
   correctness and is fundamentally incompatible with the no-coherence
   protocol (panic on stale reads is expected, not a bug).
+* Synthetic injection-rate testing runs OPEN-LOOP BY DEFAULT since
+  2025-12-02 (`--open-loop --l1d_assoc=256` are the defaults;
+  `--no-open-loop` restores the closed-loop system; an explicit
+  `--l1d_assoc<256` also auto-disables open-loop with a printed note,
+  while explicit `--open-loop` + low assoc is fatal -- explicit beats
+  the other option's default, same idiom as --flit-datagram /
+  --trace-write-ack). Open-loop raises sequencer outstanding +
+  controller/dir TBE caps to 1e6 so the tester's offered rate is never
+  throttled, and any hit on the cap fatals in
+  `Sequencer::makeRequest` instead of silently backpressuring the
+  tester -- otherwise a saturation sweep measures the closed loop, not
+  the NoC (the assoc gate exists because at assoc=2 in-flight reads
+  set-conflict and the Replacement z_stall head-of-line blocks the
+  mandatory queue: ~386 cyc/msg at saturation vs ~11 at assoc=256).
+  Trace replay auto-disables it (scheduler-paced, closed-loop by
+  construction; explicit --open-loop + trace is fatal). Below the knee
+  open- and closed-loop agree (tx 64,937 vs 64,975 at rate 0.3); above
+  it NOC queues excess in mandQ and 3CH in-network, both bounded only
+  by the window, so bound `--sim-cycles` when sweeping past the knee.
+  The `--l1d_assoc` default flip (2 -> 256, configs/common/Options.py)
+  also applies to closed-loop runs: throughput is unchanged (192,649
+  vs 192,495 UR dg) but upstream queue-position stats move (mandQ
+  116.7 -> 3.2) -- reproduce historical assoc=2 numbers with an
+  explicit `--l1d_assoc=2`.
 * SLICC gotcha: a transition can be triggered from several `in_port`s,
   and a pop action is bound to one specific buffer. Sharing one event
   across buffers pops the wrong queue — duplicate events/actions per
@@ -337,12 +483,121 @@ and now replays clean at 5 928 000 (was 5 927 000):
 | s4-layer-b | 5 928 000 | 5 891 000 |
 
 The CURRENT working-tree driver defaults are different: `router_latency=3`,
-`ni_out_latency=2`, `buffers_per_data_vc=8`, `vcs_per_vnet=2`,
-`--enable-multicast` OFF + `--trace-fanout-reinject` ON, tap **`copybuf`**
-with `--trace-tap-copybuf-depth=32`. The current-default replay numbers have
-not been re-taken; the table above (and the dense tables below, whose runner
-still passes `--enable-multicast`) is the engine-on reference, not the
-driver-default column.
+`ni_out_latency=2`, `buffers_per_data_vc=8`, **flit-datagram arbitration ON
+for every mode (2025-12-01)** — `vcs_per_vnet` auto-resolves to 1 (datagram's
+hard requirement) vs 2 under wormhole when not given explicitly;
+`--no-flit-datagram` restores stock wormhole + vcs 2 bit-for-bit. The datagram
+default steps aside (auto-off + warning) under `--enable-multicast` /
+`--enable-reduction` (so `tools/run_dense_trace.sh` and every engine-on
+baseline is unchanged). Write acks (`--trace-write-ack`, spec §12) are
+**default ON for every engine-off trace replay and compose with the datagram
+default** (the combination was validated on all four windows, 2025-12-01,
+spec §12.7): the plain default trace run is **datagram + vcs=1 +
+write-ack** — since 2025-12-01 evening the ack domain is **unicast-only**
+(spec §12.4): a popped relay write is answered with a RELAY_ACK only when
+its plan record's semantic kind (`skind`, trailing plan.txt column from
+records.csv `kind`) is `unicast`; multicast/reduce/allreduce records are
+fire-and-forget (counted by `trace_replay.trace_ack_suppressed`). The
+pre-revision numbers (every pop acked; s1-a/b/s4-a/b drain exits
+2406000/2070000/6638000/6065000 under datagram) are historical; the
+unicast-only validation is in spec §12.8: acks drop to the unicast-message
+count (391/255/604/468; suppressed = the rest of the pops), reconcile
+13/13 + per-link EXACT on both fabrics, and — the C1 design point — on the
+3ch fabric the window completes at exactly the zero-response ticks
+(2364000/2028000/6447000/5912000): unicast acks ride the WR_RSP parallel
+link group with zero interference, while the shared fabric pays only
++300..0 ticks (≤0.013%). Plan format note: plan.txt gained a trailing
+`skind` column (semantic kind from records.csv `kind`); old plans must be
+recompiled (fatal at load otherwise). `--no-trace-write-ack` = datagram +
+zero-response (s1-a 2364000, bit-identical); `--no-flit-datagram` =
+wormhole + vcs 2 + acks (s1-a 2549000, bit-identical);
+`--no-flit-datagram --no-trace-write-ack` reproduces the frozen
+zero-response wormhole baseline bit-for-bit (s1-a/b 2498000/2086000,
+s4-a/b 6910000/6376000, per-link flits 13633/11920/47636/42904 EXACT).
+Acks cost more under datagram than wormhole (makespan +1.8–3.0 % vs
++0.3–0.7 %; wormhole numbers in spec §12.7). The table above (and the dense
+tables below, whose runner passes `--enable-multicast`, under which datagram
+and acks auto-disable) is the engine-on reference, not the driver-default
+column.
+
+**3ch study (branch `aigcic_noc_3ch`, docs/gem5-garnet3-3ch-sim-design.md
+§11).** Three parallel links per direction (one per channel) via
+`--topology=Mesh_XY_3ch` (supported_vnets split; zero custom routing —
+Topology.cc per-vnet tables), plus the `AIGCIC_3CH` protocol twin (3 vnets
+RD_REQ/WIDE/WR_RSP, no cross-die; build `NULL_AIGCIC_3CH`) — see §3 key
+files. `Router::traceOutportForNext` gained a vnet argument (channel-aware
+port pick for the engine-off REWRITE path; stock fabrics unaffected).
+Gates: Mesh_XY_3ch fatals on cross-die and on `--enable-multicast` /
+`--enable-reduction` (branch port pick not channel-aware); AIGCIC_3CH
+fatals on cross-die at the protocol level. Validated four-window matrix
+(defaults): on the 3ch fabric the ack interference disappears (makespan
+vs shared fabric −0.33/−0.39/−2.4/−2.0 %, exits 2398000/2062000/6481000/
+5946000) while total flits stay conserved; the 3-vnet protocol relabel is
+bit-identical on BOTH fabrics (V1 + C1s cross-checks), i.e. the gain is
+pure fabric. W-only replay leaves RD_REQ idle (E1 semantics occupy
+WIDE+WR_RSP only); reads mode (P3) is where the third channel earns its
+keep. check_link_flits.py is 3ch-aware (per-pair aggregation + per-channel
+breakdown, protocol auto-detect). Run dirs `log/aigcic_noc/trace/3ch_*`
+(C1), `3chp_*` (protocol+3ch), `3chps_*` (protocol+shared).
+**Option b (2025-12-01, design doc §11.5)**: the local hop is split per
+channel too — one ExtLink per channel per controller (192 total; 64
+netifs, deduped by ext_node in Network.py; Network.cc m_nodes derivation
+deduped by controller, no-op for 1:1 topologies). Each NI gets one out
+port per channel (independent 1 flit/cycle), each router one Local port
+per channel. Trace events stay bit-identical (injection is
+scheduler-driven; local ports were never the trace bottleneck). Fair
+synthetic matrix (10k-cycle window, inj=0.99, R/W 20/80, completed tx):
+3ch-vs-NOC dg UR **+96.6%** (126113 vs 64144), dg NB **+13.9%**
+(215330 vs 189071), wh2 NB +30.1%, wh1 NB +29.9%, UR wh +5-7%.
+Decomposition: the dg gain is mostly vnet0 DEPTH equalization — the
+AIGCIC_3CH vnet0 (RD_REQ/GETX) was originally annotated "request" (CTRL
+class, 1-slot VCs) while AIGCIC_NOC annotates ALL vnets "response"
+(8-slot); under flit-datagram the 1-slot credit loop capped GETX at
+0.123/cyc and the sequencer 256-outstanding closed loop dragged writes
+down too (the earlier "NB dg −21%" was this annotation artifact, not a
+fabric property). Fixed at the protocol level (vnet0="response",
+rebuild required): dg reproduces the --buffers-per-ctrl-vc=8 numbers
+exactly, wh reproduces the old numbers exactly (depth-insensitive),
+trace bit-identical. The local-link split itself adds only +1.0% (UR)
+/+5.5% (NB) on top. **Reverted as the default after measurement** (design
+doc 11.5): the standing 3ch config is ONE shared ExtLink per controller
+(structure 64/64/312, same local-port shape as AIGCIC_NOC, so the two
+schemes differ only in the fabric parallel links + channel split); the
+option-b ext_links loop is preserved in commit 67d3fdad8c (the two
+shared-code dedups stay — no-ops at 1:1, latent-segfault defense), and
+re-enabling needs no C++ change. 1-vs-3 ext_link delta (both sides at
+protocol depth parity, first-party): only NB dg is material (+5.5%,
+215330 vs 204183 -- the shared request port runs ~90% utilized at
+0.897 tx/cyc/node); UR dg +1.0%, wh within ±1%, trace bit-identical.
+Standing (1 ext_link) 3ch-vs-NOC numbers: dg UR +94.8% (124870 vs
+64144), dg NB +8.0% (204183 vs 189071), wh2 UR +6.2% (41876 vs 39424),
+wh2 NB +28.8% (70100 vs 54423), wh1 UR +5.8% (18277 vs 17270), wh1 NB
++29.1% (35344 vs 27383), trace −0.13~0% (bit-identical events). Run
+dirs `log/aigcic_noc/3ch_optb/`, `3ch_vnet0resp/`, `3ch_sharedlocal/`.
+Open-loop refresh (200k cycles, the synthetic default since 2025-12-02,
+run dirs `log/aigcic_noc/3ch_ol200k/`, design doc 11.6): dg UR +86.6% /
+dg NB +8.0% (fabric-limited, ~= closed-loop), but wh NB jumps to +87.2%
+(wh2) / +82.4% (wh1) — the closed-loop 256-outstanding cap was masking
+3CH's wormhole neighbor advantage (Little: closed throughput <= 256/RTT;
+3CH's dir-door WB_ACK VC-pin backlog inflates RTT, while NOC sits below
+the cap in both models); dg UR open is 4% below closed (the 256 window
+acts as pacing that improves dg goodput). Report both injection models
+when comparing fabrics.
+
+AI-table comparison (2025-12-02, table v2 payloads, open-loop dg
+defaults, 200k cycles, run dirs `log/aigcic_noc/3ch_tbl/`, design doc
+11.7): 9 canonical `traffic/table/ai/*.tbl` scenarios, NOC vs 3CH.
+Injection is identical on both sides (req flits equal bit-for-bit,
+pacing-dominated); deltas are pure network acceptance. Fabric-bound
+spread loads: moe_alltoall_uniform +38.6%, tp3 +31.4%, dp_hierarchical
++26.7%, llama3_4d +16.6%, pp4 +10.9% (NOC completion 72-90% with
+5k-13k-cycle avg flit latency and 270k-750k un-acked lines at window
+end; 3CH 95-100% at 13-2.7k cycles). Endpoint-bound loads: dp_ring
++1.1%, moe_hot +2.5% (the single hot controller's shared Local port is
+the common wall — fabric parallelism cannot help). Below-saturation
+loads (pd_push/pd_pull) are bit-identical (DMA pacing dominates).
+llama3 drives 3CH's own WIDE channel to ~16 flits/cyc network-wide (95%
+completion) — the structural ceiling when nearly all payload rides WIDE.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
@@ -466,6 +721,18 @@ no code change). Probe discipline: a deadlocked run with a raised
 event tick + ARRIVE count, never by exit code. Nonzero
 `multicast_admission_failures` alone is normal backpressure (retries):
 `admitted == completed` and `tap_flits_dropped == 0` mean lossless.
+* Garnet routers are event driven: an idle router runs NO pipeline cycles
+  (no output arbitration, no in-network unit scans). Any code that makes
+  work emittable from a REMOTE call chain must `schedule_wakeup` on the
+  owning router. Found the hard way: `ReductionUnit::releaseResult` (the
+  reduce-engine gate opened by the continuation's last after-dep ARRIVING
+  at a different router) never woke the merge router — the result never
+  emitted and the window wedged at zero flits. Baseline windows only
+  survived by timing luck (ambient traffic kept waking the router for ~6k
+  ticks after each release); a flit-sizing change (+1 header flit) shifted
+  timings ~400k ticks and exposed it. The `stallCheck` watchdog fires at
+  100k CYCLES (100M ticks) — useless for small windows; rerun with
+  `--debug-flags=RubyNetwork` and grep `maybeFire rec <n>` instead.
 
 Fork storage modes (2025-11-20, branch `private-fifo-fork`):
 `--multicast-fork-mode=private` (spec §12.4) replaces the shared buffer's

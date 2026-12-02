@@ -181,6 +181,38 @@ GarnetNetwork::init()
     assert(m_topology_ptr != NULL);
     m_topology_ptr->createLinks(this);
 
+    // AIGCIC_NOC: the optional data-header flit (data-class messages sized
+    // ceil(payload/flit)+1 by NetworkInterface::flitisizeMessage) is
+    // incompatible with serialize/deserialize bridges: their width
+    // conversion rebuilds each flit from the payload bytes (flit::msgSize)
+    // and would drop the extra header flit at the seam.
+    fatal_if(!m_networkbridges.empty() && getDataHeaderFlit(),
+             "%s: data_header_flit is not supported together with "
+             "serializing/deserializing network bridges", name());
+
+    // AIGCIC_NOC: flit-datagram mode retypes every flit as a single-flit
+    // packet; a bridge's width conversion re-frames the stream from the
+    // payload bytes and cannot preserve that semantics.
+    fatal_if(!m_networkbridges.empty() && getFlitDatagram(),
+             "%s: flit_datagram is not supported together with "
+             "serializing/deserializing network bridges", name());
+
+    // AIGCIC_NOC: VC slot-sharing lets several messages share one VC
+    // buffer; a bridge's width conversion re-frames per-message streams
+    // off the payload bytes and assumes the stock one-message-per-VC VC
+    // framing in between.
+    fatal_if(!m_networkbridges.empty() && getVcSlotSharing(),
+             "%s: vc_slot_sharing is not supported together with "
+             "serializing/deserializing network bridges", name());
+
+    // AIGCIC_NOC flit-datagram: the mode is defined on a single shared
+    // (credit-gated) out-VC per vnet — the per-flit out-VC allocation
+    // machinery is bypassed entirely, so more than one VC per vnet has
+    // no meaning here.
+    fatal_if(getFlitDatagram() && m_max_vcs_per_vnet != 1,
+             "%s: flit_datagram requires vcs_per_vnet == 1 (got %u)",
+             name(), m_max_vcs_per_vnet);
+
     // Initialize topology specific parameters
     if (getNumRows() > 0) {
         // Only for Mesh topology
@@ -546,6 +578,12 @@ GarnetNetwork::regStats()
         .flags(statistics::oneline)
         ;
 
+    m_flit_dest_queueing_latency
+        .init(m_virtual_networks)
+        .name(name() + ".flit_dest_queueing_latency")
+        .flags(statistics::oneline)
+        ;
+
     m_flit_lifetime
         .init(m_virtual_networks)
         .name(name() + ".flit_lifetime")
@@ -581,6 +619,7 @@ GarnetNetwork::regStats()
         m_flits_injected.subname(i, csprintf("vnet-%i", i));
         m_flit_network_latency.subname(i, csprintf("vnet-%i", i));
         m_flit_queueing_latency.subname(i, csprintf("vnet-%i", i));
+        m_flit_dest_queueing_latency.subname(i, csprintf("vnet-%i", i));
         m_flit_lifetime.subname(i, csprintf("vnet-%i", i));
     }
 
@@ -605,10 +644,23 @@ GarnetNetwork::regStats()
     m_avg_flit_queueing_latency =
         sum(m_flit_queueing_latency) / sum(m_flits_received);
 
+    m_avg_flit_dest_queueing_latency
+        .name(name() + ".average_flit_dest_queueing_latency");
+    m_avg_flit_dest_queueing_latency =
+        sum(m_flit_dest_queueing_latency) / sum(m_flits_received);
+
     m_avg_flit_latency
         .name(name() + ".average_flit_latency");
+    // Latency START = the flit entering the source-NI out-VC (flitisize
+    // time), NOT the message's arrival at the source NI (2025-12-02
+    // semantics change): the inNode/door wait (src queueing) is excluded.
+    // The network part already includes the credit wait inside the
+    // out-VC queue; the dest queueing part covers the destination-NI out
+    // queue.  The full src+dest queueing stays visible in
+    // average_flit_queueing_latency, and the whole lifetime (from message
+    // enqueue) in flit_lifetime_{median,p75,max}.
     m_avg_flit_latency =
-        m_avg_flit_network_latency + m_avg_flit_queueing_latency;
+        m_avg_flit_network_latency + m_avg_flit_dest_queueing_latency;
 
 
     // Hops

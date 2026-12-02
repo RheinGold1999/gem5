@@ -161,7 +161,7 @@ def setup_memory_controllers(system, ruby, dir_cntrls, options):
     # memories (reads return zeros), so host RAM stays independent of
     # the simulated 32 x 4GiB space, while the port/timing behavior is
     # identical to the legacy (interleaved SimpleMemory) config.
-    if (buildEnv["PROTOCOL"] == "AIGCIC_NOC"
+    if (buildEnv["PROTOCOL"] in ("AIGCIC_NOC", "AIGCIC_3CH")
             and getattr(options, "addr_layout", "legacy") == "mpu52"):
         num_cols = options.num_cpus // options.mesh_rows
         assert options.num_cpus % options.mesh_rows == 0
@@ -228,7 +228,7 @@ def setup_memory_controllers(system, ruby, dir_cntrls, options):
                 # AIGCIC_NOC: ideal memory - fixed 1-cycle latency,
                 # unlimited bandwidth (bandwidth=0 -> never busy in
                 # simple_mem.cc), so the NoC is the only bottleneck.
-                if buildEnv["PROTOCOL"] == "AIGCIC_NOC" and isinstance(
+                if buildEnv["PROTOCOL"] in ("AIGCIC_NOC", "AIGCIC_3CH") and isinstance(
                     mem_ctrl, SimpleMemory
                 ):
                     mem_ctrl.latency = "1ns"
@@ -383,7 +383,7 @@ def create_directories(options, bootmem, ruby_system, system):
     for i in range(options.num_dirs):
         dir_cntrl = Directory_Controller()
         dir_cntrl.version = i
-        if buildEnv["PROTOCOL"] != "AIGCIC_NOC":
+        if buildEnv["PROTOCOL"] not in ("AIGCIC_NOC", "AIGCIC_3CH"):
             dir_cntrl.directory = RubyDirectoryMemory(
                 block_size=ruby_system.block_size_bytes
             )
@@ -405,8 +405,14 @@ def create_directories(options, bootmem, ruby_system, system):
         dir_cntrl.ruby_system = ruby_system
         # one TBE per in-flight memory access; the dir aggregates requests
         # from all L1s, so size it generously instead of the 256 default
-        # (AIGCIC_NOC runs the sequencers with 512 outstanding each)
-        dir_cntrl.number_of_TBEs = 16384
+        # (AIGCIC_NOC runs the sequencers with 512 outstanding each).
+        # --open-loop (injection-rate testing) raises the sequencer caps
+        # to 1e6: the dir TBE table must scale with it, else the overflow
+        # assert fires once deep-saturation in-flight demand exceeds
+        # 16384 per dir. getattr guards legacy drivers (no --open-loop).
+        dir_cntrl.number_of_TBEs = (
+            1000000 if getattr(options, "open_loop", False) else 16384
+        )
 
         exec("ruby_system.dir_cntrl%d = dir_cntrl" % i)
         dir_cntrl_nodes.append(dir_cntrl)

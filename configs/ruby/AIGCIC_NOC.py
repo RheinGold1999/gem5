@@ -55,6 +55,12 @@ def create_system(
     if buildEnv["PROTOCOL"] != "AIGCIC_NOC":
         panic("This script requires the AIGCIC_NOC protocol to be built.")
 
+    # --open-loop (driver injection-test integrity mode): raise the
+    # in-flight budget so the tester's offered rate is never throttled;
+    # the sequencer fatals instead of returning BufferFull if the cap
+    # is ever hit. getattr guards callers without the option.
+    open_loop = getattr(options, "open_loop", False)
+
     cpu_sequencers = []
 
     #
@@ -98,8 +104,10 @@ def create_system(
             mpu_id=getattr(options, "mpu_id", 0),
             gpu_id=getattr(options, "gpu_id", 0),
             # one TBE per in-flight miss; must be >= sequencer
-            # max_outstanding_requests, else the TBE table overflows
-            number_of_TBEs=512,
+            # max_outstanding_requests, else the TBE table overflows.
+            # --open-loop raises both to 1e6 (unbounded in-flight at
+            # deep saturation is bounded by the run window).
+            number_of_TBEs=(1000000 if open_loop else 512),
         )
 
         cpu_seq = RubySequencer(
@@ -111,7 +119,11 @@ def create_system(
             # bottleneck (raising it to 512 left throughput unchanged;
             # the wall is DRAM bus bandwidth once VCs >= 2). 256 gives
             # headroom without the queue bloat seen at 512.
-            max_outstanding_requests=256,
+            # --open-loop (injection-rate testing) lifts it to 1e6: the
+            # offered rate must never be throttled, and a hit on the
+            # cap becomes a fatal (Sequencer::makeRequest).
+            max_outstanding_requests=(1000000 if open_loop else 256),
+            open_loop=open_loop,
         )
 
         l1_cntrl.sequencer = cpu_seq
@@ -154,6 +166,15 @@ def create_system(
     dir_cntrl_nodes = mem_dir_cntrl_nodes[:]
     if rom_dir_cntrl_node is not None:
         dir_cntrl_nodes.append(rom_dir_cntrl_node)
+    # Trace-replay write ack (trace-replay-spec.md 12): off by default =
+    # the frozen zero-response semantics; --trace-write-ack turns every
+    # directory RELAY_PUTX pop into a 1-flit RELAY_ACK to the injector.
+    # (trace-mode only; getattr guards non-trace drivers reusing this
+    # protocol setup.)
+    for dir_cntrl in dir_cntrl_nodes:
+        dir_cntrl.trace_write_ack = getattr(
+            options, "trace_write_ack", False
+        )
     for dir_cntrl in dir_cntrl_nodes:
         # Connect the directory controllers and the network
         dir_cntrl.requestToDir = MessageBuffer(ordered=True)

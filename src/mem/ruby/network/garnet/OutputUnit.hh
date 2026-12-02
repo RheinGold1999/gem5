@@ -73,6 +73,12 @@ class OutputUnit : public Consumer
     int select_free_vc(int vnet);
     int select_free_vc(int vnet, int cls); // trace: class-restricted
 
+    // AIGCIC_NOC VC slot-sharing: credit-availability variants of the
+    // free-VC probes (the one-message-per-VC ACTIVE/IDLE gate is what
+    // slot-sharing removes).
+    bool has_credit_vc(int vnet);
+    int select_vc_with_credit(int vnet);
+
     inline PortDirection get_direction() { return m_direction; }
 
     int

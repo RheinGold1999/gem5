@@ -1,0 +1,30 @@
+# tp3_local_allreduce_b128.tbl
+# TP=3 tensor-parallel ring all-reduce, 8 groups (row segments).
+# Anchor: Megatron-LM 2 all-reduces per layer within the TP group.
+# Per-pair: event PIR 0.400000 x 128 B (1 lines => 0.40 flit/cyc intra-group request wire); vertical links idle.
+# rw column: R = read (burst GETX + DATA reply); W = write (DMA-split single lines, PUTX + WB_ACK each)
+# src dst rw pir [bytes]
+0 1 W 0.400000 128
+1 2 W 0.400000 128
+2 0 W 0.400000 128
+3 4 W 0.400000 128
+4 5 W 0.400000 128
+5 3 W 0.400000 128
+8 9 W 0.400000 128
+9 10 W 0.400000 128
+10 8 W 0.400000 128
+11 12 W 0.400000 128
+12 13 W 0.400000 128
+13 11 W 0.400000 128
+16 17 W 0.400000 128
+17 18 W 0.400000 128
+18 16 W 0.400000 128
+19 20 W 0.400000 128
+20 21 W 0.400000 128
+21 19 W 0.400000 128
+24 25 W 0.400000 128
+25 26 W 0.400000 128
+26 24 W 0.400000 128
+27 28 W 0.400000 128
+28 29 W 0.400000 128
+29 27 W 0.400000 128

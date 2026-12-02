@@ -40,6 +40,8 @@
 
 #include "mem/ruby/network/Network.hh"
 
+#include <algorithm>
+
 #include "base/logging.hh"
 #include "mem/ruby/common/MachineID.hh"
 #include "mem/ruby/network/BasicLink.hh"
@@ -54,6 +56,9 @@ namespace ruby
 uint32_t Network::m_virtual_networks;
 uint32_t Network::m_control_msg_size;
 uint32_t Network::m_data_msg_size;
+bool Network::m_data_header_flit;
+bool Network::m_flit_datagram;
+bool Network::m_vc_slot_sharing;
 
 Network::Network(const Params &p)
     : ClockedObject(p)
@@ -69,19 +74,39 @@ Network::Network(const Params &p)
     // Control messages keep using m_control_msg_size.
     m_data_msg_size = p.data_msg_size;
 
+    // AIGCIC_NOC opt-in: count the header as an extra flit for data-class
+    // messages (ceil(payload / flit_size) + 1). Off by default.
+    m_data_header_flit = p.data_header_flit;
+
+    // AIGCIC_NOC opt-in: single-flit (datagram) arbitration granularity.
+    // Off by default (stock wormhole).
+    m_flit_datagram = p.flit_datagram;
+
+    // AIGCIC_NOC opt-in: wormhole with shared VC buffer slots (per-message
+    // VC continuity kept).  Off by default (stock wormhole).
+    m_vc_slot_sharing = p.vc_slot_sharing;
+
     m_ruby_system = p.ruby_system;
     m_ruby_system->registerNetwork(this);
 
     // Populate localNodeVersions with the version of each MachineType in
     // this network. This will be used to compute a global to local ID.
-    // Do this by looking at the ext_node for each ext_link. There is one
-    // ext_node per ext_link and it points to an AbstractController.
-    // For RubySystems with one network global and local ID are the same.
+    // Do this by looking at the ext_node for each ext_link. It points to an
+    // AbstractController. A controller can be fanned out over several
+    // ext_links (per-channel local links, e.g. Mesh_XY_3ch option b), so
+    // dedupe by version: m_nodes and the local-id mapping must stay one
+    // per controller. With one link per controller (every other topology)
+    // this loop is unchanged.
     std::unordered_map<MachineType, std::vector<NodeID>> localNodeVersions;
     for (auto &it : params().ext_links) {
         AbstractController *cntrl = it->params().ext_node;
-        localNodeVersions[cntrl->getType()].push_back(cntrl->getVersion());
-        params().ruby_system->registerMachineID(cntrl->getMachineID(), this);
+        auto &versions = localNodeVersions[cntrl->getType()];
+        if (std::find(versions.begin(), versions.end(), cntrl->getVersion())
+            == versions.end()) {
+            versions.push_back(cntrl->getVersion());
+            params().ruby_system->registerMachineID(cntrl->getMachineID(),
+                                                    this);
+        }
     }
 
     // Compute a local ID for each MachineType using the same order as SLICC
