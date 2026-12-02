@@ -1,9 +1,15 @@
-# AI workload traffic tables（真实 AI 系统通信模式 → `src dst pir` 表）
+# AI workload traffic tables（真实 AI 系统通信模式 → `src dst rw pir bytes` 表）
 
 本目录把已发表的**真实 AI 系统的片上/片间通信模式**提炼成
 `--synthetic=table --traffic-table=<file>` 使用的流量表（每行
-`src_id dst_id pir`）。每个表对应一个明确的工作负载场景：**谁、
-以什么频率、向谁发包**，并注明出处的论文/系统。
+`src_id dst_id rw pir [bytes]`）。每个表对应一个明确的工作负载场景：
+**谁、以什么频率、向谁、发多大**的载荷，并注明出处的论文/系统。
+
+**表 v2（2025-12-02，载荷真实化）**：每行第 5 列 `bytes` = 该流每次
+事件的 payload 字节数（缺省 128 = 单行）。事件速率（pir）与载荷解耦
+后，v2 表用 ~1e-3 量级的事件 PIR + 16–256 KiB 的真实载荷复现同样的
+线上 flit 速率。每个场景同时保留 `*_b128.tbl`（v1 速率、单行载荷）
+用于复现旧基线。
 
 - 生成脚本：`gen_ai_traffic_tables.py`（表由它确定性生成，数值可复现、
   可改参数重新生成；表内注释即场景摘要）。
@@ -38,6 +44,16 @@ row3:   24    25   26   27   28   29
   - 非 table 模式的读/写概率由 `--traffic-read-ratio`（默认 0.5）决定；
     table 模式由每行第 3 列的 `rw`（`src dst rw pir`；旧 3 列格式
     `src dst pir` 仍接受，视为 `W`）决定。
+- **bytes 列（第 5 列，表 v2）= 每事件的载荷字节数**（128 的整数倍，
+  上限 16 MiB；缺省 128 = 单行 = v1 语义）。激励侧两种实现：
+  - **W 流（bytes > 128）**：在测试器内拆成 `bytes/128` 个单行写，
+    以 DMA 节奏每周期发 1 行（每行独立 PUTX + WB_ACK，等效 AXI
+    B-per-burst 的逐行版）。多个突发在队列里排队，不并发。
+  - **R 流（bytes > 128）**：发**一个** GETX 突发读请求（单控制
+    flit，长度走 extraData，同 `--burst-size`）；目录回一条
+    DataLength=bytes 的 DATA（flit-datagram 下每拍独立仲裁，等效
+    HEAD_TAIL 单 flit 包；wormhole 下为整流连续传输，偏离逐拍模型）。
+  - `--burst-size` 在 table 模式被忽略（bytes 列是唯一的载荷权威）。
   - 表中 PIR 是 **offer 的访存速率**；网络消息速率 ≈ 被接受速率 × 2
     （R、W 皆然），且**每访存恰好在请求方向 1 个 flit、应答方向
     1 个 flit**——数据 flit 对 R 走应答向、对 W 走请求向。
@@ -45,10 +61,12 @@ row3:   24    25   26   27   28   29
   测试器/Sequencer 里重试，不丢），所以饱和后接受速率由网络容量决定，
   但**每个包的目的地仍严格按表分布**——拥塞只改变“发多少”，
   不改变“发给谁”的形状。
-- **pir ≠ 链路带宽**：pir 是访存速率。满接受时，任何一条 pir=p 的流
-  （R 或 W）在**请求路径**的每条有向边上贡献 p flit/cyc（R 的 GETX /
-  W 的 PUTX），在**应答路径**（反方向）每条边上再贡献 p（R 的 Data /
-  W 的 WB_ACK）；数据 flit 对 R 在应答向、对 W 在请求向。
+- **pir ≠ 链路带宽**：pir 是**事件**速率。满接受时，一条 pir=p、
+  bytes=B 的流在**请求路径**每条有向边上贡献 p×B/128 flit/cyc（W 的
+  PUTX 行流；R 只有 1 个 GETX 控制拍 = p），在**应答路径**（反方向）
+  再贡献 p×B/128（W 的逐行 WB_ACK / R 的 2048 拍 DATA 流）。
+  v2 表的 pirs 已按目标链路占用率校准（各场景注释给出每链路
+  flit/cyc 设计值）。
   环形拓扑的环绕流应答还会扫过整行/整列。下文各场景
   “预期 NoC 行为”只给访存速率与拓扑形状，链路 flit 占用的实测值
   一律以 §3 为准。
@@ -64,6 +82,10 @@ row3:   24    25   26   27   28   29
 ---
 
 ## 2. 八个场景
+
+> 下文各场景正文引用的 pir 值是 **v1/_b128 口径**（单行载荷）。
+> v2 canonical 表的载荷字节数与校准后的事件 PIR 见各 `.tbl` 文件
+> 头部注释（生成时自动写入）。
 
 ### 2.1 `dp_ring_allreduce_24.tbl` — 数据并行训练：全局环 All-Reduce
 
@@ -158,7 +180,7 @@ row3:   24    25   26   27   28   29
 - **预期 NoC 行为**：横向（TP）+ 纵向（PP/DP）混合负载，
   最接近真实训练稳态的"背景流量"；适合作为叠加其他事件的底噪场景。
 
-### 2.8 `pd_disagg_kv_transfer.tbl` — 推理：Prefill/Decode 分离的 KV 迁移
+### 2.8 Prefill/Decode 分离的 KV 迁移（三张表：transfer / push / pull）
 
 - **真实系统**：Mooncake（月之暗面 Kimi 的 KVCache 中心化分离架构，
   Qin et al. 2024）、DistServe/vLLM 的 prefill-decode 分离：长 prompt
@@ -175,14 +197,29 @@ row3:   24    25   26   27   28   29
   北向承载对应的 Data+WB_ACK（同样 0.80）——默认速率下走廊就贴住
   单链路容量（VC=4 满接受实测 80.0%，见 §3）。按 1 flit/cyc 容量
   折算，带宽饱和点在 R_KV ≈ 0.25（`--table-scale≈1.25`）；
-  横向链路完全空闲。
+  横向链路完全闲置。
+
+同族的另两张 v2 表（几何相同，载荷真实化，KV 块 = 256 KiB/事件，
+每源请求线速 ~0.22 flit/cyc）：
+
+- **`pd_disagg_kv_push.tbl`**：decode 侧**写**收 KV（上文 push 语义
+  的 v2 版；`pd_disagg_kv_transfer.tbl` 这个旧名 = 同几何的 _b128
+  单行版，内容未变，旧命令继续可用）。
+- **`pd_disagg_kv_pull.tbl`**：decode 侧**读**取 KV——每事件一个
+  burst GETX（1 控制拍）+ 目录回 2048 拍 DATA 流。这是唯一驱动
+  v2 R 流路径的表：请求向线速只有事件速率（~1e-4 flit/cyc），
+  应答向 0.22 flit/cyc——请求/应答不对称度 ~2000:1，可用来对照
+  3ch 方案里 RD_REQ（窄）与 WIDE（宽）通道的分工收益。
 
 ---
 
 ## 3. 参考运行基线（默认表、VC=2、200k cycles、饱和区）
 
 目录 `log/aigcic_noc/ai_workloads/<场景>/`，分析器
-`perf_analysis/analyze_mesh_bw.py`。注意：默认表在 VC=2 下大多处于
+`perf_analysis/analyze_mesh_bw.py`。注意：**本节基线采样于表 v1
+（单行载荷）**——即今天的 `*_b128.tbl` / `pd_disagg_kv_transfer.tbl`
+（同名 canonical 表已是 v2 真实载荷，数字不可直接对比）。默认表在
+VC=2 下大多处于
 或接近饱和（8 张表全 `W`，fire-and-forget 写 = 每访存 2 条消息），
 接受吞吐是容量限制的值——这正是 §6 基线（inj=0.99）的方法学；要
 研究饱和前行为，用 `--table-scale` 往下扫。**本基线采样于
@@ -235,25 +272,40 @@ pd_disagg 仅 12 个 prefill 节点注入）；**全网均摊** = 表内总 pir 
 
 ## 4. 运行示例
 
+> **基线年代注意**：第 3 节的基线是在旧默认（closed-loop、assoc=2、
+> wormhole vcs=2）下测的。当前驱动默认已是 open-loop + assoc=256 +
+> flit-datagram（vcs 自动 1），且显式 `--vcs-per-vnet=2` 在 dg 默认下会
+> fatal。要复现第 3 节数字请用：`--no-open-loop --l1d_assoc=2
+> --no-flit-datagram --vcs-per-vnet=2`；跑当前默认口径则不要传这
+> 些 flag。
+
 ```bash
-# 单场景（默认表，VC=2，200k cycles）
+# 单场景（v2 真实载荷表，当前默认：open-loop + flit-datagram，200k cycles）
+./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/ai_workloads/tp3_v2 \
+    configs/example/aigcic_noc_synth_traffic.py \
+    --synthetic=table --traffic-table=traffic/table/ai/tp3_local_allreduce.tbl \
+    --sim-cycles=200000000
+
+# 复现 §3 基线（v1 单行表 + 旧默认口径）
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/ai_workloads/tp3_local_allreduce \
     configs/example/aigcic_noc_synth_traffic.py \
-    --synthetic=table --traffic-table=traffic_tables/ai/tp3_local_allreduce.tbl \
-    --vcs-per-vnet=2 --sim-cycles=200000000
+    --synthetic=table --traffic-table=traffic/table/ai/tp3_local_allreduce_b128.tbl \
+    --no-open-loop --l1d_assoc=2 --no-flit-datagram --vcs-per-vnet=2 \
+    --sim-cycles=200000000
 
 # 扫负载（--injectionrate 在 table 模式无效，用 --table-scale）
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/aigcic_noc/ai_workloads/moe_hot_x0.5 \
     configs/example/aigcic_noc_synth_traffic.py \
-    --synthetic=table --traffic-table=traffic_tables/ai/moe_alltoall_hot_experts.tbl \
-    --table-scale=0.5 --vcs-per-vnet=2 --sim-cycles=200000000
+    --synthetic=table --traffic-table=traffic/table/ai/moe_alltoall_hot_experts.tbl \
+    --table-scale=0.5 --sim-cycles=200000000
 
-python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/ai_workloads/tp3_local_allreduce/stats.txt
+python3 perf_analysis/analyze_mesh_bw.py log/aigcic_noc/ai_workloads/tp3_v2/stats.txt
 ```
 
 ## 5. 改参数 / 加场景
 
-所有表由 `gen_ai_traffic_tables.py` 生成；改 `SCENARIOS` 里的速率、
-热点集合、池划分后重跑 `python3 gen_ai_traffic_tables.py` 即可
-（脚本按测试器同样的规则校验：活动 id、无自环、无重复对、
-pir∈[0,1]、每源和 ≤1，并打印每源/每接收负载摘要）。
+所有表由 `gen_ai_traffic_tables.py` 生成（v2 与 *_b128 两套一次性
+输出）；改 `SCENARIOS` 里的速率、bytes、热点集合、池划分后重跑
+`python3 gen_ai_traffic_tables.py` 即可（脚本按测试器同样的规则
+校验：活动 id、无自环、无重复对、pir∈[0,1]、每源和 ≤1、bytes 为
+128 的正倍数且 ≤16 MiB，并打印事件速率 + 请求/应答线速摘要）。

@@ -152,11 +152,20 @@ Everything outside the network is intentionally ideal or minimal:
   the store. Both types cost exactly 2 msgs/access. Non-table modes
   draw R/W with `--traffic-read-ratio` (default 0.5); table mode takes
   the per-flow type from the table's 3rd `rw` column (format `src dst
-  rw pir`; a legacy 3-column line `src dst pir` means W). The retired
-  `--inj-vnet` no longer selects request types. The ready-made AI
-  tables are all `W`; the `log/aigcic_noc/ai_workloads/` baselines were
-  re-taken under these semantics (writes used to be fetch-on-write,
-  4 msgs/access — older baselines are historical).
+  rw pir [bytes]`; a legacy 3-column line `src dst pir` means W). The
+  optional 5th `bytes` column (table v2, 2025-12-02) is the flow's
+  payload per event: a W burst is split at the tester into bytes/128
+  single-line PUTX writes streamed at one line per cycle (each line
+  gets its own WB_ACK); an R burst is one GETX (length in extraData,
+  like `--burst-size`) answered by one DataLength=bytes DATA message
+  whose beats arbitrate independently under flit-datagram. `--burst-size`
+  is ignored in table mode (bytes column is authoritative). The
+  canonical `traffic/table/ai/*.tbl` are v2 (realistic 16-256 KiB
+  payloads, calibrated ~1e-3 event pirs); the single-line v1 versions
+  live on as `*_b128.tbl` (+ `pd_disagg_kv_transfer.tbl`), which is
+  what the `log/aigcic_noc/ai_workloads/` baselines were taken with
+  (all `W`; re-taken under fire-and-forget semantics — the older
+  fetch-on-write 4-msgs/access baselines are historical).
 * The legacy `garnet_synth_traffic.py` stays untouched; AIGCIC_NOC has
   its own driver (see below).
 * **Trace replay: the DEFAULT trace is `traffic/trace/noc-trace-4x6-xy/`**

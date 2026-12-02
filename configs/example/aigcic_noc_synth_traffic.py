@@ -584,6 +584,10 @@ args = parser.parse_args()
 if args.synthetic == "table":
     if not args.traffic_table:
         fatal("--synthetic=table requires --traffic-table=<file>.")
+    if args.burst_size:
+        print("WARNING: --burst-size is ignored in table mode: the "
+              "table's bytes column governs the payload (table v2; "
+              "--burst-size=%d)" % args.burst_size)
     print("Traffic table mode: --injectionrate is ignored; per-pair PIRs "
           "govern injection.")
 elif args.traffic_table:
@@ -730,12 +734,14 @@ if args.synthetic == "table" and args.table_scale != 1.0:
             if not line or line.startswith("#"):
                 continue
             fields = line.split()
-            if len(fields) in (3, 4):
+            if len(fields) in (3, 4, 5):
                 try:
                     src, dst = int(fields[0]), int(fields[1])
-                    if len(fields) == 4:
-                        # New format 'src dst rw pir': the 3rd column is
-                        # the transaction type, pir comes 4th.
+                    if len(fields) >= 4:
+                        # New format 'src dst rw pir [bytes]': the 3rd
+                        # column is the transaction type, pir comes 4th,
+                        # the optional 5th is the payload bytes (table
+                        # v2; unchanged by scaling).
                         rw = fields[2].upper()
                         if rw not in ("R", "W"):
                             fatal("--table-scale: %s:%d: transaction type "
@@ -746,11 +752,13 @@ if args.synthetic == "table" and args.table_scale != 1.0:
                         # Legacy 3-column 'src dst pir' means W.
                         pir = float(fields[2])
                         rw = "W"
+                    bytes_col = (" %d" % int(fields[4])) \
+                                 if len(fields) == 5 else ""
                 except ValueError:
                     src = None
                 else:
                     scaled_rows.append((src, dst, pir * args.table_scale,
-                                        rw))
+                                        rw, bytes_col))
                     src_sums[src] = src_sums.get(src, 0.0) + \
                         pir * args.table_scale
                     continue
@@ -758,12 +766,12 @@ if args.synthetic == "table" and args.table_scale != 1.0:
             if not scaled_rows and not any(c.isdigit() for c in line):
                 continue
             fatal("--table-scale: %s:%d: expected "
-                  "'src_id dst_id [R|W] pir' (or legacy "
+                  "'src_id dst_id [R|W] pir [bytes]' (or legacy "
                   "'src_id dst_id pir')" % (args.traffic_table, lineno))
     if not scaled_rows:
         fatal("--table-scale: table '%s' has no (src, dst, pir) entries."
               % args.traffic_table)
-    for src, dst, pir, _rw in scaled_rows:
+    for src, dst, pir, _rw, _b in scaled_rows:
         if pir > 1.0:
             fatal("--table-scale: pair (%d,%d) pir %.6f exceeds 1 after "
                   "scaling by %g." % (src, dst, pir, args.table_scale))
@@ -777,9 +785,9 @@ if args.synthetic == "table" and args.table_scale != 1.0:
     with open(scaled_path, "w") as sf:
         sf.write("# scaled from %s by --table-scale=%g\n"
                  % (args.traffic_table, args.table_scale))
-        sf.write("# src dst rw pir\n")
-        for src, dst, pir, rw in scaled_rows:
-            sf.write("%d %d %s %.6f\n" % (src, dst, rw, pir))
+        sf.write("# src dst rw pir [bytes]\n")
+        for src, dst, pir, rw, bytes_col in scaled_rows:
+            sf.write("%d %d %s %.6f%s\n" % (src, dst, rw, pir, bytes_col))
     print("Traffic table scaled by %g: %d pairs, max source pir sum "
           "%.4f (source %d); simulated table: %s"
           % (args.table_scale, len(scaled_rows), src_sums[worst_src],
