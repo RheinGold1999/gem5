@@ -33,6 +33,7 @@
 #define __MEM_RUBY_NETWORK_GARNET_0_INPUTUNIT_HH__
 
 #include <iostream>
+#include <map>
 #include <vector>
 
 #include "mem/ruby/common/Consumer.hh"
@@ -183,6 +184,36 @@ class InputUnit : public Consumer
         t.flits = flits;
     }
 
+    // ---- VC slot-sharing (vss): per-VC in-flight message contexts -----
+    // Under vc_slot_sharing a later message's head can arrive (and even
+    // be granted) BETWEEN this message's body flits on the same input
+    // VC -- the shared output VC upstream interleaves whole messages,
+    // which overwrites the single VC-level outport / outvc / trace
+    // cache.  Each in-flight message therefore keeps its own context,
+    // keyed by the flit's packet id: the head creates it at arrival
+    // (outport from route computation / trace hook, trace identity),
+    // the head's SA grant stamps the chosen outvc, body / tail flits
+    // consult their own context at arrival and at grant, and the
+    // tail's grant erases it.  A VC holds at most buffers_per_data_vc
+    // flits, so the live context count per VC is bounded by that.
+    struct VssCtx
+    {
+        int outport = -1;   // this message's output port at this router
+        int outvc = -1;     // out-VC chosen at this message's head grant
+        int rec = -1;       // trace identity this stream departs with
+        int dest = -1;      // departure destination router (trace)
+        int flits = 0;      // flits of this message seen at this unit
+    };
+
+    // Out-VC of the message that owns the top flit of VC `vc` (-1 while
+    // its head has not been granted yet).  Panics on a missing context:
+    // every flit's head must have arrived on this VC first (wire order).
+    int vssOutvc(int vc, int pkt);
+    // Record the head-grant out-VC choice into the message's context.
+    void vssStampOutvc(int vc, int pkt, int outvc);
+    // Drop the context at the tail's grant (message leaves this router).
+    void vssErase(int vc, int pkt);
+
     // ---- router_in_network: in-router multicast admission -----------------
     // A head flit whose plan fan-out has copies is admitted into the shared
     // fork buffer BEFORE it is consumed: a rejected admission leaves it in
@@ -237,6 +268,9 @@ class InputUnit : public Consumer
 
     // Per-VC trace-replay state (rec >= 0 marks a trace stream)
     std::vector<TraceVc> m_trace_vc;
+
+    // VC slot-sharing: per-VC in-flight message contexts (see VssCtx)
+    std::vector<std::map<int, VssCtx>> m_vss_ctx;
 
     // Statistical variables
     std::vector<double> m_num_buffer_writes;

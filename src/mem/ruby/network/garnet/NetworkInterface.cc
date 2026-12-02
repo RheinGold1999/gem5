@@ -367,23 +367,31 @@ NetworkInterface::wakeup()
 
     scheduleOutputLink();
 
-    // flit-datagram door accounting (flit level): admission into the
-    // door FIFO is credit-unconstrained, so the message-level counters
-    // above would read 100% XFER and hide the real backpressure.
-    // XFER = a flit left the Local link this cycle; BUSY = flits queued
-    // but credit-blocked (the true door backpressure); IDLE = the door
-    // FIFO is empty.  m_dgram_sent_mask is set by scheduleOutputPort.
-    if (Network::getFlitDatagram()) {
+    // flit-datagram / VC slot-sharing door accounting (flit level):
+    // admission into the door FIFO is credit-unconstrained, so the
+    // message-level counters above would read 100% XFER and hide the
+    // real backpressure.  XFER = a flit left the Local link this cycle;
+    // BUSY = flits queued but credit-blocked (the true door
+    // backpressure); IDLE = the door FIFO is empty.  m_dgram_sent_mask
+    // is set by scheduleOutputPort.  (datagram: vcs_per_vnet == 1 so
+    // the vnet has one FIFO; slot-sharing: any VC of the vnet may hold
+    // queued flits.)
+    if (Network::getFlitDatagram() || Network::getVcSlotSharing()) {
         for (int vnet = 0; vnet < inNode_ptr.size(); ++vnet) {
             if (inNode_ptr[vnet] == nullptr)
                 continue;
-            const int vc = vnet * m_vc_per_vnet;
-            if (m_dgram_sent_mask & (1u << vnet))
+            if (m_dgram_sent_mask & (1u << vnet)) {
                 m_src_xfer[vnet]++;
-            else if (niOutVcs[vc].getSize() > 0)
-                m_src_busy[vnet]++;
-            else
-                m_src_idle[vnet]++;
+            } else {
+                bool any_queued = false;
+                for (int i = 0; i < m_vc_per_vnet && !any_queued; i++)
+                    any_queued =
+                        niOutVcs[vnet*m_vc_per_vnet + i].getSize() > 0;
+                if (any_queued)
+                    m_src_busy[vnet]++;
+                else
+                    m_src_idle[vnet]++;
+            }
         }
         m_dgram_sent_mask = 0;
     }
@@ -702,15 +710,18 @@ NetworkInterface::flitisizeMessage(MsgPtr msg_ptr, int vnet)
         }
 
         m_ni_out_vcs_enqueue_time[vc] = curTick();
-        // flit-datagram: the door VC is a shared, credit-gated FIFO.
-        // Admission must depend on downstream buffer space only (the
-        // credit check in scheduleOutputPort), never on the
-        // one-unacked-message ACTIVE/IDLE handshake -- with it a
+        // flit-datagram / VC slot-sharing: the door VC is a shared,
+        // credit-gated FIFO.  Admission must depend on downstream buffer
+        // space only (the credit check in scheduleOutputPort), never on
+        // the one-unacked-message ACTIVE/IDLE handshake -- with it a
         // single-flit message serializes the door to one message per
         // free-signal round trip.  Keep the out-VC IDLE so calculateVC
         // always admits; the per-flit free signals then only refresh
         // credits (and the state, harmlessly).
-        if (!Network::getFlitDatagram())
+        // slot-sharing keeps per-message VC continuity: every flit of
+        // THIS message rides the picked VC in FIFO order; the next
+        // message may be appended behind it in the same FIFO.
+        if (!Network::getFlitDatagram() && !Network::getVcSlotSharing())
             outVcState[vc].setState(ACTIVE_, curTick());
     }
     return true ;
@@ -728,6 +739,21 @@ NetworkInterface::calculateVC(int vnet, bool trace)
     // 'trace' no longer implies a class restriction; kept in the signature
     // because callers pass it and future policy may key on it again.
     (void)trace;
+
+    // AIGCIC_NOC VC slot-sharing: every VC of the vnet is a shared,
+    // credit-gated FIFO.  The door admits on FIFO capacity -- the whole
+    // message rides the round-robin pick (per-message VC continuity),
+    // and the credit check at send time handles the backpressure.  Same
+    // space-driven semantics as flit-datagram, but message-granular.
+    if (Network::getVcSlotSharing()) {
+        int delta = m_vc_allocator[vnet];
+        m_vc_allocator[vnet]++;
+        if (m_vc_allocator[vnet] == m_vc_per_vnet)
+            m_vc_allocator[vnet] = 0;
+        vc_busy_counter[vnet] = 0;
+        return ((vnet*m_vc_per_vnet) + delta);
+    }
+
     for (int i = 0; i < m_vc_per_vnet; i++) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;
@@ -796,7 +822,8 @@ NetworkInterface::scheduleOutputPort(OutputPort *oPort)
                // Scheduling the flit
                scheduleFlit(t_flit);
 
-               if (Network::getFlitDatagram())
+               if (Network::getFlitDatagram() ||
+                   Network::getVcSlotSharing())
                    m_dgram_sent_mask |= (1u << t_vnet);
 
                if (t_flit->is_msg_tail()) {

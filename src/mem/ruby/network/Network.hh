@@ -110,6 +110,17 @@ class Network : public ClockedObject
     // behavior applies.
     static bool getFlitDatagram() { return m_flit_datagram; }
 
+    // AIGCIC_NOC: VC slot-sharing mode (wormhole with shared VC buffers).
+    // Per-message VC continuity is preserved end-to-end -- the NI appends
+    // every flit of a message to the one out-VC FIFO it picked for it, and
+    // a router head flit allocates the out-VC that its body/tail keep --
+    // but a VC buffer's slots may be shared by several in-flight messages:
+    // the NI door admits on FIFO capacity (no one-unacked-message IDLE
+    // handshake) and a router head allocates an out-VC on credit
+    // availability (no one-message-per-VC ACTIVE/IDLE gate).  When false
+    // (default) stock wormhole applies.
+    static bool getVcSlotSharing() { return m_vc_slot_sharing; }
+
     // returns the queue requested for the given component
     void setToNetQueue(NodeID global_id, bool ordered, int netNumber,
                                std::string vnet_type, MessageBuffer *b);
@@ -182,6 +193,7 @@ class Network : public ClockedObject
     static uint32_t m_data_msg_size;
     static bool m_data_header_flit;
     static bool m_flit_datagram;
+    static bool m_vc_slot_sharing;
 
     // vector of queues from the components
     std::vector<std::vector<MessageBuffer*> > m_toNetQueues;

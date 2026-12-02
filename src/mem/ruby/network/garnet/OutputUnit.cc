@@ -89,11 +89,12 @@ OutputUnit::increment_credit(int out_vc)
 bool
 OutputUnit::has_credit(int out_vc)
 {
-    // AIGCIC_NOC flit-datagram: the vnet's single out-VC is a shared
-    // credit-gated channel — the per-packet ACTIVE/IDLE allocation
-    // state machine is bypassed, so the state (IDLE between the
-    // per-flit free signals) says nothing about credit availability.
-    if (!Network::getFlitDatagram())
+    // AIGCIC_NOC flit-datagram / VC slot-sharing: the ACTIVE/IDLE state is
+    // bypassed (datagram: the state is advisory between per-flit free
+    // signals; slot-sharing: a previous message's free signal can mark the
+    // VC IDLE while the current message is mid-flight on it), so the
+    // state says nothing about credit availability.
+    if (!Network::getFlitDatagram() && !Network::getVcSlotSharing())
         assert(outVcState[out_vc].isInState(ACTIVE_, curTick()));
     return outVcState[out_vc].has_credit();
 }
@@ -163,6 +164,43 @@ OutputUnit::select_free_vc(int vnet)
     }
 
     return -1;
+}
+
+// AIGCIC_NOC VC slot-sharing: a head flit allocates an out-VC on credit
+// availability -- any VC of the vnet whose downstream buffer has a free
+// slot (the ACTIVE/IDLE one-message-per-VC gate is what slot-sharing
+// removes).  Picks the VC with the MOST credits so concurrent messages
+// spread across the vnet's VCs; ties go to the lowest index (kept
+// deterministic).  The state is set ACTIVE purely for bookkeeping -- it
+// is advisory in this mode (a previous message's free signal may mark it
+// IDLE again mid-flight).
+bool
+OutputUnit::has_credit_vc(int vnet)
+{
+    int vc_base = vnet*m_vc_per_vnet;
+    for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
+        if (outVcState[vc].has_credit())
+            return true;
+    }
+    return false;
+}
+
+int
+OutputUnit::select_vc_with_credit(int vnet)
+{
+    int vc_base = vnet*m_vc_per_vnet;
+    int best = -1;
+    int best_credit = 0;
+    for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
+        int c = outVcState[vc].get_credit_count();
+        if (c > best_credit) {
+            best = vc;
+            best_credit = c;
+        }
+    }
+    if (best != -1)
+        outVcState[best].setState(ACTIVE_, curTick());
+    return best;
 }
 
 // Class-restricted variant: class 0 = even offsets, class 1 = odd offsets

@@ -58,6 +58,7 @@ uint32_t Network::m_control_msg_size;
 uint32_t Network::m_data_msg_size;
 bool Network::m_data_header_flit;
 bool Network::m_flit_datagram;
+bool Network::m_vc_slot_sharing;
 
 Network::Network(const Params &p)
     : ClockedObject(p)
@@ -80,6 +81,10 @@ Network::Network(const Params &p)
     // AIGCIC_NOC opt-in: single-flit (datagram) arbitration granularity.
     // Off by default (stock wormhole).
     m_flit_datagram = p.flit_datagram;
+
+    // AIGCIC_NOC opt-in: wormhole with shared VC buffer slots (per-message
+    // VC continuity kept).  Off by default (stock wormhole).
+    m_vc_slot_sharing = p.vc_slot_sharing;
 
     m_ruby_system = p.ruby_system;
     m_ruby_system->registerNetwork(this);

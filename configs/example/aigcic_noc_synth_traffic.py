@@ -463,6 +463,33 @@ parser.add_argument(
 )
 
 parser.add_argument(
+    "--vc-slot-sharing",
+    dest="vc_slot_sharing",
+    action="store_true",
+    default=None,
+    help="Wormhole arbitration with SHARED VC buffer slots, per-message "
+         "VC continuity kept: the NI door admits a message whenever the "
+         "out-VC FIFO can accept it and every flit of the message then "
+         "rides that one out-VC; a router head flit allocates an out-VC "
+         "on credit availability (any VC of the vnet with a free slot, "
+         "most credits first) and its body/tail keep it. Several "
+         "messages may be in flight on one VC simultaneously, but each "
+         "stays a contiguous in-order stream on its VC. Removes the "
+         "free-signal round-trip serialization of stock wormhole while "
+         "keeping message-granular (not per-flit) arbitration -- the "
+         "control experiment between --no-flit-datagram (stock) and the "
+         "default flit-datagram. Mutually exclusive with "
+         "--flit-datagram (an explicit --vc-slot-sharing turns the "
+         "datagram default off); works with any --vcs-per-vnet.",
+)
+parser.add_argument(
+    "--no-vc-slot-sharing",
+    dest="vc_slot_sharing",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+
+parser.add_argument(
     "--open-loop",
     action="store_true",
     default=None,
@@ -613,6 +640,27 @@ if args.topology == "Mesh_XY_3ch":
               "configuration: the fork/reduction engines' fan-out branch "
               "port pick (Router::traceOutportForNext) is not "
               "channel-aware.")
+
+# VC slot-sharing (2025-12-02): explicit request wins over the
+# flit-datagram default; both explicitly set is fatal. The mode keeps
+# message-granular arbitration (per-message out-VC continuity end to
+# end) and only removes the one-message-per-VC occupancy gates (NI door
+# ACTIVE handshake, router head free-VC gate).
+if args.vc_slot_sharing and args.flit_datagram is None:
+    args.flit_datagram = False
+    print("Flit-datagram default yields to the explicit --vc-slot-sharing "
+          "request: wormhole arbitration with shared VC buffers in "
+          "effect.")
+if args.vc_slot_sharing and args.flit_datagram:
+    fatal("--vc-slot-sharing and --flit-datagram are mutually exclusive: "
+          "slot-sharing arbitrates per message on per-message VCs, "
+          "datagram arbitrates every flit independently.")
+if args.vc_slot_sharing and (args.enable_multicast or
+                             args.enable_reduction):
+    fatal("--vc-slot-sharing requires the in-router engines off: "
+          "--enable-multicast / --enable-reduction assume exclusive "
+          "one-record-per-VC wormhole streams, while slot-sharing lets "
+          "several messages share a VC buffer.")
 
 # Flit-datagram default (2025-12-01): ON for every mode. Explicit user
 # flags always win; the default steps aside only for the in-router
@@ -1100,6 +1148,8 @@ system.ruby.clk_domain = SrcClockDomain(
 system.ruby.network.data_msg_size = args.data_msg_size
 system.ruby.network.data_header_flit = args.data_header_flit
 system.ruby.network.flit_datagram = args.flit_datagram
+system.ruby.network.vc_slot_sharing = (
+    True if args.vc_slot_sharing else False)
 
 # Trace replay: wire the plan into the network and create the global
 # scheduler (created after the network so its init() sees the loaded plan).

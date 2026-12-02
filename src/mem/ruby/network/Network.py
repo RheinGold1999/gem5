@@ -90,3 +90,19 @@ class RubyNetwork(ClockedObject):
         "framing (the NI reassembles message completion from the flit "
         "count). Default False keeps stock wormhole behavior.",
     )
+
+    vc_slot_sharing = Param.Bool(
+        False,
+        "Wormhole mode with SHARED VC buffer slots (per-message VC "
+        "continuity preserved): the NI door admits a message whenever the "
+        "out-VC FIFO can accept it (no one-unacked-message-per-VC "
+        "ACTIVE/IDLE handshake) and every flit of the message then rides "
+        "that one out-VC; a router head flit allocates an out-VC on credit "
+        "availability (any VC of the vnet with a free slot, most-credits "
+        "first) and its body/tail keep it.  Several messages may therefore "
+        "be in flight on one VC simultaneously, but each message stays a "
+        "contiguous in-order stream on its VC.  Removes the free-signal "
+        "round-trip serialization of stock wormhole while keeping "
+        "message-level (not per-flit) arbitration. Default False keeps "
+        "stock wormhole behavior.",
+    )

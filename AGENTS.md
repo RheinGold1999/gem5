@@ -113,6 +113,44 @@ Everything outside the network is intentionally ideal or minimal:
   the door pipelines). The pre-fix numbers ("dgh 4.45× dg", "+48% at
   128 B") were door artifacts of the one-unacked-message-per-RTT
   admission and are historical.
+* **VC slot-sharing** (`--vc-slot-sharing`, `RubyNetwork.vc_slot_sharing`,
+  default off, mutually exclusive with `--flit-datagram` and with the
+  in-router engines; composes with trace replay and the AI tables):
+  wormhole-typed arbitration with SHARED VC buffer slots and per-message
+  VC continuity — the discriminating control between "slot sharing"
+  and datagram's per-flit statistical multiplexing. NI door
+  (`calculateVC`): admits whenever the round-robin VC of the vnet can
+  accept (no IDLE gate; the door watchdog is disarmed); every flit of a
+  message rides the ONE out-VC the NI picked (contiguous block in
+  `niOutVcs[vc]`). Router: a head allocates an out-VC on credit
+  availability (`OutputUnit::select_vc_with_credit`, any VC of the
+  vnet with a free slot, most credits first) and its body/tail keep it
+  (`InputUnit` per-VC per-message context `m_vss_ctx[vc][packet_id]`:
+  head arrival records outport/trace identity, the head's SA grant
+  stamps the outvc, body/tail arrivals re-stamp route + outport from
+  the context, the tail's grant erases it — a later message's head can
+  be interleaved between this message's body flits by the shared
+  output VC upstream, so the VC-level caches are NEVER read under
+  vss); the input VC stays ACTIVE forever (the tail-grant
+  `set_vc_idle` is skipped — another message's flits may still be on
+  the wire; IDLE is unused: allocation is credit-driven) and the
+  free-signal credit stays advisory upstream. Deadlock-free by the
+  same argument as datagram (a flit holds one slot; within a VC the
+  per-message streams are FIFO). Both continuity requirements verified
+  on a 470-packet 16-flit-burst RubyNetwork trace (every message leaves
+  each router on ONE out-VC; the NI emits each message on ONE out-VC;
+  per-VC grant order = flit order). Validated: dg/wh paths bit-identical
+  with the flag off (trace s1-a `cmp`-identical, exit 2401000); 4 trace
+  windows under vss reconcile A–F+G PASS + per-link EXACT (makespans
+  2394k/2058k/6591k/6064k vs dg 2401k/2063k/6481k/5949k — s1 ≈ dg,
+  s4 +1.7–1.9% slower: dense multi-flit overlaps are where per-flit
+  multiplexing pays); synthetic 10k open-loop matrix (vss at vcs=2):
+  UR noc 62813 ≈ dg 61455 (wh2 39362), UR 3ch 126260 ≈ dg 123357
+  (wh2 41308), NB noc 181731 vs dg 191443 (wh2 55574), NB 3ch 207025
+  vs dg 204456 (wh2 101803) — **slot sharing alone captures ~all of
+  the datagram gain on single-flit traffic (UR +60–206% over wh2,
+  within ±5% of dg on all four cells)**; per-flit statistical
+  multiplexing only matters for overlapped multi-flit streams.
 * **Burst transactions** (`--burst-size=<bytes>`, default 0 = off): a
   NoC-level burst stamped on every synthetic request. Verified flit
   counts at B=2048/128 B flits: write PUTX 16, WB_ACK 1, read GETX 1,

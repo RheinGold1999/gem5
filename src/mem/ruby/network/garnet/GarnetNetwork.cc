@@ -197,6 +197,14 @@ GarnetNetwork::init()
              "%s: flit_datagram is not supported together with "
              "serializing/deserializing network bridges", name());
 
+    // AIGCIC_NOC: VC slot-sharing lets several messages share one VC
+    // buffer; a bridge's width conversion re-frames per-message streams
+    // off the payload bytes and assumes the stock one-message-per-VC VC
+    // framing in between.
+    fatal_if(!m_networkbridges.empty() && getVcSlotSharing(),
+             "%s: vc_slot_sharing is not supported together with "
+             "serializing/deserializing network bridges", name());
+
     // AIGCIC_NOC flit-datagram: the mode is defined on a single shared
     // (credit-gated) out-VC per vnet — the per-flit out-VC allocation
     // machinery is bypassed entirely, so more than one VC per vnet has

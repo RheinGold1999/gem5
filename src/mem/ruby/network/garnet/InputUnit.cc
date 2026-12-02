@@ -52,6 +52,7 @@ InputUnit::InputUnit(int id, PortDirection direction, Router *router)
     m_num_buffer_reads.resize(m_num_vcs/m_vc_per_vnet);
     m_num_buffer_writes.resize(m_num_vcs/m_vc_per_vnet);
     m_trace_vc.resize(m_num_vcs);
+    m_vss_ctx.resize(m_num_vcs);
     m_mc_plan.resize(m_num_vcs);
     m_mc_packet.assign(m_num_vcs, -1);
     m_mc_flits.assign(m_num_vcs, 0);
@@ -425,7 +426,15 @@ InputUnit::wakeup()
                 // still in the buffer.  Each flit is its own packet here,
                 // so refresh the VC's arrival time and let it carry its
                 // own route.
-                panic_if(!Network::getFlitDatagram(),
+                // VC slot-sharing mode: same situation with wormhole-typed
+                // flits -- the next message's head follows this message's
+                // tail on the same VC, and the tail may still be buffered
+                // (or even ungranted) when the head arrives.  The head
+                // refreshes the VC's arrival time and overwrites the
+                // VC-level outport / trace identity with ITS message's
+                // values (per-flit state makes that safe).
+                panic_if(!(Network::getFlitDatagram() ||
+                           Network::getVcSlotSharing()),
                          "Router[%d]: head flit arrived on active VC %d",
                          m_router->get_id(), vc);
                 set_vc_active(vc, curTick());
@@ -515,17 +524,59 @@ InputUnit::wakeup()
                 // next buffered flit's consume overwrites.
                 t_flit->set_outport(outport);
             }
+
+            if (Network::getVcSlotSharing()) {
+                // VC slot-sharing: record THIS message's context on the
+                // input VC, keyed by packet id.  A later message's head
+                // can arrive (and overwrite the VC-level caches) between
+                // this message's body flits -- every flit of this message
+                // then reads its own context instead.  The values just
+                // written by THIS head are copied here, in the same
+                // wakeup, so they are guaranteed to be our own.
+                VssCtx &c = m_vss_ctx[vc][t_flit->getPacketID()];
+                c.outport = virtualChannels[vc].get_outport();
+                c.outvc = -1;
+                c.rec = m_trace_vc[vc].rec;
+                c.dest = m_trace_vc[vc].dest;
+                c.flits = 1;
+            }
         } else {
             assert(virtualChannels[vc].get_state() == ACTIVE_);
             // body/tail of a trace stream always carry the input VC's
             // current identity and destination (the head may already have
-            // been rewritten at this router while the body was in flight)
-            if (trace && m_trace_vc[vc].rec >= 0) {
+            // been rewritten at this router while the body was in flight).
+            // Under VC slot-sharing the VC-level identity may already
+            // belong to a LATER message -- the per-message context is
+            // authoritative there.
+            if (trace && !Network::getVcSlotSharing() &&
+                m_trace_vc[vc].rec >= 0) {
                 RouteInfo route = t_flit->get_route();
                 route.trace_id = m_trace_vc[vc].rec;
                 route.dest_router = m_trace_vc[vc].dest;
                 t_flit->set_route(route);
                 m_trace_vc[vc].flits++;
+            }
+            // AIGCIC_NOC VC slot-sharing: read THIS flit's own message
+            // context (keyed by packet id).  The VC-level outport /
+            // trace-identity caches may already belong to a LATER message
+            // whose head was interleaved between this message's body
+            // flits by the shared output VC upstream -- only the
+            // per-message context is safe.
+            if (Network::getVcSlotSharing()) {
+                auto it = m_vss_ctx[vc].find(t_flit->getPacketID());
+                panic_if(it == m_vss_ctx[vc].end(),
+                         "Router[%d]: body flit of packet %d arrived with "
+                         "no slot-sharing context on VC %d",
+                         m_router->get_id(), t_flit->getPacketID(), vc);
+                VssCtx &c = it->second;
+                if (trace && c.rec >= 0) {
+                    RouteInfo route = t_flit->get_route();
+                    route.trace_id = c.rec;
+                    route.dest_router = c.dest;
+                    t_flit->set_route(route);
+                }
+                c.flits++;
+                t_flit->set_outport(c.outport);
             }
         }
 
@@ -566,7 +617,10 @@ InputUnit::wakeup()
             // record stay in order end-to-end: FIFO VCs + deterministic
             // per-leg routes).
             const int delivered = Network::getFlitDatagram() ?
-                (int)t_flit->get_id() + 1 : m_trace_vc[vc].flits;
+                (int)t_flit->get_id() + 1 :
+                (Network::getVcSlotSharing() ?
+                    m_vss_ctx[vc].at(t_flit->getPacketID()).flits :
+                    m_trace_vc[vc].flits);
             panic_if(delivered !=
                          m_router->traceExpectedFlits(tid),
                      "Router[%d]: burst of rec %d delivered %d flits, "
@@ -579,6 +633,32 @@ InputUnit::wakeup()
             m_router->schedule_wakeup(Cycles(1));
         }
     }
+}
+
+// ---- VC slot-sharing: per-message context accessors ------------------
+// See InputUnit.hh (struct VssCtx) for the ownership protocol: the head's
+// arrival creates the context, the head's SA grant stamps the out-VC,
+// body / tail arrivals consult it, and the tail's grant erases it.
+int
+InputUnit::vssOutvc(int vc, int pkt)
+{
+    auto it = m_vss_ctx[vc].find(pkt);
+    panic_if(it == m_vss_ctx[vc].end(),
+             "Router[%d]: packet %d has no slot-sharing context on VC %d",
+             m_router->get_id(), pkt, vc);
+    return it->second.outvc;
+}
+
+void
+InputUnit::vssStampOutvc(int vc, int pkt, int outvc)
+{
+    m_vss_ctx[vc][pkt].outvc = outvc;
+}
+
+void
+InputUnit::vssErase(int vc, int pkt)
+{
+    m_vss_ctx[vc].erase(pkt);
 }
 
 // Send a credit back to upstream router for this VC.
