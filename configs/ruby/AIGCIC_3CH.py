@@ -61,6 +61,12 @@ def create_system(
     if buildEnv["PROTOCOL"] != "AIGCIC_3CH":
         panic("This script requires the AIGCIC_3CH protocol to be built.")
 
+    # --open-loop (driver injection-test integrity mode): raise the
+    # in-flight budget so the tester's offered rate is never throttled;
+    # the sequencer fatals instead of returning BufferFull if the cap
+    # is ever hit. getattr guards callers without the option.
+    open_loop = getattr(options, "open_loop", False)
+
     cpu_sequencers = []
 
     #
@@ -99,8 +105,10 @@ def create_system(
             clk_domain=clk_domain,
             ruby_system=ruby_system,
             # one TBE per in-flight miss; must be >= sequencer
-            # max_outstanding_requests, else the TBE table overflows
-            number_of_TBEs=512,
+            # max_outstanding_requests, else the TBE table overflows.
+            # --open-loop raises both to 1e6 (unbounded in-flight at
+            # deep saturation is bounded by the run window).
+            number_of_TBEs=(1000000 if open_loop else 512),
         )
 
         cpu_seq = RubySequencer(
@@ -112,7 +120,11 @@ def create_system(
             # bottleneck (raising it to 512 left throughput unchanged;
             # the wall is DRAM bus bandwidth once VCs >= 2). 256 gives
             # headroom without the queue bloat seen at 512.
-            max_outstanding_requests=256,
+            # --open-loop (injection-rate testing) lifts it to 1e6: the
+            # offered rate must never be throttled, and a hit on the
+            # cap becomes a fatal (Sequencer::makeRequest).
+            max_outstanding_requests=(1000000 if open_loop else 256),
+            open_loop=open_loop,
         )
 
         l1_cntrl.sequencer = cpu_seq

@@ -249,6 +249,22 @@ million.
   **Never** use `configs/example/ruby_random_test.py` — it verifies data
   correctness and is fundamentally incompatible with the no-coherence
   protocol (panic on stale reads is expected, not a bug).
+* Injection-rate sweeps must use `--open-loop` (requires `--l1d_assoc=256`,
+  enforced fatal): it raises sequencer outstanding + controller/dir TBE caps
+  to 1e6 so the tester's offered rate is never throttled, and turns any hit
+  on the cap into a fatal (`Sequencer::makeRequest`) instead of silent
+  closed-loop backpressure — otherwise a saturation sweep measures the
+  closed loop, not the NoC. The assoc gate exists because at assoc=2
+  in-flight reads (IS lines) set-conflict and the Replacement z_stall
+  head-of-line blocks the mandatory queue (~386 cyc/msg at saturation,
+  queue depth ~100; assoc=256 reduces it to ~11) — upstream 'pending'
+  that open-loop must not have. Below the knee open- and closed-loop
+  agree (tx 64,937 vs 64,975 at rate 0.3, 10k cycles); above it NOC
+  queues excess in mandQ and 3CH in-network, both bounded only by the
+  window, so bound `--sim-cycles` when sweeping past the knee. Default
+  (closed-loop) runs intentionally measure the 256-outstanding closed
+  system. Trace replay rejects the flag (scheduler-paced, closed-loop
+  by construction).
 * SLICC gotcha: a transition can be triggered from several `in_port`s,
   and a pop action is bound to one specific buffer. Sharing one event
   across buffers pops the wrong queue — duplicate events/actions per

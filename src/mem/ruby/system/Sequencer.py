@@ -96,6 +96,12 @@ class RubySequencer(RubyPort):
     max_outstanding_requests = Param.Int(
         16, "max requests (incl. prefetches) outstanding"
     )
+    open_loop = Param.Bool(
+        False,
+        "injection-test integrity mode: fatal instead of returning "
+        "BufferFull when the outstanding cap is reached (the tester's "
+        "offered rate must never be throttled)",
+    )
     deadlock_threshold = Param.Cycles(
         500000,
         "max outstanding cycles for a request "

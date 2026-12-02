@@ -257,6 +257,11 @@ class Sequencer : public RubyPort
   private:
     int m_max_outstanding_requests;
 
+    // Injection-test integrity mode (driver --open-loop): the tester's
+    // offered rate must never be throttled, so hitting the outstanding
+    // cap is a methodology violation -> fatal instead of BufferFull.
+    bool m_open_loop;
+
     int m_num_pending_invs;
 
     PacketPtr m_cache_inv_pkt;

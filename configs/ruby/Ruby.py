@@ -405,8 +405,14 @@ def create_directories(options, bootmem, ruby_system, system):
         dir_cntrl.ruby_system = ruby_system
         # one TBE per in-flight memory access; the dir aggregates requests
         # from all L1s, so size it generously instead of the 256 default
-        # (AIGCIC_NOC runs the sequencers with 512 outstanding each)
-        dir_cntrl.number_of_TBEs = 16384
+        # (AIGCIC_NOC runs the sequencers with 512 outstanding each).
+        # --open-loop (injection-rate testing) raises the sequencer caps
+        # to 1e6: the dir TBE table must scale with it, else the overflow
+        # assert fires once deep-saturation in-flight demand exceeds
+        # 16384 per dir. getattr guards legacy drivers (no --open-loop).
+        dir_cntrl.number_of_TBEs = (
+            1000000 if getattr(options, "open_loop", False) else 16384
+        )
 
         exec("ruby_system.dir_cntrl%d = dir_cntrl" % i)
         dir_cntrl_nodes.append(dir_cntrl)

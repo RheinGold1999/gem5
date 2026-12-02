@@ -463,6 +463,24 @@ parser.add_argument(
 )
 
 parser.add_argument(
+    "--open-loop",
+    action="store_true",
+    default=False,
+    help="Injection-rate-test integrity mode (synthetic traffic only): "
+         "raises sequencer outstanding + controller TBE caps to 1e6 so "
+         "the tester's offered rate is never throttled, and makes any "
+         "upstream block a fatal error instead of silent backpressure "
+         "(a hit on the outstanding cap fatals in Sequencer::makeRequest; "
+         "a low-associativity L1 whose in-flight reads set-conflict and "
+         "head-of-line stall the mandatory queue is rejected up front). "
+         "Requires --l1d_assoc>=256 (measured: assoc=2 adds ~386 cyc/msg "
+         "of .sm-side upstream stall at saturation; assoc=256 reduces it "
+         "to ~11). Keep --sim-cycles bounded when sweeping above the "
+         "saturation knee: excess offered load queues without bound "
+         "(memory grows with the window).",
+)
+
+parser.add_argument(
     "--num-active-columns",
     type=int,
     default=0,
@@ -893,6 +911,29 @@ def check_address_encoding(args):
             working_set // 1024,
         )
 
+
+if args.open_loop:
+    if args.synthetic == "trace":
+        fatal(
+            "--open-loop is for synthetic injection-rate testing only; "
+            "trace replay is scheduler-paced and its closed-loop "
+            "semantics is part of the measurement."
+        )
+    if args.l1d_assoc < 256:
+        fatal(
+            "--open-loop requires --l1d_assoc>=256: with low "
+            "associativity, in-flight reads (IS lines) set-conflict in "
+            "the L1 and the Replacement z_stall head-of-line blocks the "
+            "mandatory queue -- exactly the upstream 'pending' this mode "
+            "exists to prevent (measured at assoc=2: ~386 cyc/msg "
+            "average stall, queue depth 96-117; assoc=256: ~11 cyc/msg)."
+        )
+    print(
+        "Open-loop injection: outstanding/TBE caps raised to 1e6; any "
+        "upstream block (outstanding cap hit) is fatal. Bound "
+        "--sim-cycles above the saturation knee -- queues grow with "
+        "the window."
+    )
 
 if args.reduction_tree_from_plan:
     if args.reduction_tree_config:

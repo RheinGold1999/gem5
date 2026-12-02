@@ -72,6 +72,7 @@ Sequencer::Sequencer(const Params &p)
 
     m_dataCache_ptr = p.dcache;
     m_max_outstanding_requests = p.max_outstanding_requests;
+    m_open_loop = p.open_loop;
     m_deadlock_threshold = p.deadlock_threshold;
 
     m_coreId = p.coreid; // for tracking the two CorePair sequencers
@@ -955,6 +956,13 @@ Sequencer::makeRequest(PacketPtr pkt)
     // the same cycle they are issued. They cannot be retried.
     if ((m_outstanding_count >= m_max_outstanding_requests) &&
         !pkt->req->isHTMAbort()) {
+        fatal_if(
+            m_open_loop,
+            "%s: open-loop injection violated: outstanding cap (%d) "
+            "reached -- the tester would be throttled and the results "
+            "misleading. The window ran past the valid open-loop regime; "
+            "shorten --sim-cycles or lower the injection rate.\n",
+            name(), m_max_outstanding_requests);
         return RequestStatus_BufferFull;
     }
 
