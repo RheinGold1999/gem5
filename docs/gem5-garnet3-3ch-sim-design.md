@@ -385,6 +385,43 @@ C3(8-flit buffer 敏感性)/C4(2-stage edge)→ E4 HOL 实验(WIDE 通道混
 W+R vs 纯 R)→ reads 模式(P3,GETX 占 RD_REQ 通道)→ 报告。
 (C2 的 dg/wh × UR/NB × 3ch-vs-NOC 列已在 §11.5 取齐。)
 
+
+### 11.6 开环(默认)刷新:200k 周期 C2 矩阵(2025-12-02)
+
+`--open-loop --l1d_assoc=256` 成为合成流量默认后(提交 `2ac42e71bf`)
+重跑 200k 周期矩阵(`log/aigcic_noc/3ch_ol200k/`,inj=0.99,读写 20/80,
+24 active 节点,完成事务数;closed = 之前 3ch_eval200k 闭环列):
+
+| mode | pattern | NOC closed | NOC open | 3CH closed | 3CH open | 3CH vs NOC closed | open |
+|---|---|---|---|---|---|---|---|
+| dg | UR | 1279998 | 1288131 | 2512085 | 2403073 | +96.3% | +86.6% |
+| dg | NB | 3769934 | 3792491 | 4092536 | 4094339 | +8.6% | +8.0% |
+| wh2 | UR | 781545 | 796063 | 844463 | 816417 | +8.1% | +2.6% |
+| wh2 | NB | 1063643 | 1091573 | 1344962 | **2043550** | +26.4% | **+87.2%** |
+| wh1 | UR | 344203 | 349942 | 365244 | 356550 | +6.1% | +1.9% |
+| wh1 | NB | 531999 | 550222 | 673026 | **1003376** | +26.5% | **+82.4%** |
+
+读法:
+
+- **wh NB 的 3CH 优势被闭环 256-outstanding 上限系统性低估**。Little
+  定律:闭环吞吐 ≤ 256/RTT;3CH wh NB 的 WB_ACK 在 dir 出口门积压
+  (wormhole VC 钉死,闭环实测 DirOutQ 峰值 779 msgs)拉高 RTT,把
+  3CH 卡在 0.28 tx/cyc/node;开环去掉上限后 0.426(+87%)。NOC 两边
+  都是 ~0.227 —— 它的单响应 vnet fabric/门已经在 256/RTT 之下,上限
+  从来不是它的绑定约束。**结论:方案对比必须在两种注入模型下都报告**,
+  闭环数字回答"给定 256 深流水线能拿到多少",开环数字回答"fabric 饱和
+  接受率"。
+- **dg UR 方向相反**:开环 3CH 0.501 < 闭环 0.523(-4.3%)。闭环的
+  256 窗口对 dg 相当于窗口式流控,削峰降低了网内统计复用的自干扰;
+  开环无节制倾倒使网内积压(百万级 flit)反而略降 goodput。NOC dg UR
+  两边一致(0.267/0.268,fabric credit 环本来就是绑定约束)。
+- 开环在途驻留:outstanding_max 每 sequencer 126k–187k(停在 mandQ,
+  如设计);dir in-flight max 全场景 ≤ 4(理想 DRAM 下 dir 从不是
+  瓶颈)。
+- trace 8 运行(4 窗 × 2 fabric)events 与 uack 基线**逐位一致**
+  (open-loop 对 trace 自动关闭,assoc 对纯写窗口无关)——trace 参考
+  数字继续有效。
+
 ### 11.5 Option b(本地口分通道)+ 深度等平后的 C2 矩阵(2025-12-01)
 
 **实现**:见 §11.1 表(option b 行)。结构验证:192 条 ext_links
