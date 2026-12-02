@@ -418,6 +418,45 @@ W+R vs 纯 R)→ reads 模式(P3,GETX 占 RD_REQ 通道)→ 报告。
 - 开环在途驻留:outstanding_max 每 sequencer 126k–187k(停在 mandQ,
   如设计);dir in-flight max 全场景 ≤ 4(理想 DRAM 下 dir 从不是
   瓶颈)。
+
+### 11.7 AI 表负载:v2 canonical 载荷 200k 周期对比(2025-12-02)
+
+表 v2(提交 `0f84c229a2`:每流 `bytes` 列,W 突发激励侧拆行、R 突发
+单 GETX + DataLength=bytes 应答)落地后,用 9 张 canonical 表跑
+NOC vs 3CH(`log/aigcic_noc/3ch_tbl/`,默认 open-loop + dg + vcs1,
+200k 周期,完成数 = WB_Ack + Data::total):
+
+| 场景 | NOC 完成 | 3CH 完成 | 3CH vs NOC | NOC 完成率 | NOC 平均 flit 延迟 | 3CH 平均 flit 延迟 |
+|---|---|---|---|---|---|---|
+| dp_ring_allreduce_24 (64KiB) | 2,642,194 | 2,671,888 | +1.1% | 98.9% | 591 cyc | 12 cyc |
+| tp3_local_allreduce (64KiB) | 2,386,593 | 3,136,289 | **+31.4%** | 76.1% | 11,927 cyc | 13 cyc |
+| pp4_1f1b_pipeline (128KiB) | 2,270,649 | 2,517,939 | **+10.9%** | 89.5% | 5,188 cyc | 1,086 cyc |
+| moe_alltoall_uniform (16KiB) | 1,043,666 | 1,446,439 | **+38.6%** | 72.0% | 12,995 cyc | 202 cyc |
+| moe_alltoall_hot_experts (16KiB) | 933,014 | 955,920 | +2.5% | 97.5% | 1,724 cyc | 93 cyc |
+| dp_hierarchical_allreduce (64KiB) | 2,383,755 | 3,020,742 | **+26.7%** | 78.7% | 10,338 cyc | 202 cyc |
+| llama3_4d_composite (64/128KiB) | 2,601,164 | 3,032,869 | **+16.6%** | 81.5% | 9,110 cyc | 2,740 cyc |
+| pd_disagg_kv_push (256KiB) | 567,338 | 567,338 | 0.0% | 99.2% | 1,722 cyc | 1,722 cyc |
+| pd_disagg_kv_pull (256KiB R) | 235 | 235 | 0.0% | 97.9% | 3,177 cyc | 3,177 cyc |
+
+读法:
+
+- **注入两侧完全相同**(req flits 逐位相等,如 tp3 3,134,888 vs
+  3,136,813;pacing 主导),差异全部来自网络接受/排空能力。
+- **fabric 受限的散布型负载(MoE all-to-all、TP 局部环、层次 AR、
+  LLaMA-3 4D 混合):3CH +11~39%**,且 NOC 平均 flit 延迟爆炸
+  (5k~13k cyc,窗口末积压 27~75 万行未应答),3CH 几乎零积压
+  (13~202 cyc)。这是三通道 fabric 的设计收益区。
+- **端点受限的负载(dp_ring 的环回绕热点、hot_experts 的集中接收):
+  +1~2%**——瓶颈在热点控制器的单一共享 Local 口(option-a 常态
+  配置),两方案该处结构相同,3ch 无从发挥。
+- **低于饱和的负载(pd_push/pd_pull):逐位一致**——DMA pacing
+  (1 行/拍/流)主导,网络延迟低于 pacing 粒度;pd_pull 的 2000:1
+  请求/应答不对称在这个 pir 下两边都不构成压力(RD_REQ/WIDE 分工
+  的压力测试需要更高 pir 或 --table-scale)。
+- llama3 下 3CH 完成率降到 95%:WIDE 通道全网 15.96 flits/cyc,逼近
+  3ch 自身容量——4D 混合把几乎全部载荷压在 WIDE 上(RD_REQ 只有
+  读请求、WR_RSP 只有 1-flit ack),这是"请求/数据/响应三通道"
+  在全写混合负载下的结构性上限。
 - trace 8 运行(4 窗 × 2 fabric)events 与 uack 基线**逐位一致**
   (open-loop 对 trace 自动关闭,assoc 对纯写窗口无关)——trace 参考
   数字继续有效。
