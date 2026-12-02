@@ -250,22 +250,30 @@ million.
   **Never** use `configs/example/ruby_random_test.py` — it verifies data
   correctness and is fundamentally incompatible with the no-coherence
   protocol (panic on stale reads is expected, not a bug).
-* Injection-rate sweeps must use `--open-loop` (requires `--l1d_assoc=256`,
-  enforced fatal): it raises sequencer outstanding + controller/dir TBE caps
-  to 1e6 so the tester's offered rate is never throttled, and turns any hit
-  on the cap into a fatal (`Sequencer::makeRequest`) instead of silent
-  closed-loop backpressure — otherwise a saturation sweep measures the
-  closed loop, not the NoC. The assoc gate exists because at assoc=2
-  in-flight reads (IS lines) set-conflict and the Replacement z_stall
-  head-of-line blocks the mandatory queue (~386 cyc/msg at saturation,
-  queue depth ~100; assoc=256 reduces it to ~11) — upstream 'pending'
-  that open-loop must not have. Below the knee open- and closed-loop
-  agree (tx 64,937 vs 64,975 at rate 0.3, 10k cycles); above it NOC
-  queues excess in mandQ and 3CH in-network, both bounded only by the
-  window, so bound `--sim-cycles` when sweeping past the knee. Default
-  (closed-loop) runs intentionally measure the 256-outstanding closed
-  system. Trace replay rejects the flag (scheduler-paced, closed-loop
-  by construction).
+* Synthetic injection-rate testing runs OPEN-LOOP BY DEFAULT since
+  2025-12-02 (`--open-loop --l1d_assoc=256` are the defaults;
+  `--no-open-loop` restores the closed-loop system; an explicit
+  `--l1d_assoc<256` also auto-disables open-loop with a printed note,
+  while explicit `--open-loop` + low assoc is fatal -- explicit beats
+  the other option's default, same idiom as --flit-datagram /
+  --trace-write-ack). Open-loop raises sequencer outstanding +
+  controller/dir TBE caps to 1e6 so the tester's offered rate is never
+  throttled, and any hit on the cap fatals in
+  `Sequencer::makeRequest` instead of silently backpressuring the
+  tester -- otherwise a saturation sweep measures the closed loop, not
+  the NoC (the assoc gate exists because at assoc=2 in-flight reads
+  set-conflict and the Replacement z_stall head-of-line blocks the
+  mandatory queue: ~386 cyc/msg at saturation vs ~11 at assoc=256).
+  Trace replay auto-disables it (scheduler-paced, closed-loop by
+  construction; explicit --open-loop + trace is fatal). Below the knee
+  open- and closed-loop agree (tx 64,937 vs 64,975 at rate 0.3); above
+  it NOC queues excess in mandQ and 3CH in-network, both bounded only
+  by the window, so bound `--sim-cycles` when sweeping past the knee.
+  The `--l1d_assoc` default flip (2 -> 256, configs/common/Options.py)
+  also applies to closed-loop runs: throughput is unchanged (192,649
+  vs 192,495 UR dg) but upstream queue-position stats move (mandQ
+  116.7 -> 3.2) -- reproduce historical assoc=2 numbers with an
+  explicit `--l1d_assoc=2`.
 * SLICC gotcha: a transition can be triggered from several `in_port`s,
   and a pop action is bound to one specific buffer. Sharing one event
   across buffers pops the wrong queue — duplicate events/actions per

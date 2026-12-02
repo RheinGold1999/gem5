@@ -192,7 +192,7 @@ def addNoISAOptions(parser):
     parser.add_argument("--l1i_size", type=str, default="32KiB")
     parser.add_argument("--l2_size", type=str, default="2MiB")
     parser.add_argument("--l3_size", type=str, default="16MiB")
-    parser.add_argument("--l1d_assoc", type=int, default=2)
+    parser.add_argument("--l1d_assoc", type=int, default=256)
     parser.add_argument("--l1i_assoc", type=int, default=2)
     parser.add_argument("--l2_assoc", type=int, default=8)
     parser.add_argument("--l3_assoc", type=int, default=16)

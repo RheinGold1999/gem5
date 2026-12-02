@@ -465,8 +465,9 @@ parser.add_argument(
 parser.add_argument(
     "--open-loop",
     action="store_true",
-    default=False,
-    help="Injection-rate-test integrity mode (synthetic traffic only): "
+    default=None,
+    help="Injection-rate-test integrity mode (synthetic traffic only; "
+         "DEFAULT ON since 2025-12-02): "
          "raises sequencer outstanding + controller TBE caps to 1e6 so "
          "the tester's offered rate is never throttled, and makes any "
          "upstream block a fatal error instead of silent backpressure "
@@ -477,7 +478,16 @@ parser.add_argument(
          "of .sm-side upstream stall at saturation; assoc=256 reduces it "
          "to ~11). Keep --sim-cycles bounded when sweeping above the "
          "saturation knee: excess offered load queues without bound "
-         "(memory grows with the window).",
+         "(memory grows with the window). Revert to the closed-loop "
+         "system (256 outstanding, silent backpressure) with "
+         "--no-open-loop.",
+)
+
+parser.add_argument(
+    "--no-open-loop",
+    dest="open_loop",
+    action="store_false",
+    help=argparse.SUPPRESS,
 )
 
 parser.add_argument(
@@ -912,22 +922,39 @@ def check_address_encoding(args):
         )
 
 
-if args.open_loop:
+if args.open_loop is None:
+    # Default resolution (nothing explicit on the command line):
+    # open-loop ON for synthetic traffic, OFF for trace replay. An
+    # explicit --l1d-assoc<256 (the global default is 256) also turns
+    # the default off -- explicit beats the other option's default,
+    # same idiom as --flit-datagram / --trace-write-ack.
     if args.synthetic == "trace":
-        fatal(
-            "--open-loop is for synthetic injection-rate testing only; "
-            "trace replay is scheduler-paced and its closed-loop "
-            "semantics is part of the measurement."
-        )
-    if args.l1d_assoc < 256:
-        fatal(
-            "--open-loop requires --l1d_assoc>=256: with low "
-            "associativity, in-flight reads (IS lines) set-conflict in "
-            "the L1 and the Replacement z_stall head-of-line blocks the "
-            "mandatory queue -- exactly the upstream 'pending' this mode "
-            "exists to prevent (measured at assoc=2: ~386 cyc/msg "
-            "average stall, queue depth 96-117; assoc=256: ~11 cyc/msg)."
-        )
+        args.open_loop = False
+        print("Open-loop injection auto-disabled (trace replay): "
+              "scheduler-paced, closed-loop by construction.")
+    elif args.l1d_assoc < 256:
+        args.open_loop = False
+        print("Open-loop injection auto-disabled (--l1d-assoc<256): low "
+              "associativity would head-of-line stall the L1 upstream "
+              "of the network (see --open-loop help).")
+    else:
+        args.open_loop = True
+elif args.synthetic == "trace" and args.open_loop:
+    fatal(
+        "--open-loop is for synthetic injection-rate testing only; "
+        "trace replay is scheduler-paced and its closed-loop "
+        "semantics is part of the measurement."
+    )
+elif args.open_loop and args.l1d_assoc < 256:
+    fatal(
+        "--open-loop requires --l1d-assoc>=256: with low "
+        "associativity, in-flight reads (IS lines) set-conflict in "
+        "the L1 and the Replacement z_stall head-of-line blocks the "
+        "mandatory queue -- exactly the upstream 'pending' this mode "
+        "exists to prevent (measured at assoc=2: ~386 cyc/msg "
+        "average stall, queue depth 96-117; assoc=256: ~11 cyc/msg)."
+    )
+if args.open_loop:
     print(
         "Open-loop injection: outstanding/TBE caps raised to 1e6; any "
         "upstream block (outstanding cap hit) is fatal. Bound "
