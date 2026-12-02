@@ -527,6 +527,15 @@ Standing (1 ext_link) 3ch-vs-NOC numbers: dg UR +94.8% (124870 vs
 wh2 NB +28.8% (70100 vs 54423), wh1 UR +5.8% (18277 vs 17270), wh1 NB
 +29.1% (35344 vs 27383), trace −0.13~0% (bit-identical events). Run
 dirs `log/aigcic_noc/3ch_optb/`, `3ch_vnet0resp/`, `3ch_sharedlocal/`.
+Open-loop refresh (200k cycles, the synthetic default since 2025-12-02,
+run dirs `log/aigcic_noc/3ch_ol200k/`, design doc 11.6): dg UR +86.6% /
+dg NB +8.0% (fabric-limited, ~= closed-loop), but wh NB jumps to +87.2%
+(wh2) / +82.4% (wh1) — the closed-loop 256-outstanding cap was masking
+3CH's wormhole neighbor advantage (Little: closed throughput <= 256/RTT;
+3CH's dir-door WB_ACK VC-pin backlog inflates RTT, while NOC sits below
+the cap in both models); dg UR open is 4% below closed (the 256 window
+acts as pacing that improves dg goodput). Report both injection models
+when comparing fabrics.
 
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
