@@ -546,6 +546,21 @@ the cap in both models); dg UR open is 4% below closed (the 256 window
 acts as pacing that improves dg goodput). Report both injection models
 when comparing fabrics.
 
+AI-table comparison (2025-12-02, table v2 payloads, open-loop dg
+defaults, 200k cycles, run dirs `log/aigcic_noc/3ch_tbl/`, design doc
+11.7): 9 canonical `traffic/table/ai/*.tbl` scenarios, NOC vs 3CH.
+Injection is identical on both sides (req flits equal bit-for-bit,
+pacing-dominated); deltas are pure network acceptance. Fabric-bound
+spread loads: moe_alltoall_uniform +38.6%, tp3 +31.4%, dp_hierarchical
++26.7%, llama3_4d +16.6%, pp4 +10.9% (NOC completion 72-90% with
+5k-13k-cycle avg flit latency and 270k-750k un-acked lines at window
+end; 3CH 95-100% at 13-2.7k cycles). Endpoint-bound loads: dp_ring
++1.1%, moe_hot +2.5% (the single hot controller's shared Local port is
+the common wall — fabric parallelism cannot help). Below-saturation
+loads (pd_push/pd_pull) are bit-identical (DMA pacing dominates).
+llama3 drives 3CH's own WIDE channel to ~16 flits/cyc network-wide (95%
+completion) — the structural ceiling when nearly all payload rides WIDE.
+
 The fork-buffer read honours the router pipeline: a stored flit becomes
 branch-readable only at `arrival + pipe_stages-1`
 (`McPacketState::flit_ready_cycle`), so the engine does not bypass
