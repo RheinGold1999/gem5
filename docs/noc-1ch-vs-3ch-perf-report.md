@@ -62,7 +62,12 @@
 ### 2.1 注入与流控
 
 - **open-loop 注入**(默认):tester 每周期按注入率/表 PIR 独立发起,不等完成;网络过载时未决请求停在 L1 mandatory 队列(上限 1e6)。这测的是 **fabric 饱和接受率**;闭环(256 outstanding)口径的对照数字见设计文档 §11.6。
-- **flit-datagram**:每 flit 自带类型(`HEAD_TAIL_`),独立竞争路由计算、SA 与信道;vnet 的单一 VC 成为信用门控的共享信道。等效于每个 flit 独立仲裁的数据报网络,消除 wormhole 的整包钉死。
+- **flit-datagram**(flit 级数据报仲裁,本次评估的默认与唯一仲裁模式):每条消息在发送 NI 拆为 flit 后,**每个 flit 独立参与路由计算、SA 与信道占用**(类型均为 `HEAD_TAIL_`),vnet 的单一 VC 成为信用门控的共享信道——同一 VC 上可同时驻留多条消息的 flit,无“整包钉死”。机制要点:
+  - **NI 准入门是空间驱动的**:door FIFO 能收就放行,发送仅等下游 credit;排队从 NI 门移进网内,门不再串行化“每 RTT 一条消息";
+  - **逐 flit credit**:每个 flit 被下游消费后发 free-signal credit,源 NI 可在同一 out-VC 上继续尾随新消息;
+  - **端点仍看到真实消息边界**:flit 携带消息头/尾标志,接收 NI 按逐消息计数重组,完成 flit(尾拍)交付整条消息;
+  - **无死锁**:每个 flit 任意时刻只占一个缓冲槽,与单 flit 控制消息同一论证。
+  对照:stock wormhole 逐包钉死 VC(头 flit 分配、尾 flit 释放);槽位共享(vss)是两者的折中——多消息共享 VC 槽位但每 VC 内保持 FIFO(实测单 flit 流量下 vss ≈ dg,差异只在多 flit 流重叠处)。dg 要求 vcs_per_vnet=1(单一 VC 即共享信道)。
 
 ### 2.2 读写事务语义(两方案相同)
 
