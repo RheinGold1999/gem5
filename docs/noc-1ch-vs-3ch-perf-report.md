@@ -113,6 +113,12 @@
 | pd_disagg_kv_push | 256 KiB | prefill 12 节点 → decode 12 节点 | Mooncake/DistServe 推 |
 | pd_disagg_kv_pull | 256 KiB(R) | decode → prefill 突发读 KV | DistServe 拉(读路径) |
 
+### 3.3 trace replay(noc-trace-4x6-xy)
+
+第三种激励是确定性 trace 重放:四个窗口(s1/s4-layer-a/b,取自真实集合通信分解出的通信计划)把**集合通信分解为逐跳的写传输**——每条记录是一次点对点写(字节载荷入 `RELAY_PUTX`,按 `ceil(bytes/128 B)` 拆 flit),多播/规约由路由内的 fork/合并机制或持有者重注入实现,注入由调度器按计划定步(非速率驱动)。
+
+**写应答域:仅 unicast 回写响应**。目录 pop 一条中继写时,若该记录语义类别(`skind`)为 `unicast`,回一条 1-flit `RELAY_ACK`(vnet2/WR_RSP 通道)给发送方 L1;`multicast`/`reduce`/`allreduce` 记录 fire-and-forget(真实协议不对每条扇出腿/合并成员单独回 B 响应;被 `trace_ack_suppressed` 计数)。退出等 ack 排空(`ACK_DRAIN_DONE`)。在 3CH 上 unicast ack 走 WR_RSP 并行通道,与正向 WIDE 流量零干扰(实测四窗口 makespan 与零响应基线逐 tick 相等)。运行/验证口径见 §4.3。
+
 ---
 
 ## 4. 性能结果对比
