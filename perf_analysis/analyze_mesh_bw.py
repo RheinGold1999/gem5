@@ -120,6 +120,17 @@ def parse_stats(path):
     # per-NI src boundary-state counters (this fork's NetworkInterface)
     nirx = re.compile(r"^system\.ruby\.network\.netifs(\d+)\.ni_src_(\w+)\s+(.*)$")
     nis = {}
+    # real-outstanding / in-flight counters (this fork's Sequencer +
+    # AbstractController instrumentation): per-sequencer outstanding
+    # (insert-sampled, cycle-sampled, max) and per-dir TBE in-flight.
+    orx = re.compile(
+        r"^system\.ruby\.(l1_cntrl|dir_cntrl)(\d+)"
+        r"(?:\.sequencer)?\."
+        r"(outstanding_hist_cycle|outstanding_hist_insert|outstanding_max|"
+        r"inflightHistEvent|inflightHistCycle|inflightMax)"
+        r"(::mean|::samples)?\s+([\d.]+)")
+    ost = {}
+    seqr_mean = None
     numrx = re.compile(r"[\d.]+(?:[eE][+-]?\d+)?")
     with open(path) as f:
         for line in f:
@@ -158,6 +169,15 @@ def parse_stats(path):
                 nis.setdefault(int(mn.group(1)), {})[mn.group(2)] = \
                     parse_stat_vector(mn.group(3))
                 continue
+            mo = orx.match(line)
+            if mo:
+                kind, nid, stat, suffix, val = mo.groups()
+                sfx = {"::mean": "_mean", "::samples": "_samples", None: "_value"}[suffix]
+                ost[(kind, int(nid), stat + sfx)] = float(val)
+                continue
+            if seqr_mean is None and line.startswith(
+                    "system.ruby.m_outstandReqHistSeqr::mean"):
+                seqr_mean = float(line.split()[1])
             if residency_ticks is None and "pwrStateResidencyTicks" in line:
                 residency_ticks = int(line.split()[1])
             mt = re.match(r"^system\.ruby\.network\.(flits_injected|flits_received|packets_injected|"
@@ -166,7 +186,7 @@ def parse_stats(path):
             if mt:
                 totals[f"{mt.group(1)}::total" if mt.group(2) else mt.group(1)] = \
                     int(mt.group(3))
-    return data, ctrl, totals, residency_ticks, rstat, bufs, nis
+    return data, ctrl, totals, residency_ticks, rstat, bufs, nis, ost, seqr_mean
 
 
 def parse_stat_vector(col):
@@ -607,7 +627,7 @@ def run_analysis(stats_path, args):
     if cmd:
         print(f"# {cmd}")
 
-    data, ctrl, totals, residency, rstat, bufs, nis = parse_stats(stats_path)
+    data, ctrl, totals, residency, rstat, bufs, nis, ost, seqr_mean = parse_stats(stats_path)
     max_id = max([max(s, d) for (s, d) in data] +
                  [max(s, d) for (s, d) in ctrl])
     # data/ctrl_traffic_distribution is keyed by ROUTER id, not controller/node
@@ -954,6 +974,60 @@ def run_analysis(stats_path, args):
                   "the head):")
             for bpc, ni, v in bkl:
                 print(f"    NI{ni} ({who(ni)}) vnet{v}: avg {bpc:.3f} msg/cyc pending")
+        print()
+
+    # --- real outstanding / slave in-flight ----------------------------------
+    # (this fork) per-sequencer outstanding occupancy and per-dir TBE
+    # in-flight. Master side: L1 sequencer requests not yet responded
+    #   .outstanding_hist_cycle = time-weighted true occupancy (per cycle);
+    #   .outstanding_hist_insert = event-sampled at insertion (biased,
+    #     no removal dwell; kept for the Profiler aggregate comparison);
+    #   .outstanding_max        = peak (exact: the count only rises at
+    #                              insertion, sampled there).
+    # Slave side: dir TBE residency = requests accepted from the network
+    # whose response has not been sent yet (stateless proxy/relay paths
+    # allocate no TBE and stay 0 by design).
+    # Skipped entirely for stats.txt files without the counters (older
+    # binaries).
+    if ost:
+        print("--- outstanding / in-flight (real occupancy) ---")
+        def ogrid(kind, key, rows_, cols_, a_r, a_c):
+            g = {}
+            for r in range(a_r):
+                for c in range(a_c):
+                    nid = c + r * cols_
+                    g[(r, c)] = ost.get((kind, nid, key))
+            return g
+        def show(label, g, fmt):
+            if any(v is not None for v in g.values()):
+                print_value_grid(label, g, a_rows, a_cols, fmt=fmt, unit="")
+        show("L1 sequencer outstanding, time-weighted mean (per cycle)",
+             ogrid("l1_cntrl", "outstanding_hist_cycle_mean", rows, cols,
+                   a_rows, a_cols),
+             "{:7.1f}")
+        show("L1 sequencer outstanding, max ever observed (cap = "
+             f"{max((ost.get(('l1_cntrl', c + r * cols, 'outstanding_max_value'), 0)
+                     for r in range(a_rows) for c in range(a_cols)), default=0):.0f}+)",
+             ogrid("l1_cntrl", "outstanding_max_value", rows, cols,
+                   a_rows, a_cols),
+             "{:7.0f}")
+        show("dir TBE in-flight, time-weighted mean (per cycle)",
+             ogrid("dir_cntrl", "inflightHistCycle_mean", rows, cols,
+                   a_rows, a_cols),
+             "{:7.1f}")
+        show("dir TBE in-flight, max ever observed",
+             ogrid("dir_cntrl", "inflightMax_value", rows, cols,
+                   a_rows, a_cols),
+             "{:7.0f}")
+        ins_means = [ost.get(("l1_cntrl", c + r * cols,
+                              "outstanding_hist_insert_mean"))
+                     for r in range(a_rows) for c in range(a_cols)]
+        ins_means = [m for m in ins_means if m is not None]
+        if ins_means:
+            print(f"  reference: insert-sampled mean over active sequencers = "
+                  f"{sum(ins_means) / len(ins_means):.1f}"
+                  + (f" (Profiler aggregate m_outstandReqHistSeqr::mean = "
+                     f"{seqr_mean:.1f})" if seqr_mean is not None else ""))
         print()
 
     # --- internal link flit load -------------------------------------------

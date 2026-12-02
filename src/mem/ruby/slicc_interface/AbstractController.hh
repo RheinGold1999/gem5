@@ -123,6 +123,14 @@ class AbstractController : public ClockedObject, public Consumer
     virtual DMASequencer* getDMASequencer() const = 0;
     virtual GPUCoalescer* getGPUCoalescer() const = 0;
 
+    // Slave-side in-flight instrumentation. The AIGCIC_NOC / AIGCIC_3CH
+    // dir machines call these at TBE allocate/deallocate: the count is
+    // the number of requests accepted from the network whose response
+    // has not been sent yet (stateless proxy/relay paths allocate no TBE
+    // and stay at 0). No-ops unless a protocol calls them.
+    void dirInflightBegin();
+    void dirInflightEnd();
+
     // This latency is used by the sequencer when enqueueing requests.
     // Different latencies may be used depending on the request type.
     // This is the hit latency unless the top-level cache controller
@@ -511,6 +519,12 @@ class AbstractController : public ClockedObject, public Consumer
     void sendRetryRespToMem();
     MemberEventWrapper<&AbstractController::sendRetryRespToMem> mRetryRespEvent;
 
+    // Slave-side in-flight sampler state (see dirInflightBegin/End).
+    int m_inflightLevel = 0;
+    EventFunctionWrapper m_inflightSampleEvent;
+    void sampleInflight();
+
+
   public:
     struct ControllerStats : public statistics::Group
     {
@@ -539,6 +553,19 @@ class AbstractController : public ClockedObject, public Consumer
         //! Counter for the number of cycles when the transitions carried out
         //! were equal to the maximum allowed
         statistics::Scalar fullyBusyCycles;
+
+        //! Slave-side in-flight count sampled at both begin (TBE
+        //! allocate) and end (TBE deallocate) -- event-sampled, every
+        //! level change is recorded. nozero keeps controllers that never
+        //! call the hooks (e.g. L1s) out of stats.txt entirely.
+        statistics::Histogram inflightHistEvent;
+
+        //! Slave-side in-flight count sampled once per clock cycle
+        //! (time-weighted; armed lazily at the first dirInflightBegin).
+        statistics::Histogram inflightHistCycle;
+
+        //! Maximum slave-side in-flight count observed.
+        statistics::Scalar inflightMax;
 
         //! Histogram for profiling delay for the messages this controller
         //! cares for

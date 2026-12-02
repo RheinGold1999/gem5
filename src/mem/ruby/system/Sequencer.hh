@@ -148,6 +148,9 @@ class Sequencer : public RubyPort
     virtual bool empty() const;
     int outstandingCount() const override { return m_outstanding_count; }
 
+    void regStats() override;
+    void startup() override;
+
     bool isDeadlockEventScheduled() const override
     { return deadlockCheckEvent.scheduled(); }
 
@@ -286,7 +289,22 @@ class Sequencer : public RubyPort
     bool m_runningGarnetStandalone;
 
     //! Histogram for number of outstanding requests per cycle.
+    //! Event-sampled: only at request insertion (matches the Profiler's
+    //! m_outstandReqHistSeqr bucketing, init(10) -- do not change one
+    //! without the other).
     statistics::Histogram m_outstandReqHist;
+
+    //! Time-weighted outstanding histogram: sampled once per clock
+    //! cycle, so removal dwell time counts (true occupancy).
+    statistics::Histogram m_outstandReqHistCycle;
+
+    //! Maximum outstanding count ever observed (the count only rises
+    //! at insertion, so sampling there is exact for the max).
+    statistics::Scalar m_outstandReqMax;
+
+    //! Per-cycle sampler event feeding m_outstandReqHistCycle.
+    EventFunctionWrapper outstandingSampleEvent;
+    void sampleOutstanding();
 
     //! Histogram for holding latency profile of all requests.
     statistics::Histogram m_latencyHist;

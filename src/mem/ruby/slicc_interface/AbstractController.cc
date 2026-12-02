@@ -40,6 +40,7 @@
 
 #include "mem/ruby/slicc_interface/AbstractController.hh"
 
+#include <algorithm>
 #include "base/logging.hh"
 #include "debug/RubyQueue.hh"
 #include "mem/ruby/network/Network.hh"
@@ -70,6 +71,8 @@ AbstractController::AbstractController(const Params &p)
       memoryPort(csprintf("%s.memory", name()), this),
       addrRanges(p.addr_ranges.begin(), p.addr_ranges.end()),
       mRetryRespEvent{*this, false},
+      m_inflightSampleEvent([this]{ sampleInflight(); },
+                             "controller in-flight sampler"),
       stats(this)
 {
     if (m_version == 0) {
@@ -80,9 +83,42 @@ AbstractController::AbstractController(const Params &p)
 }
 
 void
+AbstractController::dirInflightBegin()
+{
+    m_inflightLevel++;
+    stats.inflightHistEvent.sample(m_inflightLevel);
+    stats.inflightMax =
+        std::max(stats.inflightMax.value(), (double)m_inflightLevel);
+    // Arm the cycle sampler lazily: protocols that never call the hooks
+    // pay nothing, and stats stay zero (suppressed by nozero).
+    if (!m_inflightSampleEvent.scheduled())
+        schedule(m_inflightSampleEvent, clockEdge(Cycles(1)));
+}
+
+void
+AbstractController::dirInflightEnd()
+{
+    assert(m_inflightLevel > 0);
+    m_inflightLevel--;
+    stats.inflightHistEvent.sample(m_inflightLevel);
+}
+
+void
+AbstractController::sampleInflight()
+{
+    stats.inflightHistCycle.sample(m_inflightLevel);
+    schedule(m_inflightSampleEvent, clockEdge(Cycles(1)));
+}
+
+
+void
 AbstractController::init()
 {
     stats.delayHistogram.init(10);
+    // 16 log buckets: covers the 16384 closed-loop dir TBE table and the
+    // open-loop 1e6 cap with room to spare.
+    stats.inflightHistEvent.init(16);
+    stats.inflightHistCycle.init(16);
     uint32_t size = Network::getNumberOfVirtualNetworks();
     for (uint32_t i = 0; i < size; i++) {
         stats.delayVCHistogram.push_back(new statistics::Histogram(this));
@@ -591,11 +627,26 @@ ControllerStats::ControllerStats(statistics::Group *parent)
     : statistics::Group(parent),
       ADD_STAT(fullyBusyCycles,
                "cycles for which number of transistions == max transitions"),
-      ADD_STAT(delayHistogram, "delay_histogram")
+      ADD_STAT(delayHistogram, "delay_histogram"),
+      ADD_STAT(inflightHistEvent,
+               "slave-side in-flight count, event-sampled at TBE "
+               "allocate/deallocate (protocol opt-in)"),
+      ADD_STAT(inflightHistCycle,
+               "slave-side in-flight count, sampled once per clock cycle "
+               "(protocol opt-in)"),
+      ADD_STAT(inflightMax,
+               "maximum slave-side in-flight count observed "
+               "(protocol opt-in)")
 {
     fullyBusyCycles
         .flags(statistics::nozero);
     delayHistogram
+        .flags(statistics::nozero);
+    inflightHistEvent
+        .flags(statistics::nozero | statistics::pdf | statistics::oneline);
+    inflightHistCycle
+        .flags(statistics::nozero | statistics::pdf | statistics::oneline);
+    inflightMax
         .flags(statistics::nozero);
 }
 

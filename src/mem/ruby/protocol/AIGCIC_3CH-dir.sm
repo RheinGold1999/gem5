@@ -101,6 +101,14 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
   // base; true for non-trace networks.
   bool traceAckEligible(int tid);
 
+  // Slave-side in-flight instrumentation (per-controller stats on the
+  // AbstractController base): TBE residency = requests accepted from the
+  // network whose response has not been sent yet. Called at TBE
+  // allocate/deallocate. Stateless paths (trace relay) allocate no TBE
+  // and stay at 0 by design.
+  void dirInflightBegin();
+  void dirInflightEnd();
+
   // STATES
   state_declaration(State, desc="DRAM controller states", default="Directory_State_I") {
     I, AccessPermission:Read_Write, desc="Invalid/Idle";
@@ -345,6 +353,8 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
       set_tbe(TBEs[address]);
       tbe.Requestor := in_msg.Requestor;
     }
+    // slave-side in-flight: request accepted, response not sent yet
+    dirInflightBegin();
   }
 
   action(vp_allocateTBEFromPutxNet, "\vp", desc="Allocate TBE (PUTX, WIDE channel)") {
@@ -354,11 +364,15 @@ machine(MachineType:Directory, "AIGCIC 3CH NoC DRAM controller agent")
       tbe.DataBlk := in_msg.DataBlk;
       tbe.Requestor := in_msg.Requestor;
     }
+    // slave-side in-flight: request accepted, response not sent yet
+    dirInflightBegin();
   }
 
   action(w_deallocateTBE, "w", desc="Deallocate TBE") {
     TBEs.deallocate(address);
     unset_tbe();
+    // slave-side in-flight: the response is being sent this transition
+    dirInflightEnd();
   }
 
   action(zg_recycleGetxQueue, "zg", desc="recycle GETX queue") {
