@@ -79,7 +79,7 @@ Both schemes share one simulation framework: a GPU-style system (one L1 controll
 ### 2.3 Metrics
 
 - **Completed transactions**: stats `L1Cache_Controller.Writeback_Ack::total` (write lines) + `Data::total` (read bursts), accumulated over the 200k-cycle window.
-- **Average flit latency**: `network.average_flit_latency` (injection to pop, in-network queueing included). Under open-loop overload the in-network residence is unbounded — the value reflects admission queue depth, not service QoS; compare schemes on completions, use latency only as congestion evidence.
+- **Average flit latency**: `network.average_flit_latency` (**start = the flit entering the source-NI out-VC**, since 2025-12-02; = network part incl. the credit wait inside the out-VC queue + the dest-NI out-queue drain, excluding the source-NI door/inNode wait — that one stays in `average_flit_queueing_latency`). Under open-loop overload the in-network residence is unbounded — the value reflects admission queue depth, not service QoS; compare schemes on completions, use latency only as congestion evidence.
 
 ---
 
@@ -148,21 +148,21 @@ The third stimulus is deterministic trace replay: four windows (s1/s4-layer-a/b,
 
 | Scenario | 1CH | 3CH | 3CH vs 1CH | 1CH completion | Avg flit latency (1CH → 3CH) |
 |---|---|---|---|---|---|
-| moe_alltoall_uniform | 1,043,666 | 1,446,439 | **+38.6%** | 72.0% | 12,995 → 202 cyc |
-| tp3_local_allreduce | 2,386,593 | 3,136,289 | **+31.4%** | 76.1% | 11,927 → 13 cyc |
-| dp_hierarchical_allreduce | 2,383,755 | 3,020,742 | **+26.7%** | 78.7% | 10,338 → 202 cyc |
-| llama3_4d_composite | 2,601,164 | 3,032,869 | **+16.6%** | 81.5% | 9,110 → 2,740 cyc |
-| pp4_1f1b_pipeline | 2,270,649 | 2,517,939 | **+10.9%** | 89.5% | 5,188 → 1,086 cyc |
-| dp_ring_allreduce_24 | 2,642,194 | 2,671,888 | +1.1% | 98.9% | 591 → 12 cyc |
-| moe_alltoall_hot_experts | 933,014 | 955,920 | +2.5% | 97.5% | 1,724 → 93 cyc |
-| pd_disagg_kv_push | 567,338 | 567,338 | 0.0% | 99.2% | 1,722 → 1,722 cyc |
-| pd_disagg_kv_pull (R) | 235 | 235 | 0.0% | 97.9% | 3,177 → 3,177 cyc |
+| moe_alltoall_uniform | 1,043,666 | 1,446,439 | **+38.6%** | 72.0% | 12,993 → 200 cyc |
+| tp3_local_allreduce | 2,386,593 | 3,136,289 | **+31.4%** | 76.1% | 11,925 → 11 cyc |
+| dp_hierarchical_allreduce | 2,383,755 | 3,020,742 | **+26.7%** | 78.7% | 10,337 → 201 cyc |
+| llama3_4d_composite | 2,601,164 | 3,032,869 | **+16.6%** | 81.5% | 9,109 → 2,738 cyc |
+| pp4_1f1b_pipeline | 2,270,649 | 2,517,939 | **+10.9%** | 89.5% | 5,186 → 1,084 cyc |
+| dp_ring_allreduce_24 | 2,642,194 | 2,671,888 | +1.1% | 98.9% | 589 → 10 cyc |
+| moe_alltoall_hot_experts | 933,014 | 955,920 | +2.5% | 97.5% | 1,723 → 92 cyc |
+| pd_disagg_kv_push | 567,338 | 567,338 | 0.0% | 99.2% | 1,721 → 1,721 cyc |
+| pd_disagg_kv_pull (R) | 235 | 235 | 0.0% | 97.9% | 3,176 → 3,176 cyc |
 
 Injection is bit-identical on both sides (request flits bit-equal, DMA pacing dominant); the differences come entirely from network drain capacity.
 
 **Three workload regimes**:
 
-1. **Fabric-bound (scattered) — the 3CH gain region, +11~39%**: MoE all-to-all, TP intra-row rings, hierarchical AR, LLaMA-3 4D composite, PP pipelines. 1CH is deeply saturated: 270k–750k write lines unanswered at window end, average flit latency 5k–13k cycles; 3CH nearly drains (13–2.7k cycles, 95–100% completion).
+1. **Fabric-bound (scattered) — the 3CH gain region, +11~39%**: MoE all-to-all, TP intra-row rings, hierarchical AR, LLaMA-3 4D composite, PP pipelines. 1CH is deeply saturated: 270k–750k write lines unanswered at window end, average flit latency 5k–13k cycles; 3CH nearly drains (11–2.7k cycles, 95–100% completion).
 2. **Endpoint-bound (hot-spot) — +1~2%**: dp_ring's ring wrap-around hot spot (around r0c0), hot_experts' concentrated receive. The bottleneck is the single shared local port of the hot-spot controllers (identical structure in both schemes); per-channel local-port splitting (option b) measured only +5.5% extra on NB-type loads — fabric parallelism per se cannot fix it.
 3. **Below saturation — bit-identical**: pd_push (2.85 flits/cyc), pd_pull (event rate ~1e-4). The ~1.7k-cycle average latency is the drain of the 2048-line burst itself in the source NI FIFO (1 line/beat pacing), not congestion. pd_pull's 2000:1 request/response asymmetry exerts no pressure at the current PIR; measuring the RD_REQ/WIDE division of labor requires raising `--table-scale`.
 

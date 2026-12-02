@@ -578,6 +578,12 @@ GarnetNetwork::regStats()
         .flags(statistics::oneline)
         ;
 
+    m_flit_dest_queueing_latency
+        .init(m_virtual_networks)
+        .name(name() + ".flit_dest_queueing_latency")
+        .flags(statistics::oneline)
+        ;
+
     m_flit_lifetime
         .init(m_virtual_networks)
         .name(name() + ".flit_lifetime")
@@ -613,6 +619,7 @@ GarnetNetwork::regStats()
         m_flits_injected.subname(i, csprintf("vnet-%i", i));
         m_flit_network_latency.subname(i, csprintf("vnet-%i", i));
         m_flit_queueing_latency.subname(i, csprintf("vnet-%i", i));
+        m_flit_dest_queueing_latency.subname(i, csprintf("vnet-%i", i));
         m_flit_lifetime.subname(i, csprintf("vnet-%i", i));
     }
 
@@ -637,10 +644,23 @@ GarnetNetwork::regStats()
     m_avg_flit_queueing_latency =
         sum(m_flit_queueing_latency) / sum(m_flits_received);
 
+    m_avg_flit_dest_queueing_latency
+        .name(name() + ".average_flit_dest_queueing_latency");
+    m_avg_flit_dest_queueing_latency =
+        sum(m_flit_dest_queueing_latency) / sum(m_flits_received);
+
     m_avg_flit_latency
         .name(name() + ".average_flit_latency");
+    // Latency START = the flit entering the source-NI out-VC (flitisize
+    // time), NOT the message's arrival at the source NI (2025-12-02
+    // semantics change): the inNode/door wait (src queueing) is excluded.
+    // The network part already includes the credit wait inside the
+    // out-VC queue; the dest queueing part covers the destination-NI out
+    // queue.  The full src+dest queueing stays visible in
+    // average_flit_queueing_latency, and the whole lifetime (from message
+    // enqueue) in flit_lifetime_{median,p75,max}.
     m_avg_flit_latency =
-        m_avg_flit_network_latency + m_avg_flit_queueing_latency;
+        m_avg_flit_network_latency + m_avg_flit_dest_queueing_latency;
 
 
     // Hops

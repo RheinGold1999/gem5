@@ -79,7 +79,7 @@
 ### 2.3 度量口径
 
 - **完成数**:stats `L1Cache_Controller.Writeback_Ack::total`(写行)+ `Data::total`(读突发),200k 周期窗口内累计。
-- **平均 flit 延迟**:`network.average_flit_latency`(注入到弹出,含网内排队)。open-loop 过载时网内驻留无上界,该值反映的是接受排队深度,不是服务 QoS——跨方案比较看完成数,延迟仅作拥塞证据。
+- **平均 flit 延迟**:`network.average_flit_latency`(**起点 = flit 进入源 NI out-VC**,2025-12-02 起;= 网络部分含 out-VC 内 credit 等待 + 目的端 NI 出队,不含源 NI door/inNode 排队——后者在 `average_flit_queueing_latency`)。open-loop 过载时网内驻留无上界,该值反映的是接受排队深度,不是服务 QoS——跨方案比较看完成数,延迟仅作拥塞证据。
 
 ---
 
@@ -148,21 +148,21 @@
 
 | 场景 | 1CH | 3CH | 3CH vs 1CH | 1CH 完成率 | 平均 flit 延迟 (1CH → 3CH) |
 |---|---|---|---|---|---|
-| moe_alltoall_uniform | 1,043,666 | 1,446,439 | **+38.6%** | 72.0% | 12,995 → 202 cyc |
-| tp3_local_allreduce | 2,386,593 | 3,136,289 | **+31.4%** | 76.1% | 11,927 → 13 cyc |
-| dp_hierarchical_allreduce | 2,383,755 | 3,020,742 | **+26.7%** | 78.7% | 10,338 → 202 cyc |
-| llama3_4d_composite | 2,601,164 | 3,032,869 | **+16.6%** | 81.5% | 9,110 → 2,740 cyc |
-| pp4_1f1b_pipeline | 2,270,649 | 2,517,939 | **+10.9%** | 89.5% | 5,188 → 1,086 cyc |
-| dp_ring_allreduce_24 | 2,642,194 | 2,671,888 | +1.1% | 98.9% | 591 → 12 cyc |
-| moe_alltoall_hot_experts | 933,014 | 955,920 | +2.5% | 97.5% | 1,724 → 93 cyc |
-| pd_disagg_kv_push | 567,338 | 567,338 | 0.0% | 99.2% | 1,722 → 1,722 cyc |
-| pd_disagg_kv_pull(R) | 235 | 235 | 0.0% | 97.9% | 3,177 → 3,177 cyc |
+| moe_alltoall_uniform | 1,043,666 | 1,446,439 | **+38.6%** | 72.0% | 12,993 → 200 cyc |
+| tp3_local_allreduce | 2,386,593 | 3,136,289 | **+31.4%** | 76.1% | 11,925 → 11 cyc |
+| dp_hierarchical_allreduce | 2,383,755 | 3,020,742 | **+26.7%** | 78.7% | 10,337 → 201 cyc |
+| llama3_4d_composite | 2,601,164 | 3,032,869 | **+16.6%** | 81.5% | 9,109 → 2,738 cyc |
+| pp4_1f1b_pipeline | 2,270,649 | 2,517,939 | **+10.9%** | 89.5% | 5,186 → 1,084 cyc |
+| dp_ring_allreduce_24 | 2,642,194 | 2,671,888 | +1.1% | 98.9% | 589 → 10 cyc |
+| moe_alltoall_hot_experts | 933,014 | 955,920 | +2.5% | 97.5% | 1,723 → 92 cyc |
+| pd_disagg_kv_push | 567,338 | 567,338 | 0.0% | 99.2% | 1,721 → 1,721 cyc |
+| pd_disagg_kv_pull(R) | 235 | 235 | 0.0% | 97.9% | 3,176 → 3,176 cyc |
 
 两侧注入完全相同(请求 flits 逐位相等,DMA pacing 主导),差异全部来自网络排空能力。
 
 **三类负载形态**:
 
-1. **Fabric 受限(散布型)——3CH 收益区,+11~39%**:MoE 全互联、TP 行内环、层次 AR、LLaMA-3 4D 混合、PP 流水线。1CH 深度饱和:窗口末 27~75 万行写未应答,平均 flit 延迟 5k~13k 周期;3CH 几乎排空(13~2.7k 周期,完成率 95–100%)。
+1. **Fabric 受限(散布型)——3CH 收益区,+11~39%**:MoE 全互联、TP 行内环、层次 AR、LLaMA-3 4D 混合、PP 流水线。1CH 深度饱和:窗口末 27~75 万行写未应答,平均 flit 延迟 5k~13k 周期;3CH 几乎排空(11~2.7k 周期,完成率 95–100%)。
 2. **端点受限(热点型)——+1~2%**:dp_ring 的环回绕热点(r0c0 一带)、hot_experts 的集中接收。瓶颈在热点控制器的单一共享本地口(两方案结构相同);本地口分通道(option b)实测仅对 NB 型负载额外 +5.5%,fabric 并行本身无解。
 3. **低于饱和——逐位一致**:pd_push(2.85 flits/cyc)、pd_pull(事件率 ~1e-4)。~1.7k 周期的平均延迟是 2048 行突发自身在源 NI FIFO 的排空(1 行/拍 pacing),不是拥塞。pd_pull 的 2000:1 请求/应答不对称在当前 PIR 下不构成压力,测 RD_REQ/WIDE 分工收益需 `--table-scale` 拉高。
 

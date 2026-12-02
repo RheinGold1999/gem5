@@ -1314,13 +1314,15 @@ def run_analysis(stats_path, args):
 
     # --- flit whole-lifetime latency (network-wide, GarnetNetwork) ----------
     # Source: NetworkInterface::incrementStats records, at the DEST NI, the
-    # full life of each delivered flit: source-NI message enqueue ->
-    # dest-NI dequeue + drain of the dest-NI out queue (ticks).
-    # average_flit_latency = network part (links + routers) + queueing part
-    # (src-NI injection queue + dest-NI out queue). Converted here to
-    # NETWORK cycles (divide by the ruby clock period). flit_lifetime_
-    # {median,p75,max} come from the per-flit lifetime samples kept by the
-    # instrumented NI (rebuild gem5 with them for the distribution).
+    # life of each delivered flit (ticks).  Since 2025-12-02 the composite
+    # average_flit_latency STARTS when the flit enters the source-NI out-VC
+    # (flitisize time): network part (links + routers, incl. the credit
+    # wait inside the out-VC queue) + dest-NI out-queue drain only.  The
+    # src-NI door/inNode wait is visible in average_flit_queueing_latency
+    # (src + dest) together with the whole-lifetime quantiles below.
+    # Converted here to NETWORK cycles (divide by the ruby clock period).
+    # flit_lifetime_{median,p75,max} come from the per-flit lifetime
+    # samples kept by the instrumented NI (rebuild gem5 with them).
     if "average_flit_latency" in totals and net_period:
         def _cyc(t):
             return t / net_period
@@ -1328,10 +1330,10 @@ def run_analysis(stats_path, args):
         fl_tot = totals["average_flit_latency"]
         fl_net = totals.get("average_flit_network_latency")
         fl_que = totals.get("average_flit_queueing_latency")
-        print(f"\n--- flit latency (src NI enqueue -> dest NI dequeue + "
-              f"drain; network-wide over delivered flits) ---")
-        print(f"  [whole lifetime = network + queueing]")
-        print(f"  flit lifetime MEAN    : {_cyc(fl_tot):8.2f} cyc "
+        print(f"\n--- flit latency (src-NI out-VC entry -> dest NI dequeue"
+              f" + drain; network-wide over delivered flits) ---")
+        print(f"  [out-VC-entry lifetime = network + dest queueing]")
+        print(f"  flit latency MEAN      : {_cyc(fl_tot):8.2f} cyc "
               f"({fl_tot:.0f} ticks)")
         lt_med = totals.get("flit_lifetime_median")
         lt_p75 = totals.get("flit_lifetime_p75")
@@ -1354,9 +1356,10 @@ def run_analysis(stats_path, args):
             print(f"  network part P75      : {_cyc(nt_p75):8.2f} cyc")
         if nt_max is not None:
             print(f"  network part MAX      : {_cyc(nt_max):8.2f} cyc")
-        print(f"  [queueing part = src-NI injection queue + dest-NI out queue]")
+        print(f"  [queueing part = src-NI door/inNode + dest-NI out queue]")
         if fl_que is not None:
-            print(f"  queueing part MEAN    : {_cyc(fl_que):8.2f} cyc")
+            print(f"  queueing part MEAN    : {_cyc(fl_que):8.2f} cyc "
+                  f"(door wait = this - dest)")
         # NOTE: garnet's average_flit_vnet_latency is m_flit_network_latency
         # / m_flits_received per vnet, i.e. the NETWORK part per vnet (the
         # stat name is misleading); average_flit_vqueue_latency is the

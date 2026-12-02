@@ -262,6 +262,7 @@ NetworkInterface::incrementStats(flit *t_flit, bool msg_complete)
 
     m_net_ptr->increment_flit_network_latency(network_delay, vnet);
     m_net_ptr->increment_flit_queueing_latency(queueing_delay, vnet);
+    m_net_ptr->increment_flit_dest_queueing(dest_queueing_delay, vnet);
 
     // Whole lifetime of this flit: source-NI message enqueue (msg time) ->
     // dest-NI dequeue + drain of the dest-NI out queue. network_delay had
