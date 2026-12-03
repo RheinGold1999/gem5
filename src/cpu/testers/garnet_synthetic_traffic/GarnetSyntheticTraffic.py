@@ -164,3 +164,15 @@ class GarnetSyntheticTraffic(ClockedObject):
         "Fabric router id this tester injects for (traffic_type='trace'); "
         "router id = row * fabric_cols + col",
     )
+    trace_discipline = Param.String(
+        "after-only",
+        "Trace replay injection discipline (spec A3, "
+        "trace-replay-spec.md 5.3): 'after-only' (default, normative) -- "
+        "every send record issues as soon as its own external after "
+        "deps clear; the per-router seq order is a scan order only and "
+        "there is NO in-flight accounting. 'burst-group' (diagnostic, "
+        "the pre-A3 behavior) additionally holds a READY record while "
+        "another msg's burst group is in flight (rule b: the in-flight "
+        "set stays homogeneous in msg; same-msg records pipeline). The "
+        "discipline only matters for trace replay.",
+    )

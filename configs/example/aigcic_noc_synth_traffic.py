@@ -183,6 +183,21 @@ parser.add_argument(
          "the primary stream.",
 )
 parser.add_argument(
+    "--trace-discipline",
+    choices=["after-only", "burst-group"],
+    default="after-only",
+    help="Trace replay injection discipline (spec A3, "
+         "trace-replay-spec.md 5.3): 'after-only' (DEFAULT, normative) -- "
+         "every send record issues as soon as its own external after deps "
+         "clear; seq order is a scan order only and there is no in-flight "
+         "accounting. 'burst-group' (diagnostic, the pre-A3 behavior) "
+         "additionally holds a READY record while another msg's burst "
+         "group is in flight (rule b: same-msg groups pipeline, other "
+         "msgs wait for the group to land; measured cost 1548/1349/4792/"
+         "4666 held heads per window, median 35/52/100/105 cyc -- spec "
+         "A3). Only valid with --synthetic=trace.",
+)
+parser.add_argument(
     "--trace-fanout-reinject",
     dest="trace_fanout_reinject",
     action="store_true",
@@ -745,6 +760,9 @@ if args.synthetic == "trace":
     print("Trace replay mode: plan %s, repeat %d, inter-layer %d cycles; "
           "--injectionrate is ignored."
           % (args.trace_plan, args.trace_repeat, args.inter_layer_cycles))
+    if args.trace_discipline != "after-only":
+        print("Trace injection discipline: %s (diagnostic mode: rule b "
+              "burst-group wait active; spec A3)" % args.trace_discipline)
     if args.trace_write_ack:
         print("Trace write-ack mode ON (spec 12): every popped UNICAST "
               "relay write returns a 1-flit RELAY_ACK on vnet2 "
@@ -753,6 +771,9 @@ if args.synthetic == "trace":
               "for the drain.")
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
+if args.trace_discipline != "after-only" and args.synthetic != "trace":
+    fatal("--trace-discipline=%s is only valid with --synthetic=trace."
+          % args.trace_discipline)
 
 if args.synthetic != "trace":
     # The acks ride RELAY_PUTX pops, which only trace replay generates;
@@ -1095,6 +1116,7 @@ cpus = [
         cross_die_ratio=args.cross_die_ratio,
         trace_plan_file=args.trace_plan or "",
         trace_router_id=(i if args.synthetic == "trace" else -1),
+        trace_discipline=args.trace_discipline,
     )
     for i in range(args.num_cpus)
 ]

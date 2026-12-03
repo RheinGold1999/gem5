@@ -203,11 +203,17 @@ class GarnetSyntheticTraffic : public ClockedObject
     // ---- TRACE_ traffic (--synthetic=trace --trace-plan=<file>) ----
     // Replays one compiled trace window (see
     // tools/trace_plan/compile_trace_plan.py). This tester injects the
-    // records it owns (plan kinds T/R, in seq order) as RELAY_PUTX write
-    // requests once (a) the scheduler signals their external after deps
-    // cleared and (b) rule (b) holds: no other burst group is in flight
-    // (same-msg groups pipeline). Branch legs requested by the scheduler
-    // are injected immediately from a dynamic queue.
+    // records it owns (plan kinds T/R, scanned in seq order) as RELAY_PUTX
+    // write requests once the scheduler signals their external after deps
+    // cleared.  Injection discipline (spec A3, --trace-discipline):
+    //   * after-only (default, normative): every after-satisfied record
+    //     issues immediately -- seq order is a scan order only, and there
+    //     is no in-flight accounting.
+    //   * burst-group (diagnostic, the pre-A3 behavior): rule (b) also
+    //     holds -- a record may join the flight only if the in-flight set
+    //     is empty or all of the same msg (same-msg groups pipeline).
+    // Branch legs requested by the scheduler are injected immediately
+    // from a dynamic queue (never blocked by either discipline).
     struct TraceSend
     {
         long global = -1;   // global record id (rep_base + rec)
@@ -225,6 +231,7 @@ class GarnetSyntheticTraffic : public ClockedObject
     bool traceMode = false;
     int traceRouterId = -1;
     std::string tracePlanFile;
+    std::string traceDiscipline;    // after-only (default) | burst-group
     long m_trace_rep_base = 0;
     std::vector<TraceSend> m_trace_sends;  // seq order
     std::unordered_map<int, size_t> m_trace_pos;  // rec idx -> send position
@@ -233,6 +240,8 @@ class GarnetSyntheticTraffic : public ClockedObject
     std::unordered_map<int, int> m_dbg_notify;    // dbg: notify count per rec
     int m_trace_inflight = 0;              // issued, not yet arrival-done
     int m_trace_inflight_msg = -1;         // in-flight burst group's msg
+                                         // (burst-group discipline only)
+    bool m_trace_burst_group = false;      // --trace-discipline=burst-group
     std::deque<long> m_trace_legs;         // dynamic branch legs (global ids)
     enum { RETRY_NONE, RETRY_SEND, RETRY_LEG } m_trace_retry_kind = RETRY_NONE;
     long m_trace_retry_tid = -1;

@@ -172,6 +172,14 @@ GarnetSyntheticTraffic::GarnetSyntheticTraffic(const Params &p)
         }
         tracePlanFile = p.trace_plan_file;
         traceRouterId = p.trace_router_id;
+        traceDiscipline = p.trace_discipline;
+        if (traceDiscipline != "after-only" &&
+            traceDiscipline != "burst-group") {
+            fatal("%s: unknown --trace-discipline '%s' (expected "
+                  "'after-only' or 'burst-group')\n",
+                  name(), traceDiscipline);
+        }
+        m_trace_burst_group = (traceDiscipline == "burst-group");
         initTracePlan();
     }
 }
@@ -300,26 +308,33 @@ GarnetSyntheticTraffic::traceIssueHead()
     if (retryPkt) {
         return;    // a send retry is pending: recvReqRetry resumes
     }
-    // INJECTION DISCIPLINE: seq order is NOT enforced (out-of-order) --
-    // every send record whose own after deps are cleared is a candidate.
-    // The burst-group rule (b) still applies: a record may join the flight
-    // only if the in-flight set is empty or all of the same msg (records
-    // of other msgs are skipped and wait for the group to land).  This
-    // keeps the in-flight set homogeneous in msg at all times.
+    // INJECTION DISCIPLINE (spec A3, --trace-discipline): 'after-only'
+    // (default, normative) -- every send record whose own external after
+    // deps are cleared issues immediately; seq order is a scan order
+    // only (out-of-order), and there is NO in-flight accounting.
+    // 'burst-group' (diagnostic, the pre-A3 behavior) additionally holds
+    // a READY record while another msg's burst group is in flight (rule
+    // b): the in-flight set stays homogeneous in msg at all times;
+    // same-msg records pipeline.  Measured cost of rule b (the A3
+    // abolition basis): READY heads held by a different-msg group
+    // 1548/1349/4792/4666 times per window, median 35/52/100/105 cyc.
     for (auto &s : m_trace_sends) {
         if (s.state != TraceSend::WAIT || s.pending > 0) {
             continue;
         }
-        if (m_trace_inflight > 0 && m_trace_inflight_msg != s.msg) {
+        if (m_trace_burst_group &&
+            m_trace_inflight > 0 && m_trace_inflight_msg != s.msg) {
             continue;    // rule b: wait for the in-flight group to land
         }
-        assert(m_trace_inflight == 0 || m_trace_inflight_msg == s.msg);
+        assert(!m_trace_burst_group ||
+               m_trace_inflight == 0 || m_trace_inflight_msg == s.msg);
         if (!traceSendPkt(s.rec, s.global, "send")) {
             return;    // port busy: recvReqRetry resumes this record
         }
         s.state = TraceSend::FLIGHT;
         m_trace_inflight++;
-        m_trace_inflight_msg = s.msg;
+        if (m_trace_burst_group)
+            m_trace_inflight_msg = s.msg;
     }
 }
 

@@ -223,6 +223,19 @@ FLIGHT ──(自己的 ARRIVAL_DONE → SELF_DONE)──► DONE
   不受任何 discipline 阻塞;端口拒绝时保留队头,leg 保序。
 - 每窗口重复时重置(pending0 重装、状态归 WAIT)。
 
+**实现状态(2025-12-03)**:上述规范语义已落地——`--trace-discipline`
+(choices `after-only`/`burst-group`,**默认 `after-only`**,仅 trace 模式有效)
+接入 tester(`GarnetSyntheticTraffic::traceIssueHead`,rule b 仅在
+burst-group 下生效)。验证:burst-group 与全部既有基线**逐位一致**
+(s1-a events cmp 相同);after-only 四窗口 reconcile A–F+G PASS + per-link
+EXACT,makespan 较 burst-group **−23.3/−25.7/−27.3/−27.8 %**
+(1816000/1508000/4687000/4270000 vs 2367000/2029000/6447000/5915000,
+dg+vcs1+unicast-ack 口径)。历史口径(A3 废止依据,2026-11 vcs=2+repeat=2):
+READY head 被异 msg 组压住 1548/1349/4792/4666 次,中位 35/52/100/105 cyc;
+当时 makespan −11~16% —— 现行默认下网络更快(dg vcs=1),注入侧组串行化
+占关键路径比例更大,故收益扩大到 −23~−28 %。**所有 2025-12-03 之前的
+makespan 基线均为 burst-group 语义**,复现时加 `--trace-discipline=burst-group`。
+
 ### 5.4 调度器事件协议(TraceScheduler,唯一状态权威)
 
 ```

@@ -344,6 +344,16 @@ million.
     never hand-edit `plan.txt` — the compiler's gates (EXACT reconciliation,
     F16 edge classification, F17 XY ordering, CDG acyclicity) are the
     correctness proof, not decoration.
+  * **Injection discipline (since 2025-12-03): default `after-only`**
+    (spec A3 / §5.3) — every send record issues as soon as its own external
+    after deps clear (out-of-order, no in-flight accounting).
+    `--trace-discipline=burst-group` is the diagnostic pre-A3 mode (rule b:
+    one burst group per tester in flight; bit-identical to every frozen
+    baseline). After-only makespans are −23~−28 % vs burst-group on the
+    four windows (1816000/1508000/4687000/4270000); **every pre-2025-12-03
+    makespan in this file and in the specs is burst-group vintage** —
+    reproduce with `--trace-discipline=burst-group`. Reconciler default
+    `--injection-order=ready` already matches.
   * After any `.sm` / C++ / plan change, a trace run must be validated by
     `tools/trace_plan/reconcile_event_log.py` (A–F all PASS) **and** by
     per-link flit counts vs `links.csv` (EXACT; aggregate stats are not
