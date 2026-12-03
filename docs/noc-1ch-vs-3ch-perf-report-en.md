@@ -170,18 +170,22 @@ Injection is bit-identical on both sides (request flits bit-equal, DMA pacing do
 
 ### 4.3 Trace replay (four s1/s4 windows)
 
-Four trace windows (`noc-trace-4x6-xy`, default dg + vcs=1 + unicast write-ack, `--trace-repeat=1`). Window content: deterministic replay of mixed collectives (unicast/multicast/reduce/allreduce), injection paced by the scheduler per plan; completion = the `WINDOW_DONE` end event + ack drain; makespan = the last event's tick:
+Four trace windows (`noc-trace-4x6-xy`, default dg + vcs=1 + unicast write-ack, `--trace-repeat=1`). Window content: deterministic replay of mixed collectives (unicast/multicast/reduce/allreduce); completion = the `WINDOW_DONE` end event (makespan) + ack drain (`ACK_DRAIN_DONE`).
+
+**Injection discipline: after-only (spec A3, default since 2025-12-03)** -- every send record issues as soon as its own external after deps clear (out-of-order, no in-flight accounting); `--trace-discipline=burst-group` is the diagnostic mode (the old rule b: one burst group in flight per tester at a time). After-only shortens the four-window makespans by 23-28% vs the burst-group discipline (the tester-side group serialization leaves the critical path; burst-group reproduces every pre-2025-12-03 baseline bit-for-bit, numbers in spec 5.3).
 
 | Window | 1CH makespan (tick) | 3CH makespan (tick) | 3CH vs 1CH |
 |---|---|---|---|
-| s1-layer-a | 2,401,000 | 2,398,000 | −0.12% |
-| s1-layer-b | 2,063,000 | 2,062,000 | −0.05% |
-| s4-layer-a | 6,481,000 | 6,481,000 | 0.00% |
-| s4-layer-b | 5,949,000 | 5,946,000 | −0.05% |
+| s1-layer-a | 1,816,000 | 1,810,000 | −0.33% |
+| s1-layer-b | 1,508,000 | 1,504,000 | −0.27% |
+| s4-layer-a | 4,687,000 | 4,660,000 | −0.58% |
+| s4-layer-b | 4,270,000 | 4,266,000 | −0.09% |
 
-The two schemes' events.txt are **bit-identical** (same injection plan, same flit counts, per-link EXACT; total flits 14684/12561/49245/44103 = payload flits + unicast ack hops); the makespan differences come only from scheduling jitter in the tail drain.
+(Burst-group vintage same-day numbers: 2367000/2029000/6447000/5915000 vs 2364000/2028000/6447000/5912000, 3CH −0.05~0%.)
 
-**Interpretation**: the trace windows are scheduler-paced sparse loads — the injection rhythm (not the network) determines completion time, link headroom is ample (busiest link peak <20%), and three parallel links have nothing to cash in; moreover the windows are write-dominated, so even under link pressure nearly everything would land on the WIDE channel anyway. This is the same regime as §4.2's "below saturation / pacing-dominated": **the payoff of channel parallelism depends on the workload shape and does not materialize in the sparse trace windows**. As a validation instrument, the bit-identical events + per-link EXACT flit counts prove precisely that the two schemes are semantically equivalent and the comparison is unpolluted.
+Per-link flit counts are EXACT for both schemes (total flits 14684/12561/49245/44103 = payload flits + unicast ack hops; acks 391/255/604/468 identical on both); reconcile A-F+G all PASS.
+
+**Interpretation**: the trace windows remain causality-paced sparse loads -- the injection causal chain (not network bandwidth) determines completion time, link headroom is ample, and three parallel links pay <1%; but under after-only the 3CH advantage widens across the board (−0.05~0% → −0.09~−0.58%): with the tester-side serialization removed, a larger share of the makespan is network-resident time, where the parallel links help more. Moreover the windows are write-dominated, so even under link pressure nearly everything would land on the WIDE channel anyway. This is the same regime as §4.2's "below saturation / pacing-dominated": **the payoff of channel parallelism depends on the workload shape and does not materialize in the sparse trace windows**. As a validation instrument, per-link EXACT flit counts + full reconcile PASS prove precisely that the two schemes are semantically equivalent and the comparison is unpolluted.
 
 ### 4.4 Overall conclusions
 
@@ -210,7 +214,12 @@ The two schemes' events.txt are **bit-identical** (same injection plan, same fli
 # AI tables
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/<dir> configs/example/aigcic_noc_synth_traffic.py \
     --synthetic=table --traffic-table=traffic/table/ai/<scenario>.tbl --sim-cycles=200000000
+
+# trace four windows (after-only injection discipline is the default; --trace-discipline=burst-group reproduces the pre-2025-12-03 vintage)
+./build/NULL_AIGCIC_NOC/gem5.opt -d log/<dir> configs/example/aigcic_noc_synth_traffic.py \
+    --synthetic=trace --trace-plan=traffic/trace/noc-trace-4x6-xy/<window>/_plan/plan.txt \
+    --trace-repeat=1 --sim-cycles=8000000 --trace-event-log=log/<dir>/events.txt
 ```
 
 Run directories: `log/aigcic_noc/3ch_ol200k/` (UR/NB), `log/aigcic_noc/3ch_tbl/` (AI tables).
-Related commits: `ec3a03b093` (DATA on WIDE), `121fc776fb` (standing 1 local link), `1177f29b79` (vnet0 depth alignment), `2ac42e71bf` (open-loop default), `0f84c229a2` (table v2 payloads).
+Related commits (adds `69d6d976da` after-only injection discipline): `ec3a03b093` (DATA on WIDE), `121fc776fb` (standing 1 local link), `1177f29b79` (vnet0 depth alignment), `2ac42e71bf` (open-loop default), `0f84c229a2` (table v2 payloads).; run dirs: log/aigcic_noc/trace/discipline/ao_* (trace 1CH), log/aigcic_noc/trace/ao_3ch/ (trace 3CH)

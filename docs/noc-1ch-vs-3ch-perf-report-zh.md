@@ -170,18 +170,22 @@
 
 ### 4.3 trace replay(s1/s4 四窗口)
 
-四个 trace 窗口(`noc-trace-4x6-xy`,默认 dg + vcs=1 + 单播写应答,`--trace-repeat=1`)。窗口内容:混合集合通信(单播/多播/规约/全规约)的确定性重放,注入由调度器按计划定步;完成判据 = 窗口末事件 `WINDOW_DONE` + ACK 排空,取最后一事件 tick 为 makespan:
+四个 trace 窗口(`noc-trace-4x6-xy`,默认 dg + vcs=1 + 单播写应答,`--trace-repeat=1`)。窗口内容:混合集合通信(单播/多播/规约/全规约)的确定性重放;完成判据 = 窗口末事件 `WINDOW_DONE`(makespan)+ ACK 排空(`ACK_DRAIN_DONE`)。
+
+**注入纪律:after-only(spec A3,2025-12-03 起默认)**——每条 send 记录在其外部 after 依赖清零后立即发射(乱序,无在途组记账);`--trace-discipline=burst-group` 为诊断模式(旧规则 b:每 tester 同时只允许一个 burst group 在飞)。after-only 使四窗口 makespan 较 burst-group 口径缩短 23~28%(注入侧组串行化从关键路径移除;burst-group 与全部旧基线逐位一致,数字见 spec §5.3)。
 
 | 窗口 | 1CH makespan (tick) | 3CH makespan (tick) | 3CH vs 1CH |
 |---|---|---|---|
-| s1-layer-a | 2,401,000 | 2,398,000 | −0.12% |
-| s1-layer-b | 2,063,000 | 2,062,000 | −0.05% |
-| s4-layer-a | 6,481,000 | 6,481,000 | 0.00% |
-| s4-layer-b | 5,949,000 | 5,946,000 | −0.05% |
+| s1-layer-a | 1,816,000 | 1,810,000 | −0.33% |
+| s1-layer-b | 1,508,000 | 1,504,000 | −0.27% |
+| s4-layer-a | 4,687,000 | 4,660,000 | −0.58% |
+| s4-layer-b | 4,270,000 | 4,266,000 | −0.09% |
 
-两方案 events.txt **逐位一致**(同一注入计划、同一 flit 数、逐链 EXACT;总 flits 14684/12561/49245/44103 = 载荷 flits + 单播应答 hops),makespan 差异仅来自尾排空的调度抖动。
+(burst-group 口径的同期数字:2367000/2029000/6447000/5915000 vs 2364000/2028000/6447000/5912000,3CH −0.05~0%。)
 
-**解读**:trace 窗口是调度器定步的稀疏负载——注入节奏(而非网络)决定完成时间,链路余量充足(最忙链峰值 <20%),3 条并行链无从兑现;且窗口流量以写为主,即使链路紧张也几乎全压 WIDE 通道。这与 §4.2 的“低负载/pacing 主导”形态同类:**通道并行的收益取决于负载形态,不在 trace 的稀疏窗口里体现**。验证手段上,events 逐位一致 + 逐链 flit EXACT 恰好证明两方案语义等价、差异无污染。
+两方案 flit 数逐链 EXACT(总 flits 14684/12561/49245/44103 = 载荷 flits + 单播应答 hops;acks 391/255/604/468 两方案相同),reconcile A–F+G 全 PASS。
+
+**解读**:trace 窗口仍是因果定步的稀疏负载——注入因果链(而非网络带宽)决定完成时间,链路余量充足,3 条并行链收益 <1%;但 after-only 下 3CH 优势普遍扩大(−0.05~0% → −0.09~−0.58%):注入侧串行化移除后驻网时间占比更高,并行链的收益更可见。且窗口流量以写为主,即使链路紧张也几乎全压 WIDE 通道。这与 §4.2 的「低负载/pacing 主导」形态同类:**通道并行的收益取决于负载形态,不在 trace 的稀疏窗口里体现**。验证手段上,逐链 flit EXACT + reconcile 全 PASS 恰好证明两方案语义等价、差异无污染。
 
 ### 4.4 综合结论
 
@@ -210,7 +214,13 @@
 # AI 表
 ./build/NULL_AIGCIC_NOC/gem5.opt -d log/<dir> configs/example/aigcic_noc_synth_traffic.py \
     --synthetic=table --traffic-table=traffic/table/ai/<scenario>.tbl --sim-cycles=200000000
+
+# trace 四窗口(after-only 注入纪律为默认;--trace-discipline=burst-group 复现 2025-12-03 前的旧口径)
+./build/NULL_AIGCIC_NOC/gem5.opt -d log/<dir> configs/example/aigcic_noc_synth_traffic.py \
+    --synthetic=trace --trace-plan=traffic/trace/noc-trace-4x6-xy/<window>/_plan/plan.txt \
+    --trace-repeat=1 --sim-cycles=8000000 --trace-event-log=log/<dir>/events.txt
 ```
 
-运行目录:`log/aigcic_noc/3ch_ol200k/`(UR/NB)、`log/aigcic_noc/3ch_tbl/`(AI 表)。
-相关提交:`ec3a03b093`(DATA 走 WIDE)、`121fc776fb`(常态 1 本地链)、`1177f29b79`(vnet0 深度对齐)、`2ac42e71bf`(open-loop 默认)、`0f84c229a2`(表 v2 载荷)。
+运行目录:`log/aigcic_noc/3ch_ol200k/`(UR/NB)、`log/aigcic_noc/3ch_tbl/`(AI 表)、
+`log/aigcic_noc/trace/discipline/ao_*`(trace 1CH)、`log/aigcic_noc/trace/ao_3ch/`(trace 3CH)。
+相关提交:`ec3a03b093`(DATA 走 WIDE)、`121fc776fb`(常态 1 本地链)、`1177f29b79`(vnet0 深度对齐)、`2ac42e71bf`(open-loop 默认)、`0f84c229a2`(表 v2 载荷)、`69d6d976da`(after-only 注入纪律默认)。
