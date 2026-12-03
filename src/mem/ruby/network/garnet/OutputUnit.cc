@@ -57,6 +57,10 @@ OutputUnit::OutputUnit(int id, PortDirection direction, Router *router,
     for (int i = 0; i < m_num_vcs; i++) {
         outVcState.emplace_back(i, m_router->get_net_ptr(), consumerVcs);
     }
+
+    // AIGCIC_NOC VC slot-sharing, packet-continuous variant:
+    // per out-VC packet ownership, -1 = free.
+    m_vc_owner_pkt.assign(m_num_vcs, -1);
 }
 
 void
@@ -179,7 +183,12 @@ OutputUnit::has_credit_vc(int vnet)
 {
     int vc_base = vnet*m_vc_per_vnet;
     for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
-        if (outVcState[vc].has_credit())
+        if (outVcState[vc].has_credit() &&
+            // packet-continuous: a VC owned by an in-flight message is
+            // mid-packet -- a new head must wait for the owner's tail
+            // grant before its own flits may enter the wire stream
+            (!Network::getVcSlotSharingPacketContinuous() ||
+             m_vc_owner_pkt[vc] == -1))
             return true;
     }
     return false;
@@ -192,6 +201,11 @@ OutputUnit::select_vc_with_credit(int vnet)
     int best = -1;
     int best_credit = 0;
     for (int vc = vc_base; vc < vc_base + m_vc_per_vnet; vc++) {
+        // packet-continuous: skip VCs owned by an in-flight message --
+        // allocating one would interleave two messages on the wire
+        if (Network::getVcSlotSharingPacketContinuous() &&
+            m_vc_owner_pkt[vc] != -1)
+            continue;
         int c = outVcState[vc].get_credit_count();
         if (c > best_credit) {
             best = vc;
@@ -201,6 +215,20 @@ OutputUnit::select_vc_with_credit(int vnet)
     if (best != -1)
         outVcState[best].setState(ACTIVE_, curTick());
     return best;
+}
+
+// AIGCIC_NOC VC slot-sharing, packet-continuous variant: release the
+// out-VC a message has owned since its head grant (called from the tail's
+// SA grant -- the next head may take the VC on the following cycle; its
+// flits enter the downstream shared buffer right behind this tail).
+void
+OutputUnit::release_vc_owner(int vc, int pkt)
+{
+    panic_if(m_vc_owner_pkt[vc] != pkt,
+             "Router[%d]: out-VC %d owned by packet %d, tail grant of "
+             "packet %d tried to release it",
+             m_router->get_id(), vc, m_vc_owner_pkt[vc], pkt);
+    m_vc_owner_pkt[vc] = -1;
 }
 
 // Class-restricted variant: class 0 = even offsets, class 1 = odd offsets

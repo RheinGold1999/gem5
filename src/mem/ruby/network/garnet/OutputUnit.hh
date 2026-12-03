@@ -79,6 +79,16 @@ class OutputUnit : public Consumer
     bool has_credit_vc(int vnet);
     int select_vc_with_credit(int vnet);
 
+    // AIGCIC_NOC VC slot-sharing, packet-continuous variant: per out-VC
+    // packet ownership.  A message owns the out-VC its head granted from
+    // that grant until its own tail grant -- no other message's flit may
+    // be sent on the VC in between, so every VC buffer holds each
+    // packet's flits as a contiguous block (while a new head may still
+    // be admitted onto the shared VC whenever a slot is free).
+    bool vc_is_owned(int vc) const { return m_vc_owner_pkt[vc] != -1; }
+    void set_vc_owner(int vc, int pkt) { m_vc_owner_pkt[vc] = pkt; }
+    void release_vc_owner(int vc, int pkt);
+
     inline PortDirection get_direction() { return m_direction; }
 
     int
@@ -128,6 +138,11 @@ class OutputUnit : public Consumer
     flitBuffer outBuffer;
     // vc state of downstream router
     std::vector<OutVcState> outVcState;
+
+    // AIGCIC_NOC VC slot-sharing, packet-continuous variant: outvc ->
+    // packet id currently owning that out-VC (-1 = free).  Set at the
+    // head's vc_allocate grant, released at the tail's grant.
+    std::vector<int> m_vc_owner_pkt;
 };
 
 } // namespace garnet

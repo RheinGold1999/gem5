@@ -528,9 +528,12 @@ InputUnit::wakeup()
             if (Network::getVcSlotSharing()) {
                 // VC slot-sharing: record THIS message's context on the
                 // input VC, keyed by packet id.  A later message's head
-                // can arrive (and overwrite the VC-level caches) between
-                // this message's body flits -- every flit of this message
-                // then reads its own context instead.  The values just
+                // can arrive (and overwrite the VC-level caches) while
+                // this message's body flits are still buffered
+                // (interleave: interleaved between them on the wire;
+                // continuous: right behind the tail, while they are
+                // still draining) -- every flit of this message then
+                // reads its own context instead.  The values just
                 // written by THIS head are copied here, in the same
                 // wakeup, so they are guaranteed to be our own.
                 VssCtx &c = m_vss_ctx[vc][t_flit->getPacketID()];
@@ -559,8 +562,10 @@ InputUnit::wakeup()
             // AIGCIC_NOC VC slot-sharing: read THIS flit's own message
             // context (keyed by packet id).  The VC-level outport /
             // trace-identity caches may already belong to a LATER message
-            // whose head was interleaved between this message's body
-            // flits by the shared output VC upstream -- only the
+            // whose head arrived behind this message's body flits
+            // (interleave: interleaved between them by the shared output
+            // VC upstream; continuous: right behind this message's tail,
+            // while its body flits are still draining) -- only the
             // per-message context is safe.
             if (Network::getVcSlotSharing()) {
                 auto it = m_vss_ctx[vc].find(t_flit->getPacketID());

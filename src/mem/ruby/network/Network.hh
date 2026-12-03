@@ -111,15 +111,42 @@ class Network : public ClockedObject
     static bool getFlitDatagram() { return m_flit_datagram; }
 
     // AIGCIC_NOC: VC slot-sharing mode (wormhole with shared VC buffers).
+    // AIGCIC_NOC: VC slot-sharing / packet-interleave mode (wormhole with
+    // shared VC buffers; switch --vc-slot-sharing-packet-interleave,
+    // formerly --vc-slot-sharing).
     // Per-message VC continuity is preserved end-to-end -- the NI appends
     // every flit of a message to the one out-VC FIFO it picked for it, and
     // a router head flit allocates the out-VC that its body/tail keep --
     // but a VC buffer's slots may be shared by several in-flight messages:
     // the NI door admits on FIFO capacity (no one-unacked-message IDLE
     // handshake) and a router head allocates an out-VC on credit
-    // availability (no one-message-per-VC ACTIVE/IDLE gate).  When false
-    // (default) stock wormhole applies.
-    static bool getVcSlotSharing() { return m_vc_slot_sharing; }
+    // availability (no one-message-per-VC ACTIVE/IDLE gate), so different
+    // messages' flits INTERLEAVE on the wire: only per-message out-VC
+    // continuity + per-VC FIFO order are guaranteed (the endpoints recover
+    // framing from the flit's own is_msg_head/is_msg_tail flags).  When
+    // false (default) stock wormhole applies.
+    static bool getVcSlotSharingPacketInterleave() { return m_vc_slot_sharing_packet_interleave; }
+
+    // AIGCIC_NOC opt-in: wormhole with shared VC buffer slots AND
+    // per-packet contiguity -- the same admission family as
+    // vc_slot_sharing_packet_interleave, but a message owns its out-VC
+    // from its head grant to its tail grant, so no other message's flit
+    // is sent on that VC in between: each VC buffer holds several
+    // messages at once, each as a contiguous block (a new head enters
+    // whenever a slot is free).  When false (default) stock wormhole
+    // applies.
+    static bool getVcSlotSharingPacketContinuous() { return m_vc_slot_sharing_packet_continuous; }
+
+    // any slot-sharing variant: gates the shared machinery (per-message
+    // out-VC contexts on the input VCs, ACTIVE-forever input VCs,
+    // space-driven NI door).  The variant only discriminates the
+    // out-VC allocation rule (interleave: any credited VC;
+    // continuous: any credited VC not owned by an in-flight message).
+    static bool getVcSlotSharing()
+    {
+        return m_vc_slot_sharing_packet_interleave ||
+               m_vc_slot_sharing_packet_continuous;
+    }
 
     // returns the queue requested for the given component
     void setToNetQueue(NodeID global_id, bool ordered, int netNumber,
@@ -193,7 +220,8 @@ class Network : public ClockedObject
     static uint32_t m_data_msg_size;
     static bool m_data_header_flit;
     static bool m_flit_datagram;
-    static bool m_vc_slot_sharing;
+    static bool m_vc_slot_sharing_packet_interleave;
+    static bool m_vc_slot_sharing_packet_continuous;
 
     // vector of queues from the components
     std::vector<std::vector<MessageBuffer*> > m_toNetQueues;

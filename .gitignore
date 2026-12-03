@@ -12,6 +12,7 @@ cscope.out
 .*.swo
 m5out
 log
+sub_module
 /src/doxygen/html
 /docs/_build
 /ext/dramsim2/DRAMSim2

@@ -478,8 +478,8 @@ parser.add_argument(
 )
 
 parser.add_argument(
-    "--vc-slot-sharing",
-    dest="vc_slot_sharing",
+    "--vc-slot-sharing-packet-interleave",
+    dest="vc_slot_sharing_packet_interleave",
     action="store_true",
     default=None,
     help="Wormhole arbitration with SHARED VC buffer slots, per-message "
@@ -488,18 +488,57 @@ parser.add_argument(
          "rides that one out-VC; a router head flit allocates an out-VC "
          "on credit availability (any VC of the vnet with a free slot, "
          "most credits first) and its body/tail keep it. Several "
-         "messages may be in flight on one VC simultaneously, but each "
-         "stays a contiguous in-order stream on its VC. Removes the "
+         "messages may be in flight on one VC simultaneously: each stays "
+         "an in-order (FIFO) stream on its VC, but different messages' "
+         "flits INTERLEAVE on the wire (a later message's head/body can "
+         "slip between an earlier message's body flits) -- hence the "
+         "name; the endpoints recover each message's framing from the "
+         "flit's own head/tail flags. Removes the "
          "free-signal round-trip serialization of stock wormhole while "
          "keeping message-granular (not per-flit) arbitration -- the "
          "control experiment between --no-flit-datagram (stock) and the "
          "default flit-datagram. Mutually exclusive with "
-         "--flit-datagram (an explicit --vc-slot-sharing turns the "
-         "datagram default off); works with any --vcs-per-vnet.",
+         "--flit-datagram (an explicit --vc-slot-sharing-packet-interleave "
+         "turns the datagram default off); works with any "
+         "--vcs-per-vnet. Renamed 2025-12-03 from --vc-slot-sharing.",
 )
 parser.add_argument(
-    "--no-vc-slot-sharing",
-    dest="vc_slot_sharing",
+    "--no-vc-slot-sharing-packet-interleave",
+    dest="vc_slot_sharing_packet_interleave",
+    action="store_false",
+    help=argparse.SUPPRESS,
+)
+
+parser.add_argument(
+    "--vc-slot-sharing-packet-continuous",
+    dest="vc_slot_sharing_packet_continuous",
+    action="store_true",
+    default=None,
+    help="Wormhole arbitration with SHARED VC buffer slots AND "
+         "per-packet CONTIGUITY: same admission family as "
+         "--vc-slot-sharing-packet-interleave (space-driven NI door, "
+         "per-message out-VC continuity), but a message OWNS its "
+         "out-VC from its head grant to its tail grant -- no other "
+         "message's flit is sent on that VC in between, so every "
+         "packet's flits stay a CONTIGUOUS block in each VC buffer "
+         "they occupy (and in the NI out-VC FIFOs, which queue whole "
+         "messages back-to-back). A new packet's head may still enter "
+         "the shared VC buffer whenever a slot is free -- right behind "
+         "the previous message's tail, no free-signal round trip. "
+         "Sits between --no-flit-datagram (stock wormhole: contiguous "
+         "but one-message-per-VC occupancy) and "
+         "--vc-slot-sharing-packet-interleave (shared and interleaved): "
+         "this mode removes only the turnaround bubble while keeping "
+         "packet-granular arbitration AND per-packet contiguity. At "
+         "--vcs-per-vnet=1 it is the pure turnaround-elimination "
+         "experiment. Mutually exclusive with --flit-datagram (an "
+         "explicit --vc-slot-sharing-packet-continuous turns the "
+         "datagram default off) and with "
+         "--vc-slot-sharing-packet-interleave.",
+)
+parser.add_argument(
+    "--no-vc-slot-sharing-packet-continuous",
+    dest="vc_slot_sharing_packet_continuous",
     action="store_false",
     help=argparse.SUPPRESS,
 )
@@ -656,23 +695,58 @@ if args.topology == "Mesh_XY_3ch":
               "port pick (Router::traceOutportForNext) is not "
               "channel-aware.")
 
-# VC slot-sharing (2025-12-02): explicit request wins over the
-# flit-datagram default; both explicitly set is fatal. The mode keeps
-# message-granular arbitration (per-message out-VC continuity end to
-# end) and only removes the one-message-per-VC occupancy gates (NI door
-# ACTIVE handshake, router head free-VC gate).
-if args.vc_slot_sharing and args.flit_datagram is None:
+# VC slot-sharing / packet-interleave (added 2025-12-02; renamed
+# 2025-12-03): explicit request wins over the flit-datagram default;
+# both explicitly set is fatal. The mode keeps message-granular
+# arbitration (per-message out-VC continuity end to end) and only
+# removes the one-message-per-VC occupancy gates (NI door ACTIVE
+# handshake, router head free-VC gate) -- messages interleave on the
+# wire; only per-VC FIFO order is kept.
+if args.vc_slot_sharing_packet_interleave and args.flit_datagram is None:
     args.flit_datagram = False
-    print("Flit-datagram default yields to the explicit --vc-slot-sharing "
+    print("Flit-datagram default yields to the explicit "
+          "--vc-slot-sharing-packet-interleave "
           "request: wormhole arbitration with shared VC buffers in "
           "effect.")
-if args.vc_slot_sharing and args.flit_datagram:
-    fatal("--vc-slot-sharing and --flit-datagram are mutually exclusive: "
+if args.vc_slot_sharing_packet_interleave and args.flit_datagram:
+    fatal("--vc-slot-sharing-packet-interleave and --flit-datagram are "
+          "mutually exclusive: "
           "slot-sharing arbitrates per message on per-message VCs, "
           "datagram arbitrates every flit independently.")
-if args.vc_slot_sharing and (args.enable_multicast or
+if args.vc_slot_sharing_packet_interleave and (args.enable_multicast or
                              args.enable_reduction):
-    fatal("--vc-slot-sharing requires the in-router engines off: "
+    fatal("--vc-slot-sharing-packet-interleave requires the in-router "
+          "engines off: "
+          "--enable-multicast / --enable-reduction assume exclusive "
+          "one-record-per-VC wormhole streams, while slot-sharing lets "
+          "several messages share a VC buffer.")
+
+# VC slot-sharing, packet-continuous variant (added 2025-12-03): same
+# yield/mutex discipline. Keeps per-packet contiguity on the wire (the
+# out-VC is owned head-grant..tail-grant) while the VC buffers stay
+# shared (a new head enters whenever a slot is free).
+if args.vc_slot_sharing_packet_continuous and args.flit_datagram is None:
+    args.flit_datagram = False
+    print("Flit-datagram default yields to the explicit "
+          "--vc-slot-sharing-packet-continuous "
+          "request: wormhole arbitration with shared VC buffers and "
+          "per-packet contiguity in effect.")
+if args.vc_slot_sharing_packet_continuous and args.flit_datagram:
+    fatal("--vc-slot-sharing-packet-continuous and --flit-datagram are "
+          "mutually exclusive: "
+          "the continuous variant arbitrates per message on owned VCs, "
+          "datagram arbitrates every flit independently.")
+if (args.vc_slot_sharing_packet_continuous and
+        args.vc_slot_sharing_packet_interleave):
+    fatal("--vc-slot-sharing-packet-continuous and "
+          "--vc-slot-sharing-packet-interleave are mutually exclusive: "
+          "interleave lets other messages' flits slip between a "
+          "packet's body flits, continuous forbids it (contiguous "
+          "per-packet blocks in every VC buffer).")
+if args.vc_slot_sharing_packet_continuous and (args.enable_multicast or
+                             args.enable_reduction):
+    fatal("--vc-slot-sharing-packet-continuous requires the in-router "
+          "engines off: "
           "--enable-multicast / --enable-reduction assume exclusive "
           "one-record-per-VC wormhole streams, while slot-sharing lets "
           "several messages share a VC buffer.")
@@ -694,7 +768,17 @@ if args.flit_datagram is None:
 # vcs_per_vnet follows the resolved arbitration mode unless it was given
 # explicitly (set_defaults installs a None sentinel).
 if args.vcs_per_vnet is None:
-    args.vcs_per_vnet = 1 if args.flit_datagram else 2
+    if args.vc_slot_sharing_packet_continuous:
+        args.vcs_per_vnet = 1
+        print("vcs_per_vnet auto-resolved to 1 for "
+              "--vc-slot-sharing-packet-continuous: with >=2 VCs per "
+              "vnet the head-grant..tail-grant out-VC ownership plus the "
+              "shared input VC FIFOs can close a message-granularity "
+              "wait cycle (observed freeze at vcs=2 under saturated "
+              "multi-flit traffic); vcs=1 keeps a single in-flight "
+              "message per (port, vnet) and is deadlock-free.")
+    else:
+        args.vcs_per_vnet = 1 if args.flit_datagram else 2
 
 # flit-datagram mode is defined on a single shared (credit-gated) VC per
 # vnet; the gem5 side fatals too (GarnetNetwork::init), this is the
@@ -703,6 +787,21 @@ if args.flit_datagram and args.vcs_per_vnet != 1:
     fatal("--flit-datagram requires --vcs-per-vnet=1 (got %d): the mode "
           "arbitrates every flit independently on the vnet's single, "
           "shared credit-gated VC.", args.vcs_per_vnet)
+
+# --vc-slot-sharing-packet-continuous is likewise defined on a single
+# VC per vnet (see the auto-resolve note above): >=2 VCs per vnet
+# DEADLOCK (out-VC ownership + shared input FIFOs close a
+# message-granularity wait cycle; reproduced under saturated 16-flit
+# uniform-random at vcs=2).  Friendly early message, same idiom.
+if (args.vc_slot_sharing_packet_continuous and args.vcs_per_vnet > 1):
+    fatal("--vc-slot-sharing-packet-continuous requires vcs_per_vnet=1: "
+          "with >=2 VCs per vnet the out-VC ownership "
+          "(head-grant..tail-grant) lets two messages of a vnet be in "
+          "flight per port on different paths; their tails can end up "
+          "queued behind each other's blockers and the wait graph closes "
+          "a cycle (reproduced: saturated 16-flit uniform-random freezes "
+          "at ~cycle 1800 with every top flit SA-ready). Use "
+          "--vc-slot-sharing-packet-interleave for vcs>=2 sharing.")
 
 if args.synthetic == "trace":
     if not args.trace_plan:
@@ -1170,8 +1269,10 @@ system.ruby.clk_domain = SrcClockDomain(
 system.ruby.network.data_msg_size = args.data_msg_size
 system.ruby.network.data_header_flit = args.data_header_flit
 system.ruby.network.flit_datagram = args.flit_datagram
-system.ruby.network.vc_slot_sharing = (
-    True if args.vc_slot_sharing else False)
+system.ruby.network.vc_slot_sharing_packet_interleave = (
+    True if args.vc_slot_sharing_packet_interleave else False)
+system.ruby.network.vc_slot_sharing_packet_continuous = (
+    True if args.vc_slot_sharing_packet_continuous else False)
 
 # Trace replay: wire the plan into the network and create the global
 # scheduler (created after the network so its init() sees the loaded plan).

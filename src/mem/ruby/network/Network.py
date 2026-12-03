@@ -91,7 +91,7 @@ class RubyNetwork(ClockedObject):
         "count). Default False keeps stock wormhole behavior.",
     )
 
-    vc_slot_sharing = Param.Bool(
+    vc_slot_sharing_packet_interleave = Param.Bool(
         False,
         "Wormhole mode with SHARED VC buffer slots (per-message VC "
         "continuity preserved): the NI door admits a message whenever the "
@@ -100,9 +100,36 @@ class RubyNetwork(ClockedObject):
         "that one out-VC; a router head flit allocates an out-VC on credit "
         "availability (any VC of the vnet with a free slot, most-credits "
         "first) and its body/tail keep it.  Several messages may therefore "
-        "be in flight on one VC simultaneously, but each message stays a "
-        "contiguous in-order stream on its VC.  Removes the free-signal "
+        "be in flight on one VC simultaneously: each message stays an "
+        "in-order (FIFO) stream on its VC, but different messages' flits "
+        "INTERLEAVE on the wire (a later message's head/body can slip "
+        "between an earlier message's body flits) -- hence the switch "
+        "name; the endpoints recover each message's framing from the "
+        "flit's own is_msg_head/is_msg_tail flags.  Removes the free-signal "
         "round-trip serialization of stock wormhole while keeping "
         "message-level (not per-flit) arbitration. Default False keeps "
         "stock wormhole behavior.",
+    )
+
+    vc_slot_sharing_packet_continuous = Param.Bool(
+        False,
+        "Wormhole mode with SHARED VC buffer slots and per-packet "
+        "CONTIGUITY: same admission family as "
+        "vc_slot_sharing_packet_interleave (the NI door admits a message "
+        "whenever the out-VC FIFO can accept it, and every flit of the "
+        "message then rides that one out-VC; a router head flit "
+        "allocates an out-VC on credit availability, most-credits "
+        "first), but the allocated out-VC is OWNED by the message from "
+        "its head grant to its tail grant: no other message's flit is "
+        "sent on that VC in between, so every packet's flits stay a "
+        "CONTIGUOUS block in each VC buffer they occupy (per-VC wire "
+        "streams are back-to-back packet blocks; the NI out-VC FIFOs "
+        "likewise queue whole messages).  A new packet's head may still "
+        "be admitted onto the shared VC buffer whenever a slot is free "
+        "(slot sharing without the one-message-per-VC occupancy gate -- "
+        "the head enters right behind the previous message's tail, no "
+        "free-signal round trip).  Removes the turnaround bubble of "
+        "stock wormhole while keeping packet-granular arbitration AND "
+        "per-packet contiguity. Default False keeps stock wormhole "
+        "behavior.",
     )

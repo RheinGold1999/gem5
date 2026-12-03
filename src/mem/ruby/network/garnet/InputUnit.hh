@@ -185,17 +185,21 @@ class InputUnit : public Consumer
     }
 
     // ---- VC slot-sharing (vss): per-VC in-flight message contexts -----
-    // Under vc_slot_sharing a later message's head can arrive (and even
-    // be granted) BETWEEN this message's body flits on the same input
-    // VC -- the shared output VC upstream interleaves whole messages,
-    // which overwrites the single VC-level outport / outvc / trace
-    // cache.  Each in-flight message therefore keeps its own context,
-    // keyed by the flit's packet id: the head creates it at arrival
-    // (outport from route computation / trace hook, trace identity),
-    // the head's SA grant stamps the chosen outvc, body / tail flits
-    // consult their own context at arrival and at grant, and the
-    // tail's grant erases it.  A VC holds at most buffers_per_data_vc
-    // flits, so the live context count per VC is bounded by that.
+    // Under vc_slot_sharing_packet_{interleave,continuous} a later
+    // message's head can arrive (and even be granted) while this
+    // message's body flits are still buffered on the same input VC --
+    // interleave: the shared output VC upstream interleaves whole
+    // messages BETWEEN the body flits; continuous: the next head
+    // follows right behind the tail, while the body flits are still
+    // draining.  Either way the single VC-level outport / outvc /
+    // trace cache is overwritten.  Each in-flight message therefore
+    // keeps its own context, keyed by the flit's packet id: the head
+    // creates it at arrival (outport from route computation / trace
+    // hook, trace identity), the head's SA grant stamps the chosen
+    // outvc, body / tail flits consult their own context at arrival
+    // and at grant, and the tail's grant erases it.  A VC holds at
+    // most buffers_per_data_vc flits, so the live context count per
+    // VC is bounded by that.
     struct VssCtx
     {
         int outport = -1;   // this message's output port at this router

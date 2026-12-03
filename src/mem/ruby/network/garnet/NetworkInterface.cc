@@ -743,9 +743,11 @@ NetworkInterface::calculateVC(int vnet, bool trace)
 
     // AIGCIC_NOC VC slot-sharing: every VC of the vnet is a shared,
     // credit-gated FIFO.  The door admits on FIFO capacity -- the whole
-    // message rides the round-robin pick (per-message VC continuity),
-    // and the credit check at send time handles the backpressure.  Same
-    // space-driven semantics as flit-datagram, but message-granular.
+    // message rides the round-robin pick (per-message VC continuity;
+    // packet-continuous keeps it contiguous there too: the NI out-VC
+    // FIFO queues whole messages back-to-back), and the credit check at
+    // send time handles the backpressure.  Same space-driven semantics
+    // as flit-datagram, but message-granular.
     if (Network::getVcSlotSharing()) {
         int delta = m_vc_allocator[vnet];
         m_vc_allocator[vnet]++;

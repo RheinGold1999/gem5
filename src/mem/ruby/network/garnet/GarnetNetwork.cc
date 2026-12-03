@@ -201,8 +201,11 @@ GarnetNetwork::init()
     // buffer; a bridge's width conversion re-frames per-message streams
     // off the payload bytes and assumes the stock one-message-per-VC VC
     // framing in between.
-    fatal_if(!m_networkbridges.empty() && getVcSlotSharing(),
-             "%s: vc_slot_sharing is not supported together with "
+    fatal_if(!m_networkbridges.empty() &&
+             (getVcSlotSharingPacketInterleave() ||
+              getVcSlotSharingPacketContinuous()),
+             "%s: vc_slot_sharing_packet_interleave / "
+             "vc_slot_sharing_packet_continuous are not supported together with "
              "serializing/deserializing network bridges", name());
 
     // AIGCIC_NOC flit-datagram: the mode is defined on a single shared

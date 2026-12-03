@@ -19,6 +19,11 @@ Everything outside the network is intentionally ideal or minimal:
   `PROTOCOL == "AIGCIC_NOC"`) so that **the NoC is the only bottleneck**.
 * Do not "fix" the protocol to be coherence-correct, and do not add
   features serving CPU simulation — that is out of scope.
+* **`sub_module/` is READ-ONLY** (standing rule, 2025-12-03): it holds
+  other people's repositories (e.g. `tssv-noc`). Unless the user
+  explicitly declares it for the task at hand, **never modify anything
+  under `sub_module/`** — treat it like `log/` run artifacts: reference
+  material, not ours to edit.
 
 ## 2. Frozen design decisions (do not change casually)
 
@@ -113,9 +118,15 @@ Everything outside the network is intentionally ideal or minimal:
   the door pipelines). The pre-fix numbers ("dgh 4.45× dg", "+48% at
   128 B") were door artifacts of the one-unacked-message-per-RTT
   admission and are historical.
-* **VC slot-sharing** (`--vc-slot-sharing`, `RubyNetwork.vc_slot_sharing`,
+* **VC slot-sharing / packet-interleave**
+  (`--vc-slot-sharing-packet-interleave`,
+  `RubyNetwork.vc_slot_sharing_packet_interleave`,
   default off, mutually exclusive with `--flit-datagram` and with the
-  in-router engines; composes with trace replay and the AI tables):
+  in-router engines; composes with trace replay and the AI tables;
+  **renamed 2025-12-03 from `--vc-slot-sharing`** — the new name
+  stresses the semantics: only per-message out-VC continuity +
+  per-VC FIFO order are guaranteed; other messages' flits DO
+  interleave between one message's body flits on the wire):
   wormhole-typed arbitration with SHARED VC buffer slots and per-message
   VC continuity — the discriminating control between "slot sharing"
   and datagram's per-flit statistical multiplexing. NI door
@@ -151,6 +162,56 @@ Everything outside the network is intentionally ideal or minimal:
   the datagram gain on single-flit traffic (UR +60–206% over wh2,
   within ±5% of dg on all four cells)**; per-flit statistical
   multiplexing only matters for overlapped multi-flit streams.
+* **VC slot-sharing / packet-continuous**
+  (`--vc-slot-sharing-packet-continuous`,
+  `RubyNetwork.vc_slot_sharing_packet_continuous`, default off,
+  added 2025-12-03; mutually exclusive with `--flit-datagram`, with
+  `--vc-slot-sharing-packet-interleave` and with the in-router
+  engines): the third point of the slot-sharing family — same shared
+  machinery as packet-interleave (space-driven NI door,
+  per-message out-VC continuity via `m_vss_ctx`, ACTIVE-forever input
+  VCs, `getVcSlotSharing()` gates in the pipeline), but a message
+  OWNS its out-VC from its head grant to its tail grant
+  (`OutputUnit::m_vc_owner_pkt`, set at the head's `vc_allocate`
+  grant, released at the tail's grant; `select_vc_with_credit` /
+  `has_credit_vc` skip owned VCs): no other message's flit is sent on
+  that VC in between, so **every packet's flits stay a contiguous
+  block in each VC buffer they occupy** — per-VC wire streams are
+  back-to-back packet blocks, and a new packet's head may still enter
+  the shared VC buffer whenever a slot is free (right behind the
+  previous tail, no free-signal round trip). Sits between stock
+  wormhole (contiguous but one-message-per-VC occupancy) and
+  packet-interleave (shared and interleaved): only the turnaround
+  bubble is removed, arbitration stays packet-granular. The source NI
+  out-VC FIFOs were already message-contiguous (whole message
+  enqueued at once); the ownership rule extends that through every
+  router. **vcs_per_vnet=1 is a hard requirement** (auto-resolved
+  when `--vcs-per-vnet` is not given, fatal on an explicit larger
+  value): with ≥2 VCs per vnet the ownership lets two messages of a
+  vnet be in flight per port on different paths, their tails can end
+  up queued behind each other's blockers in the shared input FIFOs,
+  and the message-granularity wait graph closes a cycle — reproduced
+  as a hard freeze at ~cycle 1800 under saturated 16-flit
+  uniform-random (every top flit SA-ready, 89 of 118 owned out-VCs
+  idle with full credits waiting for tails stuck upstream); routers
+  keep spinning (SA never grants) so the deadlock watchdog does NOT
+  fire — judge by throughput collapse, not exit code. At vcs=1 the
+  same ownership serialization that guarantees per-input-VC packet
+  blocks keeps a single in-flight message per (port, vnet) and the
+  owner's block is always the head of its input FIFO, so the cycle
+  cannot form (validated: UR/NB inj=0.99 burst 20k and UR 200k
+  cycles, plus all four trace windows). Validated (vcs=1, 2025-12-03):
+  grant-stream contiguity probe P1 200/200 streams PASS (packet id
+  single maximal run per (router, outport, outvc)) while interleave
+  fails it by construction; adjacent-packet head-gap after a tail is
+  1–2 cycles (wormhole 4–13 = free-signal RTT) — the bubble removal;
+  trace windows (after-only, write-ack on, vcs=1) makepans
+  1824000/1516000/4750000/4325000 vs datagram
+  1816000/1508000/4687000/4270000 (+0.4–1.3%), all reconcile A–F+G
+  PASS + per-link flits EXACT; synthetic 20k-cycle matrix (inj=0.99,
+  burst 2048, packets_received): UR 27143 / NB 61875 vs dg 28096 /
+  67945 (−3.4/−9.0%: contiguous blocks give up part of the per-flit
+  multiplexing) vs wh1 21419 / 45389 (+26.7/+36.3%).
 * **Burst transactions** (`--burst-size=<bytes>`, default 0 = off): a
   NoC-level burst stamped on every synthetic request. Verified flit
   counts at B=2048/128 B flits: write PUTX 16, WB_ACK 1, read GETX 1,

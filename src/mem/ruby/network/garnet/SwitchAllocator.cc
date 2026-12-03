@@ -245,6 +245,12 @@ SwitchAllocator::grant(int inport, int outport, int invc)
             return false;
         if (Network::getVcSlotSharing())
             input_unit->vssStampOutvc(invc, t_flit->getPacketID(), outvc);
+        // packet-continuous variant: this grant opens the message's
+        // EXCLUSIVE ownership of the out-VC (until its tail grant) --
+        // the VC buffer may still be shared with other messages, but
+        // the WIRE slot is not.
+        if (Network::getVcSlotSharingPacketContinuous())
+            output_unit->set_vc_owner(outvc, t_flit->getPacketID());
     }
 
     // this stream's identity / destination travels with the flit
@@ -294,15 +300,24 @@ SwitchAllocator::grant(int inport, int outport, int invc)
     if ((t_flit->get_type() == TAIL_) ||
         (t_flit->get_type() == HEAD_TAIL_)) {
 
+        // packet-continuous variant: the tail's grant ends this
+        // message's out-VC ownership -- the next head may now take the
+        // VC (its flits enter the downstream shared buffer right
+        // behind this tail, no free-signal round trip).  Single-flit
+        // messages (HEAD_TAIL) release the ownership this same grant
+        // opened above.
+        if (Network::getVcSlotSharingPacketContinuous())
+            output_unit->release_vc_owner(outvc, t_flit->getPacketID());
+
         if (!(input_unit->isReady(invc, curTick()))) {
             // This Input VC is now empty: free it.
             // VC slot-sharing: do NOT free it -- another message sharing
             // this input VC may still have flits ON THE WIRE (its head
-            // arrived between the granted message's flits, its bodies
-            // follow this tail).  Freeing on an empty buffer is only
-            // safe when the VC carries one message at a time (stock
-            // wormhole / datagram).  Under vss the VC stays ACTIVE
-            // forever: the IDLE state is unused (allocation is
+            // arrived between/behind the granted message's flits, its
+            // bodies follow this tail).  Freeing on an empty buffer is
+            // only safe when the VC carries one message at a time (stock
+            // wormhole / datagram).  Under slot-sharing the VC stays
+            // ACTIVE forever: the IDLE state is unused (allocation is
             // credit-driven), and the head-on-ACTIVE branch in
             // InputUnit::wakeup is the norm.
             if (!Network::getVcSlotSharing())
@@ -509,8 +524,10 @@ SwitchAllocator::send_allowed(int inport, int invc, int outport, int outvc)
         // via the input-VC mapping), but the VC buffer slots are shared
         // -- a head can be buffered while the previous message's flits
         // still occupy the VC.  Both gates are pure space checks: a head
-        // (outvc == -1) needs ANY VC of the vnet with a free slot; a
-        // body/tail needs a credit on its own out-VC.
+        // (outvc == -1) needs ANY VC of the vnet with a free slot
+        // (packet-continuous: additionally not owned by an in-flight
+        // message -- that is what keeps every packet's flits contiguous
+        // on the wire); a body/tail needs a credit on its own out-VC.
         auto output_unit = m_router->getOutputUnit(outport);
         if (outvc == -1)
             return output_unit->has_credit_vc(vnet);
@@ -588,7 +605,8 @@ SwitchAllocator::vc_allocate(int outport, int inport, int invc)
     // a vnet competes for the plain VC set of that vnet).
     // VC slot-sharing: allocate on credit availability instead of the
     // ACTIVE/IDLE gate -- any VC of the vnet with a free downstream slot
-    // can carry this message (most credits first, see OutputUnit).
+    // can carry this message (most credits first, see OutputUnit;
+    // packet-continuous: owned VCs are skipped there).
     int outvc = Network::getVcSlotSharing() ?
         m_router->getOutputUnit(outport)->select_vc_with_credit(
             get_vnet(invc)) :
