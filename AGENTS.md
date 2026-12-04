@@ -195,7 +195,14 @@ Everything outside the network is intentionally ideal or minimal:
   uniform-random (every top flit SA-ready, 89 of 118 owned out-VCs
   idle with full credits waiting for tails stuck upstream); routers
   keep spinning (SA never grants) so the deadlock watchdog does NOT
-  fire — judge by throughput collapse, not exit code. At vcs=1 the
+  fire — judge by throughput collapse, not exit code. Making the VC
+  buffer ≥ the longest packet does NOT save it: burst 512/1024 B
+  (4/8 flits, packet ≤ the 8-slot data VC) at vcs=2 still freezes
+  (delivered messages stop growing before cycle 10k — 6902/4288 vs
+  ~53k for wh2/vpc1 at the same load, 2025-12-04) — the cycle only
+  needs a multi-flit message whose head is granted ahead while its
+  tail queues behind another message's block, not a packet spanning
+  multiple buffer depths. At vcs=1 the
   same ownership serialization that guarantees per-input-VC packet
   blocks keeps a single in-flight message per (port, vnet) and the
   owner's block is always the head of its input FIFO, so the cycle
@@ -577,7 +584,16 @@ count (391/255/604/468; suppressed = the rest of the pops), reconcile
 3ch fabric the window completes at exactly the zero-response ticks
 (2364000/2028000/6447000/5912000): unicast acks ride the WR_RSP parallel
 link group with zero interference, while the shared fabric pays only
-+300..0 ticks (≤0.013%). Plan format note: plan.txt gained a trailing
++300..0 ticks (≤0.013%). **Since 2025-12-04 the ack domain is a
+switch**: `--trace-ack-domain=unicast` (default, the §12.4 semantics
+above) / `--trace-ack-domain=all` (restores the v1 every-pop behavior —
+multicast/reduce/allreduce pops acked too; `trace_ack_suppressed` stays
+0). Validated on all four windows: `all` reproduces the pre-revision
+dgack_* baselines bit-for-bit (2406000/2070000/6638000/6065000, acks
+1629/1403/4144/3916), the default reproduces uack_noc_* bit-for-bit
+(the switch off is a pure no-op); reconcile A–F+G (domain-adaptive G1)
+and per-link flits EXACT on both domains (spec §12.4, run dirs
+`log/aigcic_noc/trace/ackdom/`). Plan format note: plan.txt gained a trailing
 `skind` column (semantic kind from records.csv `kind`); old plans must be
 recompiled (fatal at load otherwise). `--no-trace-write-ack` = datagram +
 zero-response (s1-a 2364000, bit-identical); `--no-flit-datagram` =

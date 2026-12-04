@@ -64,6 +64,16 @@ class GarnetNetwork(RubyNetwork):
         "tools/trace_plan/compile_trace_plan.py). Non-empty enables the "
         "in-network trace replay hook; requires trace_scheduler.",
     )
+    trace_ack_domain = Param.String(
+        "unicast",
+        "Trace-replay write-ack domain (spec 12.4): 'unicast' (default) = "
+        "only UNICAST records answer their popped relay write with a "
+        "RELAY_ACK (multicast/reduce/allreduce are fire-and-forget, "
+        "counted in trace_ack_suppressed); 'all' = every popped relay "
+        "write answers (the pre-12.4 v1 semantics, --trace-ack-domain=all). "
+        "Only meaningful when the dir-side trace_write_ack is on; inert "
+        "without trace_plan_file.",
+    )
     trace_tap_real = Param.Bool(
         False,
         "Trace-replay: deliver tap copies for real (a copy of the stream is "

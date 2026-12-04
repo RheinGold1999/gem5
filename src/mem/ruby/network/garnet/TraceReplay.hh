@@ -115,13 +115,17 @@ class TraceReplay
     // trace replay is armed (controllers treat it as a no-op).
     TraceScheduler *scheduler() const { return m_scheduler; }
 
-    // Write-ack eligibility (spec 12.4): a popped relay write is answered
-    // with a RELAY_ACK only when its record is UNICAST.  Multicast,
-    // reduce and allreduce records are fire-and-forget (no B response).
-    // Counts non-unicast pops in m_ackSuppressed.  Returns true for any
-    // tid without a record (non-trace traffic never calls here: the
-    // callers gate on trace_write_ack).
+    // Write-ack eligibility (spec 12.4): in the default 'unicast' domain
+    // a popped relay write is answered with a RELAY_ACK only when its
+    // record is UNICAST; multicast, reduce and allreduce records are
+    // fire-and-forget (no B response), counted in m_ackSuppressed.  The
+    // 'all' domain (GarnetNetwork param trace_ack_domain = "all", CLI
+    // --trace-ack-domain=all) restores the pre-12.4 v1 semantics: every
+    // popped relay write answers, whatever the record's kind.
+    // Returns true for any tid without a record (non-trace traffic never
+    // calls here: the callers gate on trace_write_ack).
     bool ackEligible(long tid);
+    void setAckAllKinds(bool on) { m_ack_all_kinds = on; }
 
     // Who realizes a plan fan-out: with the in-router multicast engine
     // enabled (--enable-multicast) the router replicates, so the hook emits
@@ -389,6 +393,7 @@ class TraceReplay
     bool m_fanout_reinject = false; // tester re-inject realizes fan-out
     bool m_tap_real = false;
     bool m_red_in_router = false;   // the router engine realizes merges
+    bool m_ack_all_kinds = false;   // 'all' write-ack domain (spec 12.4)
 };
 
 } // namespace garnet

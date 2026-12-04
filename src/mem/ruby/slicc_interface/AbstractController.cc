@@ -593,8 +593,10 @@ bool
 AbstractController::traceAckEligible(int tid)
 {
     // AIGCIC_NOC trace write-ack eligibility (trace-replay-spec.md 12.4):
-    // only UNICAST records answer their popped relay write with a
-    // RELAY_ACK (multicast / reduce / allreduce are fire-and-forget).
+    // in the default 'unicast' ack domain only UNICAST records answer
+    // their popped relay write with a RELAY_ACK (multicast / reduce /
+    // allreduce are fire-and-forget); the 'all' domain
+    // (--trace-ack-domain=all) restores the v1 every-pop semantics.
     // The .sm actions call this BEFORE enqueueing the ack.  Defaults to
     // true for every non-trace-replay network (those never call it: the
     // callers gate on trace_write_ack).

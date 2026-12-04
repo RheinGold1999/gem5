@@ -383,13 +383,19 @@ TraceReplay::windowStart(long rep_base)
 bool
 TraceReplay::ackEligible(long tid)
 {
-    // Write-ack eligibility (spec 12.4): only UNICAST records answer a
-    // popped relay write with a RELAY_ACK.  Multicast / reduce / allreduce
-    // records are fire-and-forget: no B response rides the WR_RSP channel.
+    // Write-ack eligibility (spec 12.4): the default 'unicast' domain
+    // answers only UNICAST records' popped relay writes with a RELAY_ACK;
+    // multicast / reduce / allreduce records are fire-and-forget.  The
+    // 'all' domain (GarnetNetwork param trace_ack_domain = "all", CLI
+    // --trace-ack-domain=all) restores the pre-12.4 v1 semantics: every
+    // popped relay write answers, whatever the record's kind (nothing is
+    // ever counted as suppressed in that domain).
     // tid decodes as rep * n_recs + rec (reconcile_event_log.py agrees);
     // the modulo is window-independent, so the answer is stable even if
     // the pop happens during the drain tail of the previous window.
     if (tid < 0 || m_recs.empty())
+        return true;
+    if (m_ack_all_kinds)
         return true;
     const TraceRec &rec = m_recs[(int)(tid % (long)m_recs.size())];
     if (rec.skind != "unicast") {
@@ -914,7 +920,8 @@ TraceReplay::regStats(const std::string &prefix)
         .name(prefix + ".trace_ack_suppressed")
         .desc("trace replay: RelayPut pops NOT answered with a RELAY_ACK "
               "(--trace-write-ack): the record is multicast/reduce/"
-              "allreduce (unicast-only ack semantics, spec 12.4)")
+              "allreduce (unicast-only ack domain, spec 12.4; always 0 "
+              "under --trace-ack-domain=all)")
         ;
 }
 

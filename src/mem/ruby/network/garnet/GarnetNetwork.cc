@@ -128,12 +128,16 @@ GarnetNetwork::GarnetNetwork(const Params &p)
              "fan-out realizations: the engine replicates in-router, the "
              "reinject path ejects and the owning tester re-injects each "
              "non-straight leg");
+    fatal_if(p.trace_ack_domain != "unicast" && p.trace_ack_domain != "all",
+             "trace_ack_domain must be 'unicast' or 'all' (got '%s')",
+             p.trace_ack_domain.c_str());
     if (!p.trace_plan_file.empty()) {
         m_trace_replay = std::make_unique<TraceReplay>();
         m_trace_replay->setReplicationInRouter(p.enable_multicast);
         m_trace_replay->setFanoutReinject(p.trace_fanout_reinject);
         m_trace_replay->setTapReal(m_trace_tap_real);
         m_trace_replay->setReductionInRouter(p.enable_reduction);
+        m_trace_replay->setAckAllKinds(p.trace_ack_domain == "all");
     }
 
     m_vnet_type.resize(m_virtual_networks);

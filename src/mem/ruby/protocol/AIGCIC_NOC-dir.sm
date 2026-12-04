@@ -92,10 +92,11 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
   // is a garnet trace replay.
   void traceAckIssue(int tid);
 
-  // unicast-only write-ack eligibility (spec 12.4): true when the popped
-  // relay write's record is UNICAST. Multicast / reduce / allreduce pops
-  // stay fire-and-forget (no B response). Implemented on the controller
-  // base; true for non-trace networks.
+  // write-ack eligibility (spec 12.4): true when the popped relay
+  // write's record may answer with a RELAY_ACK -- in the default
+  // 'unicast' domain that is UNICAST records only; the 'all' domain
+  // (--trace-ack-domain=all, v1 semantics) answers every record.
+  // Implemented on the controller base; true for non-trace networks.
   bool traceAckEligible(int tid);
 
   // Slave-side in-flight instrumentation (per-controller stats on the
@@ -326,8 +327,10 @@ machine(MachineType:Directory, "AIGCIC NoC DRAM controller agent")
   action(ra_sendRelayAck, "ra", desc="Trace write ack: RELAY_ACK to the requestor (spec 12)") {
     if (trace_write_ack) {
       peek(requestQueue_in, RequestMsg) {
-        // unicast-only (spec 12.4): multicast / reduce / allreduce
-        // records are fire-and-forget -- no RELAY_ACK, no B traffic
+        // ack domain (spec 12.4): default unicast-only = multicast /
+        // reduce / allreduce records are fire-and-forget; the 'all'
+        // domain (--trace-ack-domain=all) restores the v1 every-pop
+        // behavior and this check passes for every record
         if (traceAckEligible(in_msg.TraceId)) {
           enqueue(responseNetwork_out, ResponseMsg, 1) {
             out_msg.addr := address;

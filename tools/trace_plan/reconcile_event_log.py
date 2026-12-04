@@ -289,20 +289,29 @@ def main():
             prev = (t, arrive.get(k, t), recs[rec]["msg"], rec)
     # ---- G: write-ack mode (--trace-write-ack, spec 12) ----
     if has_acks:
-        # G1: every injected UNICAST stream (head or leg) acked exactly
-        # once (unicast-only ack semantics, spec 12.4); multicast /
-        # reduce / allreduce streams must NOT be acked at all
+        # Ack domain (spec 12.4): 'unicast' (default) = only unicast
+        # streams are acked; 'all' (--trace-ack-domain=all, the pre-12.4
+        # v1 every-pop semantics) = every injected stream is acked.
+        # Auto-detected from the acked streams themselves: any acked
+        # non-unicast record proves the run used 'all'.
+        ack_domain = ("all" if any(rec_kind.get(tid % n_recs) != "unicast"
+                                   for tid in ack_issue) else "unicast")
+        print(f"  write-ack domain: {ack_domain}")
+        # G1: every ELIGIBLE injected stream (head or leg) acked exactly
+        # once; in the 'unicast' domain multicast / reduce / allreduce
+        # streams must NOT be acked at all
         for tid, c in sorted(issue_all.items()):
             rep, rec = tid // n_recs, tid % n_recs
-            if rec_kind.get(rec) == "unicast":
+            if ack_domain == "all" or rec_kind.get(rec) == "unicast":
                 a = ack_issue.get(tid, 0)
                 if a != c:
                     violations["G1_issue_acked_once"].append(
-                        f"tid {tid} (unicast) issued {c}x but acked {a}x")
+                        f"tid {tid} (kind={rec_kind.get(rec)}) issued {c}x "
+                        f"but acked {a}x")
             elif tid in ack_issue:
                 violations["G1_issue_acked_once"].append(
                     f"tid {tid} (kind={rec_kind.get(rec)}) ACK_ISSUE "
-                    f"but only unicast records are acked (spec 12.4)")
+                    f"but only unicast records are acked in this domain")
         for tid, a in sorted(ack_issue.items()):
             if tid not in issue_all:
                 violations["G1_issue_acked_once"].append(

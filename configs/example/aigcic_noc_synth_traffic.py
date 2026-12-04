@@ -222,7 +222,10 @@ parser.add_argument(
     default=None,
     help="Trace-replay write responses (trace-replay-spec.md 12): every "
          "popped UNICAST relay write returns one RELAY_ACK "
-         "(control class, 1 flit, vnet2) to the stream's injecting L1. "
+         "(control class, 1 flit, vnet2) to the stream's injecting L1 "
+         "-- the default 'unicast' ack domain; --trace-ack-domain=all "
+         "restores the v1 every-pop behavior (multicast/reduce/allreduce "
+         "pops included). "
          "Multicast / reduce / allreduce records are fire-and-forget "
          "(no B response, counted by trace_ack_suppressed; spec 12.4). "
          "Not-wait semantics: the replay is never gated on acks; the "
@@ -240,6 +243,18 @@ parser.add_argument(
     dest="trace_write_ack",
     action="store_false",
     help=argparse.SUPPRESS,
+)
+parser.add_argument(
+    "--trace-ack-domain",
+    choices=["unicast", "all"],
+    default="unicast",
+    help="Write-ack domain (trace-replay-spec.md 12.4): 'unicast' "
+         "(default) = only unicast records answer their popped relay "
+         "write with a RELAY_ACK (multicast/reduce/allreduce are "
+         "fire-and-forget, counted by trace_ack_suppressed); 'all' = "
+         "EVERY popped relay write answers, multicast and reduce "
+         "included (the pre-12.4 v1 semantics). Only meaningful with "
+         "--trace-write-ack on; only valid with --synthetic=trace.",
 )
 parser.add_argument(
     "--trace-repeat",
@@ -863,11 +878,18 @@ if args.synthetic == "trace":
         print("Trace injection discipline: %s (diagnostic mode: rule b "
               "burst-group wait active; spec A3)" % args.trace_discipline)
     if args.trace_write_ack:
-        print("Trace write-ack mode ON (spec 12): every popped UNICAST "
-              "relay write returns a 1-flit RELAY_ACK on vnet2 "
-              "(multicast/reduce/allreduce: no response, spec 12.4; "
-              "not-wait; ACK_DRAIN holds the exit). Budget --sim-cycles "
-              "for the drain.")
+        if args.trace_ack_domain == "all":
+            print("Trace write-ack mode ON (spec 12, ack domain ALL = v1 "
+                  "every-pop semantics): every popped relay write -- "
+                  "multicast and reduce records included -- returns a "
+                  "1-flit RELAY_ACK on vnet2 (not-wait; ACK_DRAIN holds "
+                  "the exit). Budget --sim-cycles for the drain.")
+        else:
+            print("Trace write-ack mode ON (spec 12, ack domain "
+                  "unicast): every popped UNICAST relay write returns a "
+                  "1-flit RELAY_ACK on vnet2 (multicast/reduce/allreduce: "
+                  "no response, spec 12.4; not-wait; ACK_DRAIN holds the "
+                  "exit). Budget --sim-cycles for the drain.")
 elif args.trace_plan:
     fatal("--trace-plan is only valid with --synthetic=trace.")
 if args.trace_discipline != "after-only" and args.synthetic != "trace":
@@ -882,6 +904,12 @@ if args.synthetic != "trace":
               "(the acks ride RELAY_PUTX pops, which only trace replay "
               "generates; elsewhere the switch would be a silent no-op).")
     args.trace_write_ack = False
+
+if args.trace_ack_domain != "unicast" and args.synthetic != "trace":
+    fatal("--trace-ack-domain=%s is only valid with --synthetic=trace "
+          "(the acks ride RELAY_PUTX pops, which only trace replay "
+          "generates; elsewhere the switch would be a silent no-op)."
+          % args.trace_ack_domain)
 
 if not 0.0 <= args.traffic_read_ratio <= 1.0:
     fatal("--traffic-read-ratio %g outside [0, 1]."
@@ -1291,6 +1319,10 @@ if args.synthetic == "trace":
         args.multicast_tap_abandon_cycles)
     system.ruby.network.trace_tap_copybuf_depth = args.trace_tap_copybuf_depth
     system.ruby.network.trace_fanout_reinject = args.trace_fanout_reinject
+    # Write-ack domain (spec 12.4): which popped relay writes answer
+    # with a RELAY_ACK -- 'unicast' (default) or 'all' (the v1 every-pop
+    # semantics; only meaningful with the dir-side trace_write_ack on).
+    system.ruby.network.trace_ack_domain = args.trace_ack_domain
     system.trace_scheduler = TraceScheduler(
         plan_file=args.trace_plan,
         network=system.ruby.network,

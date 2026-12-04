@@ -606,7 +606,8 @@ def emit_plan(out_path, window_name, recs, msgs, flit_bytes, n_routers):
                  "stage rec skind")
     lines.append("# skind: window-semantic record kind (records.csv 'kind': "
                  "unicast / multicast / reduce / allreduce). The runtime "
-                 "write-ack (spec 12) acks unicast records only.")
+                 "write-ack (spec 12) acks unicast records in the default "
+                 "domain (--trace-ack-domain=all acks every pop).")
     for r in recs:
         fields = ([str(r.idx), r.pkind, str(r.router), str(r.seq),
                    str(r.next), str(r.bytes), str(r.tap), str(r.cls),

@@ -1105,8 +1105,16 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 > 组合自动关闭,显式要求 fatal —— 保持引擎路径与既有基线逐位不变)。
 > **2025-12-01 晚(§12.4 修订):ack 域收窄为 unicast-only** ——
 > multicast / reduce / allreduce 记录一律 fire-and-forget(不回 B,
-> 计入 `trace_ack_suppressed`);此前"每个 pop 一条 B"的四窗口数据
+> 计入 `trace_ack_suppressed`);此前“每个 pop 一条 B”的四窗口数据
 > 移入 §12.7 历史列。
+> **2025-12-04:ack 域做成开关** —— `--trace-ack-domain=unicast`(默认,
+> 即上段收窄后的语义)/ `--trace-ack-domain=all`(**恢复 v1 “每个 pop
+> 一条 B”**,multicast / reduce / allreduce 记录同样回 B,
+> `trace_ack_suppressed` 恒 0)。两域四窗口 bit-identical 验证:all 与
+> 12-01 收窄前的 v1 基线(dgack_*)events.txt 逐位一致(退出
+> 2406000/2070000/6638000/6065000,acks 1629/1403/4144/3916),默认
+> unicast 与现行基线(uack_noc_*)逐位一致 —— 开关关闭时是纯 no-op,
+> 见 12.4。
 > 目标:为 3ch 通道化方案(`docs/gem5-garnet3-3ch-sim-design.md`,E1/E4)提供
 > WR_RSP 通道的**真实网内流量**,同时保持本规范的逐跳 / EXACT / 无死锁性质。
 > 范围:**multicast engine off + reduction engine off**(driver 默认);
@@ -1115,11 +1123,15 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 
 ### 12.1 语义规则(v1 = not-wait)
 
-- **F18a 触发点 = 真实 dir pop + unicast-only(2025-12-01 晚修订)**。
-  每个被 dir pop 的 **unicast** trace W(`RELAY_PUTX`)产生**恰一条** B;
-  **multicast / reduce / allreduce 记录的 pop 不回 B**(fire-and-forget,
-  运行时计入 `trace_ack_suppressed`;语义分类取自 records.csv `kind`
-  列,由 plan 末列 `skind` 随计划下发)。pop 的来源不变:
+- **F18a 触发点 = 真实 dir pop + ack 域(默认 unicast-only;2025-12-04
+  起可切换)**。**默认域(unicast)**下每个被 dir pop 的 **unicast** trace
+  W(`RELAY_PUTX`)产生**恰一条** B;**multicast / reduce / allreduce
+  记录的 pop 不回 B**(fire-and-forget,运行时计入
+  `trace_ack_suppressed`;语义分类取自 records.csv `kind` 列,由 plan
+  末列 `skind` 随计划下发)。**`--trace-ack-domain=all` 域**下恢复 v1
+  语义:**每个**被 pop 的 trace W(不论分类)回一条 B,multicast /
+  reduce / allreduce 的 pop 同样回 B(`trace_ack_suppressed` 恒 0)。
+  pop 的来源不变:
   * 终点投递(含 tap 终点 —— 流物理终止于该 dst router,本来就 pop);
   * EJECT pop:X3 的等待者(merge 成员、after-hold、bend 兜底)+
     F8 sibling 腿、drain 腿各自的终端;
@@ -1222,9 +1234,13 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
   bit-identical 于现状**(见 12.7)。
 - 事件:`ACK_ISSUE`(dir pop:tid、router)、`ACK_ARRIVE`(master L1
   pop:tid、router)。reconcile_event_log.py 增 **G 检查**(无 ACK 事件
-  时自动跳过,旧日志兼容):G1 每 **unicast** ISSUE(含腿)恰一条
-  `ACK_ISSUE`,且**非 unicast 记录出现 ACK_ISSUE 即违规**(分类取自
-  records.csv `kind` 列);G2 每 `ACK_ISSUE` 恰一条 `ACK_ARRIVE`;G3 因果
+  时自动跳过,旧日志兼容):**域自适应(2025-12-04)** —— 被回 ack 的
+  流中出现任一非 unicast 记录即判 `all` 域,否则 `unicast` 域(打印
+  `write-ack domain: ...`;两域 G1 判据都由此得出,误标域会被 G1 抓
+  住:漏回/多回都算)。G1 = 每**合格** ISSUE(含腿)恰一条
+  `ACK_ISSUE`:unicast 域合格 = unicast 记录,且**非 unicast 记录出现
+  ACK_ISSUE 即违规**(分类取自 records.csv `kind` 列);all 域合格 =
+  一切记录(v1 规则)。G2 每 `ACK_ISSUE` 恰一条 `ACK_ARRIVE`;G3 因果
   `ISSUE.tick ≤ ACK_ISSUE.tick ≤ ACK_ARRIVE.tick` 且 `ACK_ISSUE` 晚于该
   流最后 `ARRIVE`(pop 在交付之后);G4 `ACK_ARRIVE.router == ISSUE.router`
   (ack 回到注入 master);G5 ≤1 次 `ACK_DRAIN_WAIT`、其后必
@@ -1245,6 +1261,19 @@ s16-a 6、s32-a 12、s32-b 1 263,其余 0,均为正常背压重试)。
 - 统计:`trace_scheduler.trace_ack_issued` / `trace_ack_arrived` /
   `trace_ack_latency_cycles`(issue→arrive 直方图);vnet2 流量由
   `packets_injected` 向量的 vnet-2 桶自动覆盖。
+- **域开关验证(2025-12-04,`log/aigcic_noc/trace/ackdom/`)**:四窗口 ×
+  {默认 unicast, `--trace-ack-domain=all`},burst-group 纪律(与冻结
+  基线同 vintage)+ datagram + vcs=1:
+  * all 域 events.txt 与 v1 基线(`dgack_*`,收窄前)逐字节相同
+    (cmp 通过):退出 2406000/2070000/6638000/6065000,acks
+    1629/1403/4144/3916,suppressed=0 —— **v1 语义完整恢复**;
+  * 默认 unicast 域 events.txt 与现行基线(`uack_noc_*`)逐字节相同
+    (退出 2401000/2063000/6481000/5949000,acks 391/255/604/468)
+    —— 开关关闭是纯 no-op;
+  * 八个运行 reconcile A–F + G1–G5 13/13 PASS(域自适应正确:打印
+    `write-ack domain: all` / `unicast`)、per-link flits EXACT(含
+    ack 逆向跳);after-only 纪律 + all 域(s1-a)同绿:退出
+    1855000、acks 1646 —— 组合无回归。
 
 ### 12.5 Phase 1b:tap-B(关闭 12.3-①)
 
@@ -1330,7 +1359,10 @@ s1-a 窗口完成 2498000 → 2515000)—— 预期内(12.2),3ch 拓扑下 WIDE
 通道不受影响,正是 C1/C2 要测的量。
 
 **Ack on × datagram(2025-12-01 组合验证,当日解除互斥;现为无 flag
-默认。vcs=1(engine-off datagram 唯一合法值)/ 其余同上,repeat=1)**:
+默认。vcs=1(engine-off datagram 唯一合法值)/ 其余同上,repeat=1)**。
+本表为 **v1 全 pop 域**(当时尚未收窄 unicast-only)——2025-12-04 起
+可经 `--trace-ack-domain=all` 逐位复现(ack 数/退出/事件流与下表
+完全一致,§12.4 域开关验证):
 四窗口 reconcile 13/13(A–F + G1–G5)全 PASS、per-link EXACT:
 
 | 窗口 | ack 数(dg) | ack 数(wh) | 总 flits | 退出(drain 后) | vs dg-only |
